@@ -21,6 +21,8 @@
   };
 
   var open = false, seq = 0, frame = null, state = { tabs: [], activeId: null }, loopToken = 0;
+  // This page's id, so the page is laid out at the size of the viewer in use.
+  var client = Math.random().toString(36).slice(2, 12);
   var view = document.createElement('div');
   view.className = 'web-browser-view';
   view.tabIndex = 0;
@@ -76,7 +78,7 @@
   function frameLoop(token) {
     if (!open || token !== loopToken) return;
     var box = view.getBoundingClientRect();
-    api('/frame?after=' + seq + '&w=' + Math.round(box.width) + '&h=' + Math.round(box.height)).then(function (next) {
+    api('/frame?after=' + seq + '&w=' + Math.round(box.width) + '&h=' + Math.round(box.height) + '&client=' + client).then(function (next) {
       if (token !== loopToken) return;
       if (next && next.data) {
         frame = next; seq = next.seq;
@@ -116,7 +118,7 @@
     if (x < 0 || y < 0 || x > frame.width || y > frame.height) return null;
     return { x: Math.round(x), y: Math.round(y) };
   }
-  var send = function (body) { return api('/input', body).catch(function () {}); };
+  var send = function (body) { body.client = client; return api('/input', body).catch(function () {}); };
   var pressed = false, lastMove = 0;
   view.addEventListener('mousedown', function (event) {
     var p = pagePoint(event); if (!p || event.button !== 0) return;

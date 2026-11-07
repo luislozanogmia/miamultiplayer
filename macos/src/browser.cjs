@@ -1348,7 +1348,25 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   // with its own token (main.cjs); bots never do. A viewer that stops asking
   // ends the screencast.
   const VIEWER_IDLE_MS = 15000;
-  const viewer = { tabId: null, wc: null, frame: null, seq: 0, waiters: new Set(), lastSeen: 0, idleTimer: null, onMessage: null, size: null, applied: "" };
+  const viewer = { tabId: null, wc: null, frame: null, seq: 0, waiters: new Set(), lastSeen: 0, idleTimer: null, onMessage: null, size: null, applied: "", clients: new Map() };
+  // Several web pages can watch at once. The page lays out at the size of the
+  // one the person last clicked or typed in (else the one that asked last),
+  // so two open viewers never flip it between their sizes.
+  function viewerSizeFor(client, width, height) {
+    const id = String(client || "").slice(0, 64) || "default";
+    const now = Date.now();
+    const entry = viewer.clients.get(id) || { input: 0 };
+    entry.seen = now;
+    if (width >= 320 && height >= 240 && width <= 4000 && height <= 4000) entry.size = { width, height };
+    viewer.clients.set(id, entry);
+    for (const [key, value] of viewer.clients) if (now - value.seen > 10000) viewer.clients.delete(key);
+    let owner = null;
+    for (const value of viewer.clients.values()) {
+      if (!value.size) continue;
+      if (!owner || value.input > owner.input || (value.input === owner.input && value.seen > owner.seen)) owner = value;
+    }
+    if (owner) viewer.size = owner.size;
+  }
   function viewerStop() {
     const wc = viewer.wc;
     if (wc && !wc.isDestroyed() && wc.debugger.isAttached()) {
@@ -1371,7 +1389,8 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       if (method !== "Page.screencastFrame" || !params) return;
       wc.debugger.sendCommand("Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {});
       const meta = params.metadata || {};
-      viewer.frame = { data: params.data, width: Math.round(meta.deviceWidth || 0), height: Math.round(meta.deviceHeight || 0), tabId: tab.id };
+      const shown = viewer.applied && viewer.size ? viewer.size : { width: meta.deviceWidth, height: meta.deviceHeight };
+      viewer.frame = { data: params.data, width: Math.round(shown.width || 0), height: Math.round(shown.height || 0), tabId: tab.id };
       viewer.seq += 1;
       for (const wake of viewer.waiters) wake();
       viewer.waiters.clear();
@@ -1389,7 +1408,10 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       const shot = await wc.debugger.sendCommand("Page.captureScreenshot", { format: "jpeg", quality: 70, captureBeyondViewport: false, fromSurface: true });
       if (!shot || typeof shot.data !== "string") return;
       if (viewer.frame && viewer.frame.data === shot.data) return;
-      viewer.frame = { data: shot.data, width: Math.round(size.clientWidth || 0), height: Math.round(size.clientHeight || 0), tabId: viewer.tabId };
+      // Clicks map onto the whole picture, scrollbar included, so the frame's
+      // size is the laid-out window size, not the content area inside it.
+      const shown = viewer.applied && viewer.size ? viewer.size : { width: size.clientWidth, height: size.clientHeight };
+      viewer.frame = { data: shot.data, width: Math.round(shown.width || 0), height: Math.round(shown.height || 0), tabId: viewer.tabId };
       viewer.seq += 1;
     } catch (_) { /* the tab changed or closed mid-capture */ }
   }
@@ -1408,8 +1430,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     }
     if (method === "frame") {
       // The page lays itself out at the web panel's size, like a window.
-      const width = Math.round(Number(params.width) || 0), height = Math.round(Number(params.height) || 0);
-      if (width >= 320 && height >= 240 && width <= 4000 && height <= 4000) viewer.size = { width, height };
+      viewerSizeFor(params.client, Math.round(Number(params.width) || 0), Math.round(Number(params.height) || 0));
       await viewerFollowFront();
       const wanted = viewer.size ? `${viewer.size.width}x${viewer.size.height}` : "";
       if (viewer.wc && wanted && viewer.applied !== wanted) {
@@ -1431,6 +1452,10 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     }
     const tab = active();
     if (method === "input") {
+      const senderId = String(params.client || "").slice(0, 64) || "default";
+      const sender = viewer.clients.get(senderId) || { seen: Date.now() };
+      sender.input = Date.now();
+      viewer.clients.set(senderId, sender);
       if (!tab || !viewer.frame) return { ok: false };
       const wc = tab.view.webContents;
       if (wc.isDestroyed()) return { ok: false };

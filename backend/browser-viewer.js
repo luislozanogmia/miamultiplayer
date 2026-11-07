@@ -64,6 +64,7 @@ function createBrowserViewer({
     // Waits up to ~1.5 s in the shell for a frame newer than `after`.
     routes.get('/frame', requireAuth, (req, res) => send(res, call('frame', {
       after: Number(req.query.after) || 0, width: Number(req.query.w) || 0, height: Number(req.query.h) || 0,
+      client: String(req.query.client || '').slice(0, 64),
     }, 4000)));
     routes.post('/input', requireInteractiveAuth, express.json({ limit: '16kb' }), (req, res) => {
       const body = req.body || {};
@@ -72,6 +73,7 @@ function createBrowserViewer({
         type: body.type, x: Number(body.x) || 0, y: Number(body.y) || 0, dx: Number(body.dx) || 0, dy: Number(body.dy) || 0,
         text: typeof body.text === 'string' ? body.text.slice(0, 2000) : '', key: typeof body.key === 'string' ? body.key.slice(0, 40) : '',
         modifiers: Array.isArray(body.modifiers) ? body.modifiers.slice(0, 4).map(String) : [],
+        client: typeof body.client === 'string' ? body.client.slice(0, 64) : '',
       }));
     });
     routes.post('/command', requireInteractiveAuth, express.json({ limit: '16kb' }), (req, res) => {
