@@ -1072,6 +1072,7 @@ async function startLocalBackend(exactPort = null) {
   delete childEnvironment.MIA_GOOGLE_BROKER_TOKEN;
   delete childEnvironment.MIA_GOOGLE_BROKER_RUN_TOKEN;
   delete childEnvironment.MIA_GOOGLE_BROKER_ADMIN_TOKEN;
+  delete childEnvironment.MIA_BROWSER_VIEWER_TOKEN;
 
   // A normal client install cannot depend on Homebrew or a system Node. The
   // packaged Electron executable is also a Node runtime when this flag is set;
@@ -1095,6 +1096,8 @@ async function startLocalBackend(exactPort = null) {
   });
   sendProcessSecrets(child, {
     MIA_GOOGLE_AUTH_OPEN_SECRET: googleAuthOpenSecret,
+    // Lets the backend show Mia's browser in a web page (bridge viewer.*).
+    MIA_BROWSER_VIEWER_TOKEN: browserViewerToken,
     ...(googleWorkspaceBroker ? {
       MIA_GOOGLE_BROKER_URL: googleWorkspaceBroker.url,
       MIA_GOOGLE_BROKER_RUN_TOKEN: googleWorkspaceBroker.runToken,
@@ -2363,6 +2366,16 @@ async function desktopAppRequest(window, pathname, { method = "GET", body, timeo
   return data;
 }
 
+// Mia in a web page (no desktop shell) sees and drives this browser through
+// the backend. Bots can read the bridge token, so these calls need a second
+// secret that only the backend receives (over its stdin, never in env).
+const browserViewerToken = crypto.randomBytes(32).toString("hex");
+function viewerTokenMatches(value) {
+  const given = Buffer.from(String(value || ""));
+  const expected = Buffer.from(browserViewerToken);
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
 // Asks the backend which bot a Ghost request's Hermes session belongs to,
 // through the signed-in app session. Each command verifies the live run, so a
 // completed run cannot retain access through an old desktop cache entry.
@@ -2402,9 +2415,14 @@ async function startGhostBridge() {
   ghostBridge = createGhostBridge({
     socketPath: bridge.socketPath,
     tokenPath: bridge.tokenPath,
-    handler: (method, params) => nativeBrowser
-      ? nativeBrowser.protocol(method, params)
-      : Promise.reject(Object.assign(new Error("Mia browser is unavailable."), { code: "BROWSER_ERROR" })),
+    handler: (method, params) => {
+      if (!nativeBrowser) return Promise.reject(Object.assign(new Error("Mia browser is unavailable."), { code: "BROWSER_ERROR" }));
+      if (method.startsWith("viewer.")) {
+        if (!viewerTokenMatches(params.viewer_token)) return Promise.reject(Object.assign(new Error("Not allowed."), { code: "AUTH_FAILED" }));
+        return nativeBrowser.viewer(method.slice("viewer.".length), params);
+      }
+      return nativeBrowser.protocol(method, params);
+    },
     log: message => desktopLog(message),
   });
   try {
