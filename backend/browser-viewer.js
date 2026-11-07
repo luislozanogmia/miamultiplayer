@@ -89,7 +89,74 @@ function createBrowserViewer({
     return routes;
   }
 
-  return { available, call, router };
+  // One live connection per open web view: page changes are pushed the
+  // moment the desktop browser has them, and clicks, keys and navigation come
+  // back over the same line, in order. The HTTP routes above stay as the
+  // fallback.
+  const SOCKET_PATH = '/api/browser-view/socket';
+  function attachSocket(server, { authenticate }) {
+    const { WebSocketServer } = require('ws');
+    const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+    server.on('upgrade', (request, socket, head) => {
+      let pathname = '';
+      try { pathname = new URL(request.url, 'http://localhost').pathname; } catch (_) { return; }
+      if (pathname !== SOCKET_PATH) return;
+      if (!available() || !authenticate(request)) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return; }
+      wss.handleUpgrade(request, socket, head, (ws) => serve(ws, request));
+    });
+    return wss;
+  }
+
+  function serve(ws, request) {
+    let client = '';
+    try { client = String(new URL(request.url, 'http://localhost').searchParams.get('client') || '').slice(0, 64); } catch (_) { /* none */ }
+    const view = { after: 0, width: 0, height: 0, open: true };
+    const sendJson = (payload) => { if (ws.readyState === 1) ws.send(JSON.stringify(payload)); };
+    ws.on('close', () => { view.open = false; });
+    ws.on('error', () => { view.open = false; });
+    // Page changes: the desktop browser answers as soon as it has any (or
+    // after a second with none), and the next ask goes out at once.
+    (async () => {
+      while (view.open) {
+        try {
+          const next = await call('mirror', { after: view.after, width: view.width, height: view.height, client }, 8000);
+          if (!view.open) break;
+          if (next && (next.events.length || next.reset)) sendJson({ type: 'mirror', reset: !!next.reset, events: next.events, seq: next.seq });
+          if (next) view.after = next.seq;
+        } catch (error) {
+          sendJson({ type: 'error', message: error.message });
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+      }
+    })();
+    // The person's input and navigation, one at a time in the order sent.
+    let queue = Promise.resolve();
+    ws.on('message', (raw) => {
+      let message;
+      try { message = JSON.parse(String(raw)); } catch (_) { return; }
+      if (!message || typeof message !== 'object') return;
+      if (message.type === 'size') {
+        view.width = Number(message.width) || 0; view.height = Number(message.height) || 0;
+        return;
+      }
+      if (message.type === 'input' && INPUTS.has(message.input && message.input.type)) {
+        const input = message.input;
+        queue = queue.then(() => call('input', {
+          type: input.type, x: Number(input.x) || 0, y: Number(input.y) || 0, dx: Number(input.dx) || 0, dy: Number(input.dy) || 0,
+          text: typeof input.text === 'string' ? input.text.slice(0, 2000) : '', key: typeof input.key === 'string' ? input.key.slice(0, 40) : '',
+          modifiers: Array.isArray(input.modifiers) ? input.modifiers.slice(0, 4).map(String) : [], client,
+        })).catch(() => {});
+        return;
+      }
+      if (message.type === 'command' && COMMANDS.has(message.action)) {
+        queue = queue.then(() => call(message.action, {
+          value: typeof message.value === 'string' ? message.value.slice(0, 4000) : '', id: Number(message.id) || 0,
+        })).then(() => sendJson({ type: 'changed' })).catch(() => {});
+      }
+    });
+  }
+
+  return { available, call, router, attachSocket };
 }
 
 module.exports = { createBrowserViewer };

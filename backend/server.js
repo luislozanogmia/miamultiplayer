@@ -1366,8 +1366,8 @@ interruptedWorkModule.registerInterruptedWorkRoutes(app, {
   ownerFromRequest: req => req.userEmail,
 });
 // Mia in a web page shows the desktop browser running beside this backend.
-app.use('/api/browser-view', require('./browser-viewer').createBrowserViewer({ viewerToken: browserViewerToken })
-  .router(express, { requireAuth, requireInteractiveAuth }));
+const browserViewer = require('./browser-viewer').createBrowserViewer({ viewerToken: browserViewerToken });
+app.use('/api/browser-view', browserViewer.router(express, { requireAuth, requireInteractiveAuth }));
 app.use('/api/hub-bots', requireSessionAuth, require('./hub-bot-client').createHubBotRouter({
   isHeld: (jobId) => interruptedWork.isOpen('team-bot', jobId),
   isClosing: () => backendShutdownStarted,
@@ -9149,6 +9149,9 @@ const nativeConversationWebSocket = attachConversationWebSocketServer({
     limit: 100,
   }),
 });
+
+// The web browser view's live connection, beside the conversation socket.
+browserViewer.attachSocket(nativeConversationHttpServer, { authenticate: (request) => authenticateNativeConversationWebSocket(request) });
 
 let backendShutdownStarted = false;
 function shutdownBackend() {

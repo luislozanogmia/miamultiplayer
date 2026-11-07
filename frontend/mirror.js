@@ -33,7 +33,10 @@
     if (!data || data.type !== 'mia-mirror' || !Array.isArray(data.events)) return;
     try { if (data.reset || !replayer) fresh(); } catch (error) { report(error); return; }
     data.events.forEach(function (item) {
+      // The page's size: from the copy's start (Meta), and each later resize
+      // (an incremental ViewportResize, source 4).
       if (item && item.type === 4 && item.data) size = { width: item.data.width, height: item.data.height };
+      if (item && item.type === 3 && item.data && item.data.source === 4) size = { width: item.data.width, height: item.data.height };
       // Play each change now: the desktop's clock is not this computer's.
       item.timestamp = Date.now();
       try { replayer.addEvent(item); } catch (error) { if (item.type === 2) report(error); }

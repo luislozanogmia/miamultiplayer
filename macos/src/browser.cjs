@@ -1516,7 +1516,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     viewerTouch();
     if (method === "state") {
       const now = state();
-      return { activeId: now.activeId, tabs: now.tabs.map(tab => ({ id: tab.id, title: tab.title, url: tab.url, favicon: tab.favicon, loading: tab.loading, groupId: tab.groupId, private: !!tab.private })), groups: now.groups };
+      return { inputs: viewer.inputs || 0, lastInput: viewer.lastInput || null, activeId: now.activeId, tabs: now.tabs.map(tab => ({ id: tab.id, title: tab.title, url: tab.url, favicon: tab.favicon, loading: tab.loading, groupId: tab.groupId, private: !!tab.private })), groups: now.groups };
     }
     if (method === "frame") {
       // The page lays itself out at the web panel's size, like a window.
@@ -1542,11 +1542,11 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       await viewerFollowFront({ screencast: false });
       await viewerApplySize();
       const after = Math.max(0, Number(params.after) || 0);
-      // Waits up to a second for the page to change.
-      for (let attempt = 0; attempt < 10; attempt += 1) {
+      // Waits up to a second for the page to change, looking every 25 ms.
+      for (let attempt = 0; attempt < 40; attempt += 1) {
         await mirrorDrain();
         if (mirror.seq > after || after === 0 || after < mirror.base - 1) break;
-        await new Promise(resolve => setTimeout(resolve, 100));
+        await new Promise(resolve => setTimeout(resolve, 25));
       }
       return { ...(await mirrorSince(after)), width: viewer.size ? viewer.size.width : 0, height: viewer.size ? viewer.size.height : 0 };
     }
@@ -1556,6 +1556,9 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       const sender = viewer.clients.get(senderId) || { seen: Date.now() };
       sender.input = Date.now();
       viewer.clients.set(senderId, sender);
+      // How much input arrived, for checking the web view end to end.
+      viewer.inputs = (viewer.inputs || 0) + 1;
+      viewer.lastInput = { type: String(params.type || ""), x: Math.round(Number(params.x) || 0), y: Math.round(Number(params.y) || 0) };
       if (!tab) return { ok: false };
       const wc = tab.view.webContents;
       if (wc.isDestroyed()) return { ok: false };

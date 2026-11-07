@@ -101,6 +101,39 @@
     return api('/state').then(function (next) { state = next || state; renderTabs(); }).catch(function () {});
   }
 
+  // One live connection: page changes are pushed as they happen, and input
+  // goes out on the same line. If it can't open or drops, long polling
+  // (mirrorLoop) takes over.
+  var socket = null;
+  function sendSize() {
+    if (!socket || socket.readyState !== 1) return;
+    var box = view.getBoundingClientRect();
+    socket.send(JSON.stringify({ type: 'size', width: Math.round(box.width), height: Math.round(box.height) }));
+  }
+  function openSocket(token) {
+    if (!open || token !== loopToken || mode !== 'mirror') return;
+    var url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/browser-view/socket?client=' + client;
+    var live = false;
+    try { socket = new WebSocket(url); } catch (_) { socket = null; mirrorLoop(token); return; }
+    socket.onopen = function () { live = true; sendSize(); };
+    socket.onmessage = function (event) {
+      if (token !== loopToken) return;
+      var data; try { data = JSON.parse(event.data); } catch (_) { return; }
+      if (data.type === 'mirror') {
+        toPlayer({ type: 'mia-mirror', reset: !!data.reset, events: data.events || [] });
+        if ((data.events || []).length) note.hidden = true;
+        mirrorSeq = data.seq || mirrorSeq;
+      } else if (data.type === 'changed') refreshState();
+    };
+    socket.onclose = function () {
+      socket = null;
+      if (!open || token !== loopToken) return;
+      // Dropped after working: reconnect. Never opened: poll instead.
+      if (live) setTimeout(function () { openSocket(token); }, 500); else mirrorLoop(token);
+    };
+  }
+  if (window.ResizeObserver) new ResizeObserver(sendSize).observe(view);
+
   // Page changes arrive by long poll: the backend waits up to a second.
   function mirrorLoop(token) {
     if (!open || token !== loopToken || mode !== 'mirror') return;
@@ -151,12 +184,13 @@
     open = visible;
     loopToken++;
     clearInterval(stateTimer);
+    if (socket) { try { socket.close(); } catch (_) { /* already closed */ } socket = null; }
     if (!open) return;
     ['localBrowserBlocked', 'localBrowserEmpty'].forEach(function (id) { var node = document.getElementById(id); if (node) node.hidden = true; });
     refreshState();
     stateTimer = setInterval(refreshState, 1500);
     mirrorSeq = 0;
-    if (mode === 'mirror') mirrorLoop(loopToken); else frameLoop(loopToken);
+    if (mode === 'mirror') openSocket(loopToken); else frameLoop(loopToken);
     setTimeout(function () { view.focus({ preventScroll: true }); }, 0);
   }
 
@@ -167,7 +201,10 @@
       // The player draws the page from the panel's top-left at mirrorShown.scale.
       var area = view.getBoundingClientRect(), s = mirrorShown.scale || 1;
       var mx = (event.clientX - area.left) / s, my = (event.clientY - area.top) / s;
-      if (mx < 0 || my < 0 || (mirrorShown.width && mx > mirrorShown.width) || (mirrorShown.height && my > mirrorShown.height)) return null;
+      if (mx < 0 || my < 0) return null;
+      // Past the copy's edge still reaches the page, at its edge.
+      if (mirrorShown.width) mx = Math.min(mx, mirrorShown.width - 1);
+      if (mirrorShown.height) my = Math.min(my, mirrorShown.height - 1);
       return { x: Math.round(mx), y: Math.round(my) };
     }
     if (!frame || !frame.width) return null;
@@ -178,7 +215,11 @@
     if (x < 0 || y < 0 || x > frame.width || y > frame.height) return null;
     return { x: Math.round(x), y: Math.round(y) };
   }
-  var send = function (body) { body.client = client; return api('/input', body).catch(function () {}); };
+  var send = function (body) {
+    body.client = client;
+    if (socket && socket.readyState === 1) { socket.send(JSON.stringify({ type: 'input', input: body })); return Promise.resolve(); }
+    return api('/input', body).catch(function () {});
+  };
   var pressed = false, lastMove = 0;
   view.addEventListener('mousedown', function (event) {
     var p = pagePoint(event); if (!p || event.button !== 0) return;
