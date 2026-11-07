@@ -59,3 +59,31 @@ test('chat and automation messages cannot widen their pane', async () => {
   const composer = declarations(source, '.chat-composer-wrap');
   assert.match(composer, /flex:0 0 auto;/);
 });
+
+test('narrow chat pane: tables wrap inside the bubble and the avatar column stays beside the body', async () => {
+  const source = await readFile(new URL('./styles.css', import.meta.url), 'utf8');
+
+  const cells = declarations(source, '.chat-md-table th,.chat-md-table td');
+  assert.doesNotMatch(cells, /white-space:nowrap/, 'cells wrap');
+  assert.match(cells, /overflow-wrap:anywhere;/, 'long words and URLs break');
+  assert.match(cells, /min-width:\d+ch;/, 'columns keep a floor so many columns scroll instead of crushing');
+  const wrapper = declarations(source, '.chat-md-table');
+  assert.match(wrapper, /max-width:100%;/);
+  assert.match(wrapper, /overflow-x:auto;/, 'only the table scrolls, inside its own wrapper');
+
+  const bubble = declarations(source, '.chat-msg-text:has(.chat-md-table)');
+  assert.match(bubble, /min-width:0;/);
+  assert.match(bubble, /max-width:min\(100%,1100px\);/);
+
+  const row = declarations(source, '.chat-msg-row');
+  assert.match(row, /flex-flow:row nowrap;/, 'the avatar column never wraps above the body');
+  const mark = declarations(source, '.chat-msg-mark');
+  assert.match(mark, /flex:0 0 32px;/);
+  assert.match(declarations(source, '.chat-msg-row>.chat-msg-body'), /min-width:0;/);
+
+  const collab = declarations(source, 'body.styled-skin.browser-collab-mode .chat-msg-row.is-direct:has(.chat-md-table) .chat-msg-body');
+  assert.match(collab, /flex:1 1 0;/, 'a wide table cannot size the body past the pane');
+  assert.match(collab, /min-width:0;/);
+  assert.match(collab, /max-width:100%;/);
+  assert.match(declarations(source, 'body.styled-skin.browser-collab-mode .chat-msg-row.is-direct .chat-msg-body'), /flex:1 1 0;/);
+});
