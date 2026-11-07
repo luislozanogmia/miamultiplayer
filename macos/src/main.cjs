@@ -2159,6 +2159,8 @@ function createWindow() {
     desktopLog,
     {
       statePath: path.join(app.getPath("userData"), "miaos-browser-state.json"),
+      // Records the page shown in Mia on the web (frontend/vendor/rrweb).
+      mirrorScriptPath: path.join(ENGINEERING_ROOT, "frontend", "vendor", "rrweb", "rrweb.umd.min.js"),
       safeStorage,
       workspaceRoot: miaosWorkspacePath(),
       onActorEvent: createActorDiagnostics({

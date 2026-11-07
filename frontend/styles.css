@@ -4183,3 +4183,5 @@ body.mia-session-mode #localBrowserCloseBtn,body.mia-session-mode .native-browse
 .web-browser-view-tab button:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;text-align:left;}
 .web-browser-view-tab .close{padding:0 6px;opacity:.6;}
 .web-browser-view-add{appearance:none;border:0;background:none;font:16px/20px var(--styled-sans,system-ui);cursor:pointer;padding:0 8px;}
+.web-browser-view-mirror{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff;}
+.web-browser-view-shield{position:absolute;inset:0;}

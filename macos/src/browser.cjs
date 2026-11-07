@@ -1360,12 +1360,14 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     if (width >= 320 && height >= 240 && width <= 4000 && height <= 4000) entry.size = { width, height };
     viewer.clients.set(id, entry);
     for (const [key, value] of viewer.clients) if (now - value.seen > 10000) viewer.clients.delete(key);
-    let owner = null;
-    for (const value of viewer.clients.values()) {
+    // The one used most recently wins; with no use yet, the current size
+    // stays until its viewer goes quiet.
+    let owner = viewer.clients.get(viewer.sizeOwner) || null;
+    for (const [key, value] of viewer.clients) {
       if (!value.size) continue;
-      if (!owner || value.input > owner.input || (value.input === owner.input && value.seen > owner.seen)) owner = value;
+      if (!owner || !owner.size || (value.input || 0) > (owner.input || 0)) { owner = value; viewer.sizeOwner = key; }
     }
-    if (owner) viewer.size = owner.size;
+    if (owner && owner.size) viewer.size = owner.size;
   }
   function viewerStop() {
     const wc = viewer.wc;
@@ -1376,8 +1378,10 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       try { wc.debugger.detach(); } catch (_) { /* already gone */ }
     }
     Object.assign(viewer, { tabId: null, wc: null, frame: null, onMessage: null, applied: "" });
+    if (mirror.wc && !mirror.wc.isDestroyed()) mirrorRun(mirror.wc, MIRROR_STOP).catch(() => {});
+    Object.assign(mirror, { tabId: null, wc: null });
   }
-  async function viewerFollowFront() {
+  async function viewerFollowFront({ screencast = true } = {}) {
     const tab = active();
     if (!tab) { viewerStop(); return; }
     if (viewer.tabId === tab.id && viewer.wc === tab.view.webContents && !viewer.wc.isDestroyed()) return;
@@ -1396,8 +1400,15 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       viewer.waiters.clear();
     };
     wc.debugger.on("message", viewer.onMessage);
-    Object.assign(viewer, { tabId: tab.id, wc });
-    await wc.debugger.sendCommand("Page.startScreencast", { format: "jpeg", quality: 70, maxWidth: 1600, maxHeight: 1600, everyNthFrame: 1 });
+    Object.assign(viewer, { tabId: tab.id, wc, casting: false });
+    if (screencast) await viewerStartCast();
+  }
+  // Pictures only for the picture viewer; mirroring needs none, which keeps
+  // a machine without a GPU from rendering frames nobody looks at.
+  async function viewerStartCast() {
+    if (!viewer.wc || viewer.casting || viewer.wc.isDestroyed()) return;
+    viewer.casting = true;
+    await viewer.wc.debugger.sendCommand("Page.startScreencast", { format: "jpeg", quality: 70, maxWidth: 1600, maxHeight: 1600, everyNthFrame: 1 }).catch(() => { viewer.casting = false; });
   }
   async function viewerCapture() {
     const wc = viewer.wc;
@@ -1415,12 +1426,91 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       viewer.seq += 1;
     } catch (_) { /* the tab changed or closed mid-capture */ }
   }
+  async function viewerApplySize() {
+    const wanted = viewer.size ? `${viewer.size.width}x${viewer.size.height}` : "";
+    if (!viewer.wc || !wanted || viewer.applied === wanted) return;
+    viewer.applied = wanted;
+    await viewer.wc.debugger.sendCommand("Emulation.setDeviceMetricsOverride", { width: viewer.size.width, height: viewer.size.height, deviceScaleFactor: 0, mobile: false }).catch(() => { viewer.applied = ""; });
+  }
   function viewerTouch() {
     viewer.lastSeen = Date.now();
     clearTimeout(viewer.idleTimer);
     viewer.idleTimer = setTimeout(() => { if (Date.now() - viewer.lastSeen >= VIEWER_IDLE_MS) viewerStop(); }, VIEWER_IDLE_MS + 100);
     viewer.idleTimer.unref?.();
   }
+  // Mirroring: instead of pictures, the web page gets the tab's page itself
+  // (rrweb: a full copy, then each change) and draws it locally, so text is
+  // sharp and changes are small. The recorder runs in its own isolated world
+  // of the tab in front only; a tab left behind stops recording.
+  const MIRROR_WORLD = 1201;
+  let mirrorScript = null;
+  const mirror = { tabId: null, wc: null, events: [], seq: 0, base: 0, polling: null };
+  function mirrorSource() {
+    if (mirrorScript === null) {
+      try { mirrorScript = fs.readFileSync(String(options.mirrorScriptPath || ""), "utf8"); } catch (_) { mirrorScript = ""; }
+    }
+    return mirrorScript;
+  }
+  const MIRROR_START = `(() => {
+    if (window.__miaMirror) return "running";
+    const box = { events: [], stop: null };
+    window.__miaMirror = box;
+    box.stop = rrweb.record({
+      emit(event) { box.events.push(event); if (box.events.length > 5000) box.events.splice(0, box.events.length - 5000); },
+      sampling: { mousemove: false, scroll: 50, input: "last" },
+      inlineStylesheet: true, recordCanvas: false, collectFonts: false,
+      maskInputOptions: { password: true },
+    });
+    return "started";
+  })()`;
+  const MIRROR_DRAIN = `(() => {
+    const box = window.__miaMirror;
+    if (!box) return null;
+    return JSON.stringify(box.events.splice(0));
+  })()`;
+  const MIRROR_STOP = `(() => { const box = window.__miaMirror; if (box && box.stop) box.stop(); delete window.__miaMirror; return true; })()`;
+  async function mirrorRun(wc, code) {
+    return wc.executeJavaScriptInIsolatedWorld(MIRROR_WORLD, [{ code }], false);
+  }
+  function mirrorReset() {
+    mirror.events = []; mirror.base = mirror.seq + 1;
+  }
+  async function mirrorDrain() {
+    const tab = active();
+    if (!tab) return;
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) return;
+    if (mirror.tabId !== tab.id || mirror.wc !== wc) {
+      if (mirror.wc && !mirror.wc.isDestroyed()) mirrorRun(mirror.wc, MIRROR_STOP).catch(() => {});
+      Object.assign(mirror, { tabId: tab.id, wc });
+      mirrorReset();
+      await mirrorRun(wc, MIRROR_STOP).catch(() => {});
+    }
+    let drained = await mirrorRun(wc, MIRROR_DRAIN).catch(() => null);
+    if (drained === null) {
+      // A new page (or a page that just loaded): start recording; its first
+      // events are a full copy of the page.
+      const source = mirrorSource();
+      if (!source) throw protocolError("BROWSER_ERROR", "Page mirroring is not available.");
+      await mirrorRun(wc, `${source};\n${MIRROR_START}`).catch(() => {});
+      drained = await mirrorRun(wc, MIRROR_DRAIN).catch(() => null);
+    }
+    const events = drained ? JSON.parse(drained) : [];
+    for (const event of events) {
+      // A Meta event opens a new copy of the page: older events no longer matter.
+      if (event && event.type === 4) mirrorReset();
+      mirror.seq += 1;
+      mirror.events.push({ seq: mirror.seq, event });
+    }
+    if (mirror.events.length > 20000) mirror.events.splice(0, mirror.events.length - 20000);
+  }
+  async function mirrorSince(after) {
+    // A viewer behind the last full copy starts again from it.
+    const from = after < mirror.base - 1 || after > mirror.seq ? mirror.base - 1 : after;
+    const list = mirror.events.filter(item => item.seq > from);
+    return { seq: mirror.seq, reset: from !== after || after === 0, tabId: mirror.tabId, events: list.map(item => item.event) };
+  }
+
   const VIEWER_KEYS = new Set(["Enter", "Backspace", "Tab", "Escape", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Space"]);
   async function viewerCall(method, params = {}) {
     viewerTouch();
@@ -1432,11 +1522,8 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       // The page lays itself out at the web panel's size, like a window.
       viewerSizeFor(params.client, Math.round(Number(params.width) || 0), Math.round(Number(params.height) || 0));
       await viewerFollowFront();
-      const wanted = viewer.size ? `${viewer.size.width}x${viewer.size.height}` : "";
-      if (viewer.wc && wanted && viewer.applied !== wanted) {
-        viewer.applied = wanted;
-        await viewer.wc.debugger.sendCommand("Emulation.setDeviceMetricsOverride", { width: viewer.size.width, height: viewer.size.height, deviceScaleFactor: 0, mobile: false }).catch(() => { viewer.applied = ""; });
-      }
+      await viewerStartCast();
+      await viewerApplySize();
       const after = Number(params.after) || 0;
       if (viewer.seq <= after) {
         await new Promise(resolve => {
@@ -1450,13 +1537,26 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       if (viewer.seq <= after) await viewerCapture();
       return viewer.frame && viewer.tabId === activeId ? { seq: viewer.seq, ...viewer.frame } : { seq: viewer.seq, data: null };
     }
+    if (method === "mirror") {
+      viewerSizeFor(params.client, Math.round(Number(params.width) || 0), Math.round(Number(params.height) || 0));
+      await viewerFollowFront({ screencast: false });
+      await viewerApplySize();
+      const after = Math.max(0, Number(params.after) || 0);
+      // Waits up to a second for the page to change.
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await mirrorDrain();
+        if (mirror.seq > after || after === 0 || after < mirror.base - 1) break;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      return { ...(await mirrorSince(after)), width: viewer.size ? viewer.size.width : 0, height: viewer.size ? viewer.size.height : 0 };
+    }
     const tab = active();
     if (method === "input") {
       const senderId = String(params.client || "").slice(0, 64) || "default";
       const sender = viewer.clients.get(senderId) || { seen: Date.now() };
       sender.input = Date.now();
       viewer.clients.set(senderId, sender);
-      if (!tab || !viewer.frame) return { ok: false };
+      if (!tab) return { ok: false };
       const wc = tab.view.webContents;
       if (wc.isDestroyed()) return { ok: false };
       // The page sends page pixels (the frame's deviceWidth/Height space).

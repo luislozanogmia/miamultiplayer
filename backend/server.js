@@ -225,6 +225,14 @@ const CLERK_JWT_KEY = CLERK_CONFIG.jwtKey;
 const CLERK_ISSUER = CLERK_CONFIG.issuer;
 const MIAOS_CLERK_AUTH = CLERK_CONFIG.enabled;
 const MIAOS_PAGE_CSP = buildPageCsp(CLERK_CONFIG.issuerOrigin);
+// Only Mia's own player script runs; the site's images, styles and fonts load
+// from anywhere; nothing may call out (connect-src) or submit forms.
+const MIRROR_PAGE_CSP = [
+  "default-src 'none'", "script-src 'self'", "style-src 'self' 'unsafe-inline' https: http:",
+  "img-src https: http: data: blob:", "font-src https: http: data:", "media-src https: http: blob:",
+  "frame-src 'self' about: blob: data:", "child-src 'self' about: blob: data:", "connect-src 'none'",
+  "form-action 'none'", "base-uri 'none'", "object-src 'none'", "frame-ancestors 'self'",
+].join('; ');
 const CLERK_SUBJECT_META_KEY = 'clerk.installation.subject';
 const CLERK_EMAIL_META_KEY = 'clerk.installation.email';
 const CLERK_NAME_META_KEY = 'clerk.installation.name';
@@ -1008,6 +1016,17 @@ app.use((req, res, next) => {
   if (isDemoLibraryPath(req.path)) {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Content-Security-Policy', DEMO_LIBRARY_CSP);
+  }
+  // The mirrored web page (frontend/mirror.html) draws a site's own images,
+  // styles and fonts, so it gets its own policy: only Mia's player scripts
+  // run, nothing may call out, and the copied site sits in rrweb's inner
+  // frame with scripts disabled.
+  if (req.path === '/mirror.html') {
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    // A sandboxed (opaque-origin) page does not match 'self', so name this
+    // server's own address for the player scripts.
+    res.setHeader('Content-Security-Policy', MIRROR_PAGE_CSP.replace("script-src 'self'", `script-src 'self' ${req.protocol}://${req.get('host')}`)
+      .replace("style-src 'self'", `style-src 'self' ${req.protocol}://${req.get('host')}`));
   }
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');

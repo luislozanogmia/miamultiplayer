@@ -66,6 +66,11 @@ function createBrowserViewer({
       after: Number(req.query.after) || 0, width: Number(req.query.w) || 0, height: Number(req.query.h) || 0,
       client: String(req.query.client || '').slice(0, 64),
     }, 4000)));
+    // The page itself, as rrweb events since `after` (a full copy first).
+    routes.get('/mirror', requireAuth, (req, res) => send(res, call('mirror', {
+      after: Number(req.query.after) || 0, width: Number(req.query.w) || 0, height: Number(req.query.h) || 0,
+      client: String(req.query.client || '').slice(0, 64),
+    }, 8000)));
     routes.post('/input', requireInteractiveAuth, express.json({ limit: '16kb' }), (req, res) => {
       const body = req.body || {};
       if (!INPUTS.has(body.type)) return res.status(400).json({ error: 'unknown input' });
