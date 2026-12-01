@@ -61,8 +61,15 @@ function createConversationAttachmentStore({ repository, authorization, rootDir,
   const absoluteRoot = path.resolve(rootDir);
   const mimeTypes = new Set(allowedMimeTypes);
 
+  // Windows does not allow ":" in a folder name, and a Solo company id has
+  // two ("miaos:solo:<hash>"). On disk a ":" is written as "~", which no id
+  // contains. Files saved before keep the path recorded with them.
+  function diskSegment(value, field) {
+    return safeSegment(value, field).replace(/:/g, '~');
+  }
+
   function relativeStoragePath(companyId, conversationId, attachmentId) {
-    return path.join(safeSegment(companyId, 'companyId'), safeSegment(conversationId, 'conversationId'), safeSegment(attachmentId, 'attachmentId'));
+    return path.join(diskSegment(companyId, 'companyId'), diskSegment(conversationId, 'conversationId'), diskSegment(attachmentId, 'attachmentId'));
   }
 
   function absoluteStoragePath(relativePath) {
