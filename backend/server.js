@@ -6065,11 +6065,10 @@ function pendingAutomationAppReviews(owner, workspace) {
   const email = String(owner || '').trim().toLowerCase();
   if (!email || email !== String(DEFAULT_OWNER || '').trim().toLowerCase()) return [];
   const targetWorkspace = String(workspace || 'solo');
-  const catalog = automationGrantCatalog();
   return db.loadAll(conn, 'bots').filter((bot) => sameOwner(bot, email) && bot.status !== 'draft')
     .flatMap((bot) => (bot.automations || []).filter((automation) => automation.enabled === true
       && (automationTeamWorkspace(automation) || workspaceIdForRecord(bot)) === targetWorkspace
-      && automationAppGrants.read(conn, bot, automation, catalog).status !== 'valid')
+      && scheduledAppGrantStatus(bot, automation) !== 'valid')
       .map((automation) => ({ botId: bot.id, botName: bot.name, automationId: automation.id,
         name: automation.name, prompt: String(automation.prompt || '').slice(0, 1200),
         steps: Array.isArray(automation.steps) ? automation.steps.slice(0, 20).map((step) =>
