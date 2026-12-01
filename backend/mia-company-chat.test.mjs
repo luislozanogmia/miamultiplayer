@@ -94,7 +94,7 @@ test('Hub denies revoked channel access and an unavailable Hub fails explicitly'
   assert.ok(h.requests.every(p => p.endsWith('/messages/before/0')));
 });
 
-test('denied identity, workspace, session, personal agent and bot turns never fetch channel data', async t => {
+test('denied identity, workspace, session, non-user and bot turns never fetch channel data', async t => {
   const h = harness(t);
   for (const overrides of [{ userEmail: 'other@example.test' }, { session: null }, { headers: {} },
     { headers: { ...h.headers, 'x-mia-team-workspace': 'hub_' + other } },
@@ -104,7 +104,7 @@ test('denied identity, workspace, session, personal agent and bot turns never fe
   h.state.allowed = false;
   assert.equal((await h.call('chat_read', channelId)).code, 403);
   h.state.allowed = true;
-  h.target.miaUserTurnOwner = null; // Personal-agent and non-user dispatches have no Mia user grant.
+  h.target.miaUserTurnOwner = null; // Non-user dispatches have no Mia user grant.
   assert.equal((await h.call('chat_threads')).code, 403);
   h.target.miaUserTurnOwner = owner;
   h.target.browserDispatchActive = false; // A standalone goal continuation.
