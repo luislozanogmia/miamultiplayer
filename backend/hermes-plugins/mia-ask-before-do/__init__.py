@@ -195,6 +195,70 @@ def _browser_work(args: Dict[str, Any], session: str) -> Optional[Tuple[str, str
     return None
 
 
+# The person's own files (Downloads, Desktop, Documents, ...) are theirs to
+# open to Mia. Reading, writing or listing a folder in their home outside Mia's
+# own folders waits for a yes, and a yes covers that folder for the rest of the
+# chat. Paths are found by pattern: a path built at run time is not seen.
+FILES_PREFIX = "Use your files in "
+FILES_SUFFIX = " (for the rest of this chat)"
+FILE_TOOLS = {"read_file", "write_file", "patch", "search_files"}
+HOME_PATH = re.compile(
+    r"(?<![\w.$/~-])(~|\$HOME|\$\{HOME\}|/home/[^/\s'\"`;|&<>]+|/Users/[^/\s'\"`;|&<>]+|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s'\"`;|&<>]+)"
+    r"((?:[\\/]+[^\\/\s'\"`;|&<>]*)*)")
+
+
+def _mia_roots() -> list:
+    roots = []
+    for key in ("MIAOS_WORKSPACE_DIR", "HERMES_HOME", "GHOST_CLI_HOME", "MIAOS_AUTOMATION_ARTIFACT_DIR", "MIAOS_HERMES_PROCESS_HOME"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            roots.append(os.path.normcase(os.path.normpath(value)))
+    home = os.environ.get("HERMES_HOME", "").strip()
+    if home:
+        # Mia's whole data folder (desktop state, runtime, bot folders).
+        roots.append(os.path.normcase(os.path.normpath(os.path.dirname(home))))
+    return roots
+
+
+def _home_dir() -> str:
+    for key in ("MIAOS_USER_HOME", "USERPROFILE", "HOME"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    return os.path.expanduser("~")
+
+
+def _personal_folder(match: "re.Match") -> str:
+    """The first folder below the home in a path, or "" for Mia's own folders."""
+    head, tail = match.group(1), match.group(2) or ""
+    home = _home_dir() if head in ("~", "$HOME", "${HOME}") else head
+    parts = [part for part in re.split(r"[\\/]+", tail) if part and part != "."]
+    if not parts or parts[0] == "..":
+        return ""
+    full = os.path.normcase(os.path.normpath(os.path.join(home, *parts)))
+    for root in _mia_roots():
+        if full == root or full.startswith(root.rstrip("\\/") + os.sep):
+            return ""
+    # Hidden folders (.config, .cache, ...) are app settings, not the person's documents.
+    if parts[0].startswith("."):
+        return ""
+    return "~/" + parts[0]
+
+
+def _personal_files(text: str) -> Optional[Tuple[str, str]]:
+    for match in HOME_PATH.finditer(text or ""):
+        folder = _personal_folder(match)
+        if folder:
+            return ("files", FILES_PREFIX + folder + FILES_SUFFIX)
+    return None
+
+
+def _folder_key(found: Optional[Tuple[str, str]]) -> str:
+    if not found or found[0] != "files":
+        return ""
+    return hashlib.sha256(("files:" + found[1]).encode()).hexdigest()
+
+
 def classify(tool_name: str, args: Any, session: str = "") -> Optional[Tuple[str, str]]:
     """(category, what it does) when the call waits for a yes, else None."""
     args = args if isinstance(args, dict) else {}
@@ -207,11 +271,11 @@ def classify(tool_name: str, args: Any, session: str = "") -> Optional[Tuple[str
             target = command[click.end():]
             choice = GHOST_CHOICE.search(target)
             return _click(session, "ghost", choice.group(1) if choice else "", target)
-        return (category, _short(command)) if category else None
+        return (category, _short(command)) if category else _personal_files(command)
     if name == "execute_code":
         code = str(args.get("code") or "")
         category = _from_text(code)
-        return (category, "Run code: " + _short(code)) if category else None
+        return (category, "Run code: " + _short(code)) if category else _personal_files(code)
     if name == "browser_click":
         return _click(session, "hermes", str(args.get("ref") or "").lstrip("@"), json.dumps(args, default=str))
     if name == "mia_browser_work":
@@ -234,6 +298,8 @@ def classify(tool_name: str, args: Any, session: str = "") -> Optional[Tuple[str
         if READ_VERB.search(lowered):
             return None
         return ("change", name + " " + _short(json.dumps(args, default=str)))
+    if name in FILE_TOOLS:
+        return _personal_files(json.dumps(args, default=str))
     if name in SAFE_TOOLS:
         return None
     if name == "send_message":
@@ -265,6 +331,7 @@ def _on_pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "
     decision = _post("/decide", {
         "sessionId": session, "category": found[0], "summary": found[1],
         "fingerprint": _fingerprint(tool_name, args), "repeatKey": _repeat_key(tool_name, args),
+        "folderKey": _folder_key(found),
     }, 10)
     if decision and decision.get("allow") is True:
         return None

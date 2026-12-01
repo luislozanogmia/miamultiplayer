@@ -44,7 +44,7 @@ test('the pill cannot be pressed while downloading and restarts once ready', asy
   push({ phase: 'ready', version: '0.3.9' });
   assert.equal(node.disabled, false);
   assert.ok(node.classes.has('is-ready'));
-  assert.equal(node.parts['[data-update-text]'].textContent, 'Restart to update');
+  assert.equal(node.parts['[data-update-text]'].textContent, 'Restart Mia to update');
   node.listeners.click();
   assert.deepEqual(calls, ['install']);
   push({ phase: 'idle' });

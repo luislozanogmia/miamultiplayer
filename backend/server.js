@@ -6197,9 +6197,16 @@ function botMcpAppsFor(bot, askerEmail) {
 }
 // Scheduled runs use only the interactive owner's saved, still-current app
 // grant. Bot records and model-written automation proposals cannot edit it.
+// With no app added there is nothing to grant: the run has no apps, so it does
+// not wait for an app review the person cannot make.
+function scheduledAppGrantStatus(bot, automation) {
+  if (!sameOwner(bot, DEFAULT_OWNER)) return 'valid';
+  const catalog = automationGrantCatalog();
+  if (!catalog.length) return 'valid';
+  return automationAppGrants.read(conn, bot, automation, catalog).status;
+}
 cronSync.setScheduledMcpAppsPolicy({
-  approvalStatus: (bot, automation) => !sameOwner(bot, DEFAULT_OWNER) ? 'valid'
-    : automationAppGrants.read(conn, bot, automation, automationGrantCatalog()).status,
+  approvalStatus: scheduledAppGrantStatus,
   approvalStatusForJob: (job) => {
     const owned = cronSync.jobOwnerFromJob(job);
     if (!owned) return 'missing';
@@ -6207,8 +6214,7 @@ cronSync.setScheduledMcpAppsPolicy({
     const automation = bot && (owned.legacy
       ? (bot.automations || [])[0]
       : (bot.automations || []).find((item) => item.id === owned.automationId));
-    return bot && automation ? (!sameOwner(bot, DEFAULT_OWNER) ? 'valid'
-      : automationAppGrants.read(conn, bot, automation, automationGrantCatalog()).status) : 'missing';
+    return bot && automation ? scheduledAppGrantStatus(bot, automation) : 'missing';
   },
   approvedServers: (bot, automation) => {
     if (MIAOS_AGENT_SEARCH_ONLY || !bot || !sameOwner(bot, DEFAULT_OWNER)) return [];
@@ -6383,16 +6389,20 @@ app.post('/api/bots/interpret', requireAuth, async (req, res) => {
   }
   // The model reads the request; when it can't, the user tries again.
   // There is no keyword-built stand-in draft.
+  // Mia has already said the draft is coming, so a reply that is not a
+  // draft (a fast model sometimes answers in prose) gets one more try.
   let draft = null;
-  try {
-    const reply = await scheduleInference(
-      buildAgentSetupPrompt(intent, librarySkills),
-      'suggestion',
-      await inferenceOptionsForUser(req.userEmail, chatModelSelectionInferenceOptions(null, modelSelection))
-    );
-    draft = normalizeAgentDraft(reply, { intent, skills: librarySkills });
-  } catch (err) {
-    draft = null;
+  for (let attempt = 0; attempt < 2 && !draft; attempt += 1) {
+    try {
+      const reply = await scheduleInference(
+        buildAgentSetupPrompt(intent, librarySkills),
+        'suggestion',
+        await inferenceOptionsForUser(req.userEmail, chatModelSelectionInferenceOptions(null, modelSelection))
+      );
+      draft = normalizeAgentDraft(reply, { intent, skills: librarySkills });
+    } catch (err) {
+      draft = null;
+    }
   }
   if (!draft) {
     return res.status(502).json({ error: 'draft_unavailable', message: 'The model didn’t return a bot draft. Try again.' });
@@ -6890,7 +6900,8 @@ async function saveBotAutomationFromProposal(bot, proposal, { conversationId, co
   // The card says whether a job exists: drafts are never scheduled, and a
   // failed sync is retried at boot.
   const schedule = updatedBot.status === 'draft' ? 'draft'
-    : (savedBot.hermesCronJobIds && savedBot.hermesCronJobIds[record.id]) ? 'scheduled' : 'pending';
+    : scheduledAppGrantStatus(savedBot, record) !== 'valid' ? 'review'
+      : (savedBot.hermesCronJobIds && savedBot.hermesCronJobIds[record.id]) ? 'scheduled' : 'pending';
   return { record, savedBot, schedule };
 }
 

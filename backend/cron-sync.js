@@ -1544,6 +1544,11 @@ function automationChecklist(steps, reports, run, untilMs) {
   const current = working && latest.get(working.step) === working && !finished
     ? { step: working.step, text: steps[working.step - 1], note: String(working.note || '').slice(0, 300) }
     : null;
+  // A step the bot started but never closed is not still going once another
+  // step has started or the run has ended: it reads "unreported", not a spinner.
+  for (const item of items) {
+    if (item.state === 'working' && (!current || current.step !== item.n)) item.state = 'unreported';
+  }
   const needsYou = items.filter((item) => item.state === 'needs_you').pop() || null;
   return {
     runId: run ? run.executionId : null,

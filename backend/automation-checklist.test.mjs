@@ -47,7 +47,13 @@ test('a newer working report on another step replaces the current step', () => {
   const list = checklist([report(10, 1, 'working', 'Searching'), report(20, 3, 'working', 'Writing')]);
   assert.equal(list.current.step, 3);
   assert.equal(list.current.note, 'Writing');
-  assert.equal(list.steps[0].state, 'working', 'the earlier step keeps its own latest state');
+  assert.equal(list.steps[0].state, 'unreported', 'a step started but never closed stops spinning once another starts');
+});
+
+test('a step left working when the run ends reads unreported, not still going', () => {
+  const list = checklist([report(10, 1, 'working', 'Opening'), report(20, 2, 'done')], { ...RUNNING, status: 'completed' });
+  assert.deepEqual(states(list), ['unreported', 'done', 'unreported', 'unreported']);
+  assert.equal(list.current, null);
 });
 
 test('the latest working note on a step is the current note', () => {
@@ -87,7 +93,7 @@ test('once the bot works on a step again its needs_you is cleared', () => {
 test('a finished run marks silent steps unreported and has no current step', () => {
   const finished = { executionId: 'run-2', status: 'completed', startedAt: new Date(STARTED * 1000).toISOString() };
   const list = checklist([report(10, 1, 'done'), report(20, 2, 'working', 'Picking')], finished);
-  assert.deepEqual(states(list), ['done', 'working', 'unreported', 'unreported']);
+  assert.deepEqual(states(list), ['done', 'unreported', 'unreported', 'unreported'], 'a step left working ends unreported');
   assert.equal(list.current, null);
 });
 

@@ -466,3 +466,71 @@ print(json.dumps({
   assert.equal(approvalCard(result.batchDeleteSummary, 'verbose', '').line, 'Delete a sheet in Google Sheets');
   assert.equal(approvalCard('mcp__google__google_docs_append {"documentId":"d1"}', 'concise', '', true).line, 'Add to a document in Google Docs, and keep editing it in this reply');
 });
+
+test('a yes to one of the person\'s folders covers it for the rest of that chat, and nothing else', async () => {
+  const context = bound();
+  const { gate, turn, shown } = context;
+  turn();
+  const downloads = 'd'.repeat(64), desktop = 'e'.repeat(64);
+  const look = (fingerprint, folderKey) => gate.decide({ sessionId: 'stored', category: 'files',
+    summary: 'Use your files in ~/Downloads (for the rest of this chat)', fingerprint, folderKey });
+  const first = look('ls-downloads', downloads);
+  assert.equal(first.allow, false);
+  const answer = await asking(context, first.message, (request) => gate.answer({ id: request.id, requester: 'a@example.com', approved: true }));
+  assert.equal(answer.approved, true);
+  assert.equal(shown[0].summary, 'Use your files in ~/Downloads (for the rest of this chat)');
+  assert.equal(look('cat-downloads-a', downloads).allow, true, 'another file in the same folder');
+  assert.equal(look('ls-desktop', desktop).allow, false, 'another folder asks');
+  turn();
+  assert.equal(look('cat-downloads-b', downloads).allow, true, 'a later reply in the same chat');
+  assert.equal(gate.decide({ sessionId: 'stored', category: 'delete', summary: 'rm ~/Downloads/a', fingerprint: 'rm-downloads' }).allow, false,
+    'deleting there still asks');
+});
+
+test('a folder yes in one chat does not open it in another chat', async () => {
+  const context = bound();
+  const { gate, turn } = context;
+  turn();
+  const downloads = 'd'.repeat(64);
+  const first = gate.decide({ sessionId: 'stored', summary: 'Use your files in ~/Downloads (for the rest of this chat)', fingerprint: 'ls', folderKey: downloads });
+  await asking(context, first.message, (request) => gate.answer({ id: request.id, requester: 'a@example.com', approved: true }));
+  gate.bindTurn({ sessionId: 'other' }, { scope: 'c2:bot', conversationId: 'c2', enabled: true, requester: 'a@example.com', present: async () => async () => {} });
+  assert.equal(gate.decide({ sessionId: 'other', summary: 'Use your files in ~/Downloads (for the rest of this chat)', fingerprint: 'ls2', folderKey: downloads }).allow, false);
+});
+
+test('the card for a folder of the person\'s own files reads as written', () => {
+  assert.equal(approvalCard('Use your files in ~/Downloads (for the rest of this chat)').line,
+    'Use your files in ~/Downloads (for the rest of this chat)');
+});
+
+test('the plugin asks before Mia opens the person\'s own folders, not Mia\'s own', async () => {
+  const script = `
+import importlib.util, json, os, sys
+os.environ.update({"HOME": "/home/ana", "HERMES_HOME": "/home/ana/.miaos/hermes", "MIAOS_WORKSPACE_DIR": "/home/ana/Documents/mia"})
+spec = importlib.util.spec_from_file_location("gate", sys.argv[1] + "/__init__.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+calls = json.loads(sys.argv[2])
+print(json.dumps([m.classify(c[0], c[1]) for c in calls]))
+`;
+  const calls = [
+    ['terminal', { command: 'ls ~/Downloads' }],
+    ['read_file', { path: '/home/ana/Desktop/notes.txt' }],
+    ['write_file', { path: 'C:\\Users\\ana\\Documents\\r.txt', content: 'x' }],
+    ['execute_code', { code: 'open("/home/ana/Downloads/a.pdf").read()' }],
+    ['read_file', { path: '/home/ana/Documents/mia/plan.md' }],
+    ['read_file', { path: 'plan.md' }],
+    ['terminal', { command: 'cat /home/ana/.miaos/hermes/skills/a/SKILL.md' }],
+    ['terminal', { command: 'ls ~/.config' }],
+    ['terminal', { command: 'rm ~/Downloads/a.pdf' }],
+  ];
+  const { stdout } = await promisify(execFile)('python3', ['-c', script, pluginDir, JSON.stringify(calls)]);
+  const found = JSON.parse(stdout);
+  assert.deepEqual(found.slice(0, 4).map((item) => item[1]), [
+    'Use your files in ~/Downloads (for the rest of this chat)',
+    'Use your files in ~/Desktop (for the rest of this chat)',
+    'Use your files in ~/Documents (for the rest of this chat)',
+    'Use your files in ~/Downloads (for the rest of this chat)',
+  ]);
+  assert.deepEqual(found.slice(4, 8), [null, null, null, null], "Mia's own folders and app settings do not ask");
+  assert.equal(found[8][0], 'delete', 'deleting stays its own question');
+});

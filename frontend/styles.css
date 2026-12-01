@@ -3724,7 +3724,9 @@
   body.styled-skin .automation-proposal-card .agent-setup-field textarea,
   body.styled-skin .automation-proposal-card .agent-setup-field select{padding:5px 8px;border-radius:8px;font-size:13px;line-height:1.35;}
   body.styled-skin .automation-proposal-card .agent-setup-field textarea{min-height:0;max-height:118px;resize:none;field-sizing:content;}
-  body.styled-skin .automation-proposal-card .agent-setup-schedule-row{grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:6px;}
+  body.styled-skin .automation-proposal-card .agent-setup-schedule-row{grid-template-columns:repeat(auto-fit,minmax(124px,1fr));gap:6px;}
+  /* A time zone name (America/Monterrey) needs a whole row to be read. */
+  body.styled-skin .automation-proposal-card .agent-setup-schedule-row>[data-field="timezone"]{grid-column:1/-1;}
   body.styled-skin .automation-proposal-card .agent-setup-schedule-row>*{height:30px;padding:0 8px;border-radius:8px;font-size:13px;}
   body.styled-skin .automation-proposal-card .agent-setup-field>.automation-proposal-was{font-size:11px;line-height:1.3;font-weight:400;text-transform:none;letter-spacing:0;color:var(--sand-text-secondary);}
   body.styled-skin .automation-proposal-card .agent-setup-field.is-changed>span:first-child i{font-weight:400;}
@@ -4404,6 +4406,8 @@ body:has(.app-prompt-overlay.open, .drawer-overlay.open, .styled-scrim.open) .mi
 .private-agent-row{position:relative;}
 .private-agent-actions{position:absolute;top:4px;right:6px;display:none;gap:4px;}
 .private-agent-row:hover .private-agent-actions,.private-agent-row:focus-within .private-agent-actions{display:flex;}
+/* Rename and Delete are words, not icons: let each button be as wide as its word. */
+.private-agent-actions .chat-section-icon-btn{width:auto;height:20px;padding:0 7px;font-size:11px;white-space:nowrap;background:var(--sand-bg-elevated);}
 .private-agents-list:empty{display:none;}
 .chat-recents-group.is-collapsed .private-agents-list{display:none;}
 

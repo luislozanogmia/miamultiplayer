@@ -43,6 +43,8 @@ function actionLine(summary) {
   const raw = String(summary || 'this action');
   const browser = /^(?:Click |Close browser tab |Run page script |Browser )/.test(raw);
   if (!browser) {
+    const folder = /^Use your files in ~\/[^\s/\\]{1,80} \(for the rest of this chat\)$/.exec(raw)?.[0];
+    if (folder) return folder;
     const category = /^(Send a message|Run code|Run a script|Run saved browser steps|Click)/.exec(raw)?.[1];
     if (category === 'Run code') return 'Run code that can change or delete files';
     if (category) return category;
@@ -195,6 +197,22 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
   const sessions = new Map();
   const requests = new Map();
   const open = new Map();
+  // Folders of the person's own files they let Mia use, per chat. A yes lasts
+  // for that chat until Mia restarts; turning ask-before-do off needs none.
+  const folderGrants = new Map();
+  const MAX_FOLDER_GRANT_CHATS = 500;
+
+  function folderGranted(state, folder) {
+    const granted = folderGrants.get(String(state.conversationId || state.scope || ''));
+    return !!(folder && granted && granted.has(folder));
+  }
+  function grantFolder(state, folder) {
+    if (!folder) return;
+    const chat = String(state.conversationId || state.scope || '');
+    if (!folderGrants.has(chat) && folderGrants.size >= MAX_FOLDER_GRANT_CHATS) folderGrants.delete(folderGrants.keys().next().value);
+    if (!folderGrants.has(chat)) folderGrants.set(chat, new Set());
+    folderGrants.get(chat).add(folder);
+  }
 
   function dropRequests(state) {
     for (const request of state.blocked.values()) requests.delete(request.id);
@@ -287,7 +305,7 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
       }
       return this.decide(body);
     },
-    decide({ sessionId, summary, fingerprint, repeatKey }) {
+    decide({ sessionId, summary, fingerprint, repeatKey, folderKey }) {
       const id = String(sessionId || '');
       const what = String(summary || 'this action').slice(0, 1200);
       if (id.startsWith('cron_') && !sessions.has(id)) return { allow: false, message: scheduledRunMessage(what) };
@@ -297,12 +315,14 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
       if (!state.enabled) return { allow: true };
       const key = String(fingerprint || '');
       const repeat = /^[a-f0-9]{64}$/.test(String(repeatKey || '')) ? String(repeatKey) : '';
+      const folder = /^[a-f0-9]{64}$/.test(String(folderKey || '')) ? String(folderKey) : '';
+      if (folderGranted(state, folder)) return { allow: true };
       if (key && state.unlocked.delete(key)) return { allow: true };
       // More edits to an item the person already said yes to, in this same reply.
       if (repeat && state.repeatable.has(repeat)) return { allow: true };
       let request = state.blocked.get(key);
       if (!request) {
-        request = { id: crypto.randomUUID(), key, repeat, summary: what, state };
+        request = { id: crypto.randomUUID(), key, repeat, folder, summary: what, state };
         state.blocked.set(key, request);
         requests.set(request.id, request);
       }
@@ -322,6 +342,7 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
         const approved = status === 'approved' && state.epoch === epoch;
         if (approved) state.unlocked.add(request.key);
         if (approved && request.repeat) state.repeatable.add(request.repeat);
+        if (approved && request.folder) grantFolder(state, request.folder);
         return { approved, message: ANSWERS[approved ? 'approved' : status === 'approved' ? 'declined' : status] };
       })().catch(() => {
         requests.delete(request.id);

@@ -100,6 +100,20 @@ test('a cancelled or empty name creates nothing', async () => {
   assert.equal(h.calls.length, 0);
 });
 
+test('the app prompt answers {ok, text}: the text is the name, a cancel creates nothing', async () => {
+  const conversation = { id: 'c1', type: 'agent', name: 'Notes', metadata: { privateAgentId: AGENT.id } };
+  const h = harness({ promptAnswer: { ok: true, text: ' Notes ' }, responses: {
+    'POST /api/private-agents': { status: 201, data: { agent: AGENT } },
+    [`POST /api/private-agents/${AGENT.id}/conversation`]: { status: 200, data: { conversation } },
+  } });
+  await ui.create();
+  assert.deepEqual(h.calls[0].body, { name: 'Notes' });
+
+  const cancelled = harness({ promptAnswer: { ok: false, text: '' } });
+  await ui.create();
+  assert.equal(cancelled.calls.length, 0);
+});
+
 test('rename sends the new name and updates the open chat title', async () => {
   const h = harness({ promptAnswer: 'Desk', responses: {
     'GET /api/private-agents': { status: 200, data: { agents: [AGENT] } },

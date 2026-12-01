@@ -81,13 +81,19 @@
     }).catch(function(){ host.toast('Could not open this agent.'); });
   }
 
+  // The app's prompt answers {ok, text}; a cancelled one gives no name.
+  function promptText(answer){
+    if(answer && typeof answer === 'object') return answer.ok ? String(answer.text || '').trim() : '';
+    return String(answer || '').trim();
+  }
+
   function create(){
     if(!host || !solo()) return Promise.resolve();
     return host.prompt('', {
       title: 'New agent', message: 'Name your agent. It is private to you, runs on your computer, and keeps its own memory.',
       singleLine: true, maxLength: 40, inputLabel: 'Agent name', submitLabel: 'Create'
-    }).then(function(name){
-      name = String(name || '').trim();
+    }).then(function(answer){
+      var name = promptText(answer);
       if(!name) return;
       return host.api('/api/private-agents', {method:'POST', body:{name:name}}).then(function(res){
         if(res.status !== 201 || !res.data || !res.data.agent){ host.toast(messageFor(res, 'Could not create the agent.')); return; }
@@ -103,8 +109,8 @@
     if(!agent) return Promise.resolve();
     return host.prompt(agent.name, {
       title: 'Rename agent', message: 'Choose a new name.', singleLine: true, maxLength: 40, inputLabel: 'Agent name', submitLabel: 'Rename'
-    }).then(function(name){
-      name = String(name || '').trim();
+    }).then(function(answer){
+      var name = promptText(answer);
       if(!name || name === agent.name) return;
       return host.api('/api/private-agents/' + encodeURIComponent(agentId), {method:'PATCH', body:{name:name}}).then(function(res){
         if(res.status !== 200 || !res.data || !res.data.agent){ host.toast(messageFor(res, 'Could not rename the agent.')); return; }

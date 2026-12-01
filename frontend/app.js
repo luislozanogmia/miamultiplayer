@@ -7397,6 +7397,7 @@
       clientIdempotencyKey: event.clientIdempotencyKey || null,
       nativeDispatchId: event.metadata && typeof event.metadata.dispatchId === 'string' ? event.metadata.dispatchId : null,
       nativeProgress: !!(event.metadata && event.metadata.progress === true),
+      continuePressed: !!(event.metadata && event.metadata.continueCard === true) && event.senderType !== 'agent',
       nativeWorking: !!(event.metadata && event.metadata.progress === true && event.metadata.status === 'working'),
       nativeDiagnostic: !!(event.metadata && event.metadata.diagnostic === true),
       askBeforeDo: event.metadata && event.metadata.askBeforeDo && typeof event.metadata.askBeforeDo === 'object' ? event.metadata.askBeforeDo : null,
@@ -9476,7 +9477,8 @@
       };
       api('/api/bots/' + encodeURIComponent(found.bot.id) + '/automations/' + encodeURIComponent(found.automation.id) + '/run-now', {method:'POST', body:{}}).then(function(res){
         if(res.status !== 200 || !res.data || res.data.status !== 'started'){
-          var reason = res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
+          var reason = res.data && res.data.reason === 'app_review_required' ? 'Review this automation\u2019s connected apps and save, then run it.'
+            : res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
             : res.data && res.data.status === 'missing' ? 'Mia could not find its scheduled run. Save the automation again.'
               : res.data && (res.data.message || res.data.error) || 'Could not start this automation.';
           startFailed(reason);
@@ -12784,7 +12786,15 @@
   function displayBotBody(body){
     var visible = (!CHAT_SECURITY || !CHAT_SECURITY.sanitizeBotMessage)
       ? String(body || '') : CHAT_SECURITY.sanitizeBotMessage(body);
-    return isLegacyTaskFiller(visible) ? '' : visible;
+    return isLegacyTaskFiller(visible) ? '' : mediaLinesAsFileNames(visible);
+  }
+  // Hermes' "MEDIA:/full/path" attachment lines are for chat apps that send
+  // files. Here they read as the saved file's name.
+  function mediaLinesAsFileNames(text){
+    return String(text || '').replace(/^[ \t]*MEDIA:[ \t]*(\S+)[ \t]*$/gm, function(_line, file){
+      var name = file.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'file';
+      return 'Saved file: **' + name.replace(/[*_`\[\]]/g, '') + '**';
+    });
   }
 
   /* A department room's bot reply is signed "[AgentName] ..." so one room can
@@ -13053,7 +13063,12 @@
     chatContinued[eventId] = true;
     button.disabled = true;
     button.textContent = 'Continuing…';
-    Promise.resolve(sendActiveRoomMessage(chatContinueMessage(state.messages, eventId), threadRootId, null, roomId)).then(function(res){
+    var continueText = chatContinueMessage(state.messages, eventId);
+    // Shown as "You pressed Continue", not as words the person typed.
+    var continueSend = inHubRoom(roomId) || chatWs.activeKind === 'agent-setup'
+      ? sendActiveRoomMessage(continueText, threadRootId, null, roomId)
+      : sendNativeConversationEvent(continueText, threadRootId, null, roomId, {continueCard: true});
+    Promise.resolve(continueSend).then(function(res){
       // The chat may have redrawn while sending, so find the card again.
       var actions = el('[data-chat-continue-card="' + eventId + '"] .chat-approval-actions');
       if(res && (res.status === 200 || res.status === 201)){
@@ -14122,6 +14137,8 @@
   }
   function chatMsgHtml(m, grouped, opts){
     opts = opts || {};
+    // A Continue button press: the words go to the bot, the person sees what they did.
+    if(m.continuePressed && !m.deleted) return '<div class="chat-msg-system"><p>' + esc(isHumanSender(m.sender) ? 'You pressed Continue' : 'Continue') + '</p></div>';
     if(m.system){
       // A site's notification is a message from the site: its own icon with
       // Mia's dot, never an emoji, and it can be replied to in a thread.
@@ -15112,6 +15129,12 @@
       footerHtml = miaOnboardingChoicesHtml(m, state) + footerHtml;
       return chatMsgHtml(m, grouped, {footerHtml: footerHtml});
     }).join('');
+    // "<bot> is ready" belongs where the bot was made: once a newer message
+    // lands it is part of the past, so it stops following the chat's end.
+    if(botDraftFlow && botDraftFlow.phase === 'created' && mainMessages.some(function(m){ return (m.ts || 0) > (botDraftFlow.createdAtMs || 0); })){
+      state.botDraft = null;
+      botDraftFlow = null;
+    }
     html += miaBotDraftHtml(botDraftFlow, thread);
     if(state.thinking){
       // Who's replying, not what room this is: state.thinkingAgentName (set
@@ -18158,6 +18181,7 @@
     var pendingMsg = {
       id: 'pending-' + Date.now(),
       sender: chatSenderLabel(),
+      continuePressed: !!(extraMetadata && extraMetadata.continueCard === true),
       body: String(text || ''),
       ts: Date.now(),
       pending: true,
@@ -18431,6 +18455,7 @@
       if(!createdBotChatOpens(result.conversation)) return fail(botCreationRecoveryMessage(flow));
       flow.created = result.created;
       flow.conversation = result.conversation;
+      flow.createdAtMs = Date.now();
       flow.phase = 'created';
       answerMiaBotSetupRequest(roomId, flow, 'accepted', result.created && result.created.id);
       flow.automationHandedOff = handOffAgentSetupAutomation(result.conversation.id, flow.draft);

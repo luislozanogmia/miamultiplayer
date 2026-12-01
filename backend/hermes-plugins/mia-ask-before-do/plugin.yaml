@@ -1,6 +1,6 @@
 name: mia-ask-before-do
-version: "0.2.5"
-description: "Mia: actions that cannot be undone or that other people will see wait for the user's approval in the app. Mia's backend decides; this plugin only stops the call and asks."
+version: "0.2.6"
+description: "Mia: actions that cannot be undone, that other people will see, or that open the person's own folders wait for the user's approval in the app. Mia's backend decides; this plugin only stops the call and asks."
 author: "Mia"
 license: MIT
 hooks:

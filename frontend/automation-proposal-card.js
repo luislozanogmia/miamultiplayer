@@ -121,12 +121,14 @@
       return '<div class="automation-proposal-answered">Not set up: ' + esc(automation.name || 'automation') + '</div>';
     }
     // proposal.schedule: 'scheduled', 'draft' (the bot isn't set up, so
-    // nothing runs) or 'pending' (the job sync failed and retries at boot).
+    // nothing runs), 'review' (its connected apps wait for the owner's review)
+    // or 'pending' (the job sync failed and retries at boot).
     // A bot's own save (ask-before-do off) says what it did, not what you did.
     var verb = proposal.appliedByBot ? (proposal.action === 'update' ? 'Automation updated' : 'A new automation was created')
-      : proposal.schedule === 'draft' || proposal.schedule === 'pending' ? 'Saved'
+      : proposal.schedule === 'draft' || proposal.schedule === 'pending' || proposal.schedule === 'review' ? 'Saved'
       : proposal.action === 'update' ? 'Saved' : 'Turned on';
     var note = proposal.schedule === 'draft' ? ' It will run once this bot is set up; it’s still a draft.'
+      : proposal.schedule === 'review' ? ' It runs once you review its connected apps: open it in Automations and save.'
       : proposal.schedule === 'pending' ? ' It isn’t scheduled yet. Mia will try again when it restarts.'
       : '';
     return '<div class="automation-proposal-answered">' + verb + ': ' + esc(automation.name || 'automation') + ' · ' + esc(scheduleText(automation.schedule)) + '.' + note +
