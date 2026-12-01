@@ -20156,6 +20156,8 @@
       if(chatWs.activeKind === 'agent' && window.miaPrivateAgents.agentIdOf((chatWs.nativeConversations || []).filter(function(item){ return item.id === chatWs.activeRoomId; })[0]) === agentId){
         chatWs.activeLabel = name;
         renderChatHeaderBar();
+        // The empty message box asks "What should I ask <name>?".
+        syncInlineChatSuggestion();
       }
     },
     removed: function(agentId){
