@@ -30,7 +30,7 @@ SAFE_TOOLS = {
     "web_search", "web_extract", "x_search", "vision_analyze", "video_analyze",
     "image_generate", "video_generate", "text_to_speech", "skills_list", "skill_view",
     "skill_manage", "memory", "todo", "todo_list", "session_search", "clarify",
-    "delegate_task", "read_terminal", "close_terminal", "report_step",
+    "delegate_task", "fork_task", "fork_wait", "copies_read", "read_terminal", "close_terminal", "report_step",
     "browser_navigate", "browser_snapshot", "browser_scroll", "browser_back",
     "browser_press", "browser_type", "browser_console", "browser_get_images",
     "browser_vision", "browser_dialog",

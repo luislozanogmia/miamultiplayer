@@ -819,8 +819,9 @@ class HermesGatewayClient {
   }
 
   // Events for a session with no run() waiting: Hermes chains /goal
-  // continuation turns after a turn completes, and reports goal verdicts and
-  // control-state changes, all without a client request.
+  // continuation turns after a turn completes, starts a /loop wakeup turn when
+  // one is due, and reports goal verdicts, loop endings and control-state
+  // changes, all without a client request.
   handleUnsolicitedEvent(sessionId, type, payload) {
     const emit = (kind, data) => {
       if (!this.onSessionEvent) return;
@@ -850,6 +851,11 @@ class HermesGatewayClient {
     }
     if (type === 'status.update' && payload.kind === 'goal' && payload.text) {
       emit('goal.status', { text: String(payload.text) });
+      return;
+    }
+    // A /loop wakeup starting, and the loop finishing or pausing itself.
+    if (type === 'status.update' && payload.kind === 'loop' && payload.text) {
+      emit('loop.status', { text: String(payload.text) });
       return;
     }
     // Background workers keep going after the turn that started them.
@@ -1359,7 +1365,7 @@ class HermesGatewayClient {
     }
   }
 
-  // Run a Hermes slash command (/goal, /compress) on the
+  // Run a Hermes slash command (/goal, /loop, /compress) on the
   // conversation's session. Commands go through command.dispatch; sent as
   // prompt text they would only reach the model. A command that starts work
   // (setting a goal) answers with a notice plus the first turn's prompt.

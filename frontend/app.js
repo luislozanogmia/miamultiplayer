@@ -18913,52 +18913,78 @@
     renderChatSuggestions(); // was deferred while the popover was open
   }
 
-  // Slash commands the composer offers. Hermes runs goal/compact on
+  // Slash commands the composer offers. Hermes runs goal/loop/compact on
   // the chat's own session (Mia's, or a bot's own chat); /clear is a composer action that starts a
   // new conversation and never reaches the backend.
   var COMPOSER_SLASH_COMMANDS = [
     {name: 'goal', args: '<what to achieve>', desc: 'Keep working until it is done'},
+    {name: 'loop', args: '[5m] <what to repeat>', desc: 'Repeat this on a timer while Mia is open'},
     {name: 'compact', args: '', desc: 'Summarize earlier messages to free up context'},
     {name: 'clear', args: '', desc: 'Start a new conversation'}
   ];
-  var HERMES_SLASH_COMMAND_NAMES = ['goal', 'compact', 'compress'];
+  var HERMES_SLASH_COMMAND_NAMES = ['goal', 'loop', 'compact', 'compress'];
 
-  // The newest goal snapshot Hermes attached to one of Mia's or the bot's
-  // messages in this room: an object, null once cleared, or undefined when no
-  // goal was ever set. Anyone can put metadata on their own message, so only
-  // agent and bot events count.
-  function roomGoalState(roomId){
+  // The newest goal or loop snapshot Hermes attached to one of Mia's or the
+  // bot's messages in this room: an object, null once cleared, or undefined
+  // when none was ever set. Anyone can put metadata on their own message, so
+  // only agent and bot events count.
+  function roomGoalState(roomId, name){
+    var key = name || 'goal';
     var messages = roomId ? chatRoomState(roomId).messages : [];
     for(var i = messages.length - 1; i >= 0; i--){
       var event = messages[i].nativeEvent;
       var metadata = event && (event.senderType === 'agent' || event.senderType === 'bot') && event.metadata;
-      if(metadata && Object.prototype.hasOwnProperty.call(metadata, 'goal')) return metadata.goal;
+      if(metadata && Object.prototype.hasOwnProperty.call(metadata, key)) return metadata[key];
     }
     return undefined;
   }
 
-  // Shows a running or paused goal above the composer. The goal keeps
-  // working after the user leaves the chat, so its controls stay in reach.
+  // "every 5m", "every 1h 30m", or "at its own pace" for a loop that picks its own waits.
+  function loopCadenceText(loop){
+    if(loop.mode === 'self_paced') return 'at its own pace';
+    var seconds = Math.round(Number(loop.interval_seconds) || 0);
+    if(seconds <= 0) return '';
+    var parts = [[3600, 'h'], [60, 'm'], [1, 's']].map(function(unit){
+      var count = Math.floor(seconds / unit[0]);
+      seconds -= count * unit[0];
+      return count ? count + unit[1] : '';
+    }).filter(Boolean);
+    return 'every ' + parts.join(' ');
+  }
+
+  // Shows a running or paused goal, and a running or paused loop, above the
+  // composer. Both keep working after the user leaves the chat, so their
+  // controls stay in reach.
   function renderGoalChip(){
-    var chip = el('#ccGoalChip');
+    var offered = chatWs.activeKind === 'agent' && composerSlashCommands().length;
+    var goal = offered ? roomGoalState(chatWs.activeRoomId) : null;
+    var loop = offered ? roomGoalState(chatWs.activeRoomId, 'loop') : null;
+    var live = function(state, title){ return !!(state && title && (state.status === 'active' || state.status === 'paused')); };
+    drawControlChip('#ccGoalChip', 'goal', live(goal, goal && goal.title) ? {
+      label: 'Goal', title: goal.title, paused: goal.status === 'paused', end: 'clear', endLabel: 'Clear',
+      note: Number(goal.max_turns) > 0 ? 'turn ' + (Number(goal.turns_used) || 0) + '/' + Number(goal.max_turns) : ''
+    } : null);
+    drawControlChip('#ccLoopChip', 'loop', live(loop, loop && loop.prompt) ? {
+      label: 'Loop', title: loop.prompt, paused: loop.status === 'paused', end: 'stop', endLabel: 'Stop',
+      note: [loopCadenceText(loop), Number(loop.times) > 0 ? 'run ' + (Number(loop.ticks_fired) || 0) + '/' + Number(loop.times) : ''].filter(Boolean).join(' · ')
+    } : null);
+  }
+  function drawControlChip(selector, command, state){
+    var chip = el(selector);
     if(!chip) return;
-    var goal = chatWs.activeKind === 'agent' && composerSlashCommands().length ? roomGoalState(chatWs.activeRoomId) : null;
-    var live = !!(goal && goal.title && (goal.status === 'active' || goal.status === 'paused'));
-    chip.hidden = !live;
-    if(!live){ chip.innerHTML = ''; return; }
-    var paused = goal.status === 'paused';
-    var turns = Number(goal.max_turns) > 0 ? 'turn ' + (Number(goal.turns_used) || 0) + '/' + Number(goal.max_turns) : '';
-    chip.innerHTML = '<span class="cc-goal-dot' + (paused ? ' paused' : '') + '" aria-hidden="true"></span>' +
-      '<span class="cc-goal-label">' + (paused ? 'Goal paused' : 'Goal') + '</span>' +
-      '<span class="cc-goal-title" title="' + esc(goal.title) + '">' + esc(goal.title) + '</span>' +
-      (turns ? '<span class="cc-goal-turns">' + esc(turns) + '</span>' : '') +
-      '<button type="button" class="cc-goal-btn" data-goal-action="' + (paused ? 'resume' : 'pause') + '">' + (paused ? 'Resume' : 'Pause') + '</button>' +
-      '<button type="button" class="cc-goal-btn" data-goal-action="clear">Clear</button>';
+    chip.hidden = !state;
+    if(!state){ chip.innerHTML = ''; return; }
+    chip.innerHTML = '<span class="cc-goal-dot' + (state.paused ? ' paused' : '') + '" aria-hidden="true"></span>' +
+      '<span class="cc-goal-label">' + (state.paused ? state.label + ' paused' : state.label) + '</span>' +
+      '<span class="cc-goal-title" title="' + esc(state.title) + '">' + esc(state.title) + '</span>' +
+      (state.note ? '<span class="cc-goal-turns">' + esc(state.note) + '</span>' : '') +
+      '<button type="button" class="cc-goal-btn" data-' + command + '-action="' + (state.paused ? 'resume' : 'pause') + '">' + (state.paused ? 'Resume' : 'Pause') + '</button>' +
+      '<button type="button" class="cc-goal-btn" data-' + command + '-action="' + state.end + '">' + state.endLabel + '</button>';
     var roomId = chatWs.activeRoomId;
-    els('[data-goal-action]', chip).forEach(function(btn){
+    els('[data-' + command + '-action]', chip).forEach(function(btn){
       btn.addEventListener('click', function(){
         btn.disabled = true;
-        sendActiveRoomMessage('/goal ' + btn.getAttribute('data-goal-action'), null, null, roomId);
+        sendActiveRoomMessage('/' + command + ' ' + btn.getAttribute('data-' + command + '-action'), null, null, roomId);
       });
     });
   }

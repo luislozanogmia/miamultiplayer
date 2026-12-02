@@ -42,6 +42,10 @@ const GHOST_FIRST_PLUGIN = 'mia-ghost-first';
 const ASK_BEFORE_DO_PLUGIN = 'mia-ask-before-do';
 const PROVIDER_LIMITS_PLUGIN = 'mia-provider-limits';
 const ASK_BEFORE_DO_TOOLSET = 'mia_ask_before_do';
+// A bot's copies of itself (bot-copies.js). Every bot profile has the tools;
+// Mia's backend refuses them for a bot that has not been given copies.
+const COPIES_PLUGIN = 'mia-copies';
+const COPIES_TOOLSET = 'mia_copies';
 // These top-level lists describe profile intent; the pinned gateway uses its
 // full CLI defaults because Mia does not set platform_toolsets.cli. Google
 // MCP tools are additive, not a confinement boundary for other runtime tools.
@@ -56,7 +60,8 @@ const SEARCH_ONLY_TOOLSETS = Object.freeze(['web', 'todo', 'clarify']);
 const BOT_FULL_TOOLSETS = Object.freeze(['web', 'file', 'terminal', 'todo', 'clarify']);
 // Hermes gives every profile its full default tools (toolsets are not
 // enforced), so the one tool bots must not have is taken away here: bots
-// don't hand work to background subagents. Mia keeps delegation.
+// don't hand work to background subagents. Mia keeps delegation. A bot that
+// may make copies does it through the mia-copies plugin instead.
 const BOT_DISABLED_TOOLSETS = Object.freeze(['delegation']);
 function botToolsets({ searchOnly = MIAOS_AGENT_SEARCH_ONLY } = {}) {
   return [...(searchOnly ? SEARCH_ONLY_TOOLSETS : BOT_FULL_TOOLSETS)];
@@ -325,7 +330,7 @@ function existingProfileModel(config) {
 const COMPRESSION_THRESHOLD_TOKENS = 300000;
 function runtimeProfileConfig({
   toolsets, maxTurns, terminal, googleWorkspace = false, backgroundReview, editsBots = false, model = null, mcpApps = [],
-  disabledToolsets = [],
+  disabledToolsets = [], copies = false,
 }) {
   const lines = [
     MANAGED_MARKER,
@@ -333,6 +338,7 @@ function runtimeProfileConfig({
     'toolsets:',
     ...toolsets.map((name) => `  - ${name}`),
     `  - ${ASK_BEFORE_DO_TOOLSET}`,
+    ...(copies ? [`  - ${COPIES_TOOLSET}`] : []),
     'agent:',
     `  max_turns: ${maxTurns}`,
     '  coding_context: off',
@@ -402,6 +408,7 @@ function runtimeProfileConfig({
     `    - ${ASK_BEFORE_DO_PLUGIN}`,
     `    - ${PROVIDER_LIMITS_PLUGIN}`,
     ...(terminal && terminal.cwd ? [`    - ${GHOST_FIRST_PLUGIN}`] : []),
+    ...(copies ? [`    - ${COPIES_PLUGIN}`] : []),
   );
   // Google's server and your own MCP apps share one mcp_servers block.
   const google = googleWorkspace ? googleWorkspaceMcpConfig() : [];
@@ -454,7 +461,7 @@ function provisionBundledPlugin(profileDir, plugin) {
 
 function provisionRuntimeProfile({
   profilesRoot, profile, toolsets, maxTurns, terminal, googleWorkspace = false, backgroundReview, editsBots = false, mcpApps = [],
-  disabledToolsets = [],
+  disabledToolsets = [], copies = false,
 }) {
   const profileDir = path.join(profilesRoot, profile);
   const configPath = path.join(profileDir, 'config.yaml');
@@ -474,7 +481,7 @@ function provisionRuntimeProfile({
     throw new Error(`refusing to overwrite unmanaged Hermes profile: ${profile}`);
   }
   const next = runtimeProfileConfig({
-    toolsets, maxTurns, terminal, googleWorkspace, backgroundReview, editsBots, mcpApps, disabledToolsets,
+    toolsets, maxTurns, terminal, googleWorkspace, backgroundReview, editsBots, mcpApps, disabledToolsets, copies,
     model: ownedByMia ? existingProfileModel(existing) : null,
   });
 
@@ -485,6 +492,7 @@ function provisionRuntimeProfile({
   provisionBundledPlugin(profileDir, ASK_BEFORE_DO_PLUGIN);
   provisionBundledPlugin(profileDir, PROVIDER_LIMITS_PLUGIN);
   if (terminal && terminal.cwd) provisionBundledPlugin(profileDir, GHOST_FIRST_PLUGIN);
+  if (copies) provisionBundledPlugin(profileDir, COPIES_PLUGIN);
   for (const name of ['sessions', 'memories', 'skills', 'cron']) {
     fs.mkdirSync(path.join(profileDir, name), { recursive: true, mode: 0o700 });
   }
@@ -575,6 +583,7 @@ function provisionHermesBotProfile({
     profile: botProfileFor({ google, apps }),
     toolsets: botToolsets({ searchOnly }),
     disabledToolsets: [...BOT_DISABLED_TOOLSETS],
+    copies: true,
     maxTurns: searchOnly ? SEARCH_ONLY_TURN_LIMIT : FULL_AGENT_TURN_LIMIT,
     terminal: guardedWorkspaceTerminal({ profilesRoot, searchOnly, workspaceDir }),
     googleWorkspace: google === true,
@@ -695,6 +704,8 @@ module.exports = {
   GHOST_FIRST_PLUGIN,
   ASK_BEFORE_DO_PLUGIN,
   ASK_BEFORE_DO_TOOLSET,
+  COPIES_PLUGIN,
+  COPIES_TOOLSET,
   PROVIDER_LIMITS_PLUGIN,
   provisionBundledPlugin,
   provisionHermesAgentProfile,

@@ -980,6 +980,35 @@ test('a refused first connect attempt leaves one socket, so a reply is not also 
   assert.deepEqual(seen, [], 'the reply is not posted a second time as a goal continuation');
 });
 
+test('a loop wakeup Hermes starts, and the loop ending, reach the session listener', async () => {
+  const seen = [];
+  const gateway = scriptedGateway({
+    'session.create': createGoalSession,
+    'command.dispatch': (request, socket) => {
+      // The session's poller fires the first wakeup once the session is idle.
+      setTimeout(() => {
+        socket.push('status.update', { kind: 'loop', text: '↻ /loop wakeup #1 firing…' });
+        socket.push('message.start');
+        socket.push('message.delta', { text: 'Build is green.' });
+        socket.push('message.complete', { status: 'complete' });
+        socket.push('status.update', { kind: 'loop', text: '✓ Loop finished — ran 1/1 times.' });
+      }, 5);
+      return { type: 'exec', output: '↻ Loop set (every 5m): check the build' };
+    },
+  });
+  const client = new HermesGatewayClient({
+    url: 'ws://127.0.0.1:9121/api/ws', token: 't', WebSocketImpl: gateway.WebSocketImpl, env: {},
+    onSessionEvent: (sessionId, kind, data) => seen.push({ kind, data }),
+  });
+  const result = await client.runCommand({ name: 'loop', arg: '5m check the build --times 1', options: {} });
+  assert.equal(result.text, '↻ Loop set (every 5m): check the build');
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  client.close();
+  assert.deepEqual(seen.map((event) => event.kind), ['loop.status', 'turn.start', 'turn.complete', 'loop.status']);
+  assert.equal(seen[2].data.text, 'Build is green.');
+  assert.equal(seen[3].data.text, '✓ Loop finished — ran 1/1 times.');
+});
+
 test('reads the goal snapshot for the chip', async () => {
   const gateway = scriptedGateway({
     'session.control.read': () => ({ control: { goal: { title: 'ship it', status: 'active', turns_used: 3, max_turns: 20 } } }),

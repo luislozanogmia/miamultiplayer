@@ -41,6 +41,8 @@ const { EFFECTIVE_RELEASE_PROFILE, MIAOS_AGENT_SEARCH_ONLY } = require('./releas
 const { DEMO_FRAME_CSP, DEMO_LIBRARY_CSP, isDemoFramePath, isDemoLibraryPath } = require('./demo-frame-policy');
 const { provisionHermesWebSearchConfig } = require('./hermes-web-search-config');
 const { approvalCard } = require('./ask-before-do');
+const { copiesAllowed, validCopies, copiesNote, createBotCopies } = require('./bot-copy-turns');
+const botCopies = createBotCopies();
 const { localDateString } = require('./local-date');
 const { provisionHermesRuntimeProfiles, googleWorkspaceToolsConfigured, MCP_APP_PROFILES, botProfileFor } = require('./hermes-bot-profile');
 const botMcpRequests = require('./bot-mcp-requests');
@@ -6738,6 +6740,9 @@ registerResource({
     if (body.replyAlways !== undefined && typeof body.replyAlways !== 'boolean') {
       return 'replyAlways must be a boolean';
     }
+    if (!validCopies(body.copies)) {
+      return 'copies must be a whole number from 0 to 5';
+    }
     if (body.avatarColor !== undefined && !isValidAgentAvatarColor(body.avatarColor)) {
       return 'avatarColor must be a six-digit hex color or null';
     }
@@ -7570,9 +7575,12 @@ function nativePromptLine(event) {
   if (!body) return null;
   if (event.senderType === 'agent' || event.senderType === 'bot') {
     const bot = event.senderType === 'bot' ? db.loadOne(conn, 'bots', event.senderId) : null;
+    // A copy's summary reads as that copy, with the id its full text is read by.
+    const copy = event.metadata && event.metadata.copy;
     const name = event.senderId === 'gateway'
       ? 'Mia'
-      : (bot && bot.name ? bot.name : event.senderId);
+      : (copy && typeof event.metadata.agentName === 'string' ? `${event.metadata.agentName}, summary_id ${copy.summaryId}`
+        : (bot && bot.name ? bot.name : event.senderId));
     return `[${name}] ${body}`;
   }
   // A system line is the app speaking (a card's answer), not the person.
@@ -7698,7 +7706,7 @@ function aiModeHandoffReports(conversation) {
         companyId: entry.companyId, conversationId: entry.conversationId, latest: true, limit: 8, includeDeleted: false,
       });
       const reply = events.filter((event) => (event.senderType === 'bot' || event.senderType === 'agent')
-        && !(event.metadata && (event.metadata.progress === true || event.metadata.diagnostic === true || event.metadata.askBeforeDo))
+        && !(event.metadata && (event.metadata.progress === true || event.metadata.diagnostic === true || event.metadata.askBeforeDo || event.metadata.copy))
         && Date.parse(event.createdAt) >= entry.at && nativeEventText(event)).pop();
       if (reply) return { ...report, state: 'finished', report: nativeEventText(reply) };
       const dispatch = entry.dispatchId
@@ -8042,7 +8050,7 @@ function nativeHermesGatewaySeedMessages(systemPrompt, events, triggerId) {
 // (metadata.slashCommand) so a message that merely starts with "/" stays text.
 // /clear is a composer action (it starts a new conversation) and never
 // reaches the backend.
-const NATIVE_SLASH_COMMANDS = new Set(['goal', 'compact', 'compress']);
+const NATIVE_SLASH_COMMANDS = new Set(['goal', 'loop', 'compact', 'compress']);
 
 function nativeSlashCommand(trigger) {
   const metadata = trigger && trigger.metadata && typeof trigger.metadata === 'object' ? trigger.metadata : {};
@@ -8439,17 +8447,20 @@ const aiModeStepLabel = (tool) => {
   return (step && step.label) || 'Working';
 };
 
-// Hermes' goal state for the chip: an object, null (no goal), or undefined
-// when it could not be read (the chip then keeps what it had).
-async function nativeGoalSnapshot(sessionId) {
+// Hermes' goal or loop state for its chip: an object, null (none), or
+// undefined when it could not be read (the chip then keeps what it had).
+const NATIVE_CONTROL_COMMANDS = ['goal', 'loop'];
+async function nativeControlSnapshot(sessionId, name) {
   if (!sessionId) return undefined;
   try {
     const control = await readHermesGatewaySessionControl(sessionId);
-    return control && Object.prototype.hasOwnProperty.call(control, 'goal') ? (control.goal || null) : undefined;
+    return control && Object.prototype.hasOwnProperty.call(control, name) ? (control[name] || null) : undefined;
   } catch (_) {
     return undefined;
   }
 }
+// The line a loop's reply ends with to stop the loop; Hermes reads it, the chat does not show it.
+const LOOP_COMPLETE_LINE = /^[ \t]*LOOP_COMPLETE[ \t]*[.!]?[ \t]*$/gim;
 
 async function handleNativeHermesSessionEvent(sessionId, kind, data) {
   const target = nativeGatewaySessionConversations.get(String(sessionId || ''));
@@ -8467,22 +8478,32 @@ async function handleNativeHermesSessionEvent(sessionId, kind, data) {
         failureReason: data.failureReason,
       }))
       : String(data.text || '');
-    text = sanitizeChatReply(replyText)
+    const shown = sanitizeChatReply(replyText)
       .replace(/^\s*\[[^\]\n]{1,120}\]\s*/, '')
       .replace(new RegExp(`\\s*${signature}\\s*$`, 'i'), '')
       .trim();
+    text = shown.replace(LOOP_COMPLETE_LINE, '').trim();
     metadata.goalContinuation = true;
     // Like a normal bot reply, only files inside the bot's workspace attach.
     artifacts = target.agent
       ? cronSync.validateBotArtifacts(target.agent, Array.isArray(data.artifacts) ? data.artifacts : [])
       : [];
+    // A wakeup that only said the loop is done: Hermes' "Loop finished" line follows.
+    if (!text && shown && artifacts.length === 0) return;
   } else if (kind === 'goal.status') {
     text = String(data.text || '').trim();
     metadata.goalStatus = true;
     // "↻ Continuing toward goal" is progress; done/paused/failed need the user.
     metadata.goalFinal = !text.startsWith('↻');
-    const goal = await nativeGoalSnapshot(sessionId);
+    const goal = await nativeControlSnapshot(sessionId, 'goal');
     if (goal !== undefined) metadata.goal = goal;
+  } else if (kind === 'loop.status') {
+    text = String(data.text || '').trim();
+    // "↻ /loop wakeup #3 firing…" is followed by the wakeup's own reply.
+    if (text.startsWith('↻')) return;
+    metadata.loopStatus = true;
+    const loop = await nativeControlSnapshot(sessionId, 'loop');
+    if (loop !== undefined) metadata.loop = loop;
   } else {
     return;
   }
@@ -9766,9 +9787,9 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
           }),
         })
         : await runInferenceViaHermesGateway({ ...gatewayRunArgs, message: gatewayMessage });
-      if (slashCommand && gatewayResult && gatewayResult.sessionId && slashCommand.name === 'goal') {
-        const goal = await nativeGoalSnapshot(gatewayResult.sessionId);
-        if (goal !== undefined) gatewayResult.goal = goal;
+      if (slashCommand && gatewayResult && gatewayResult.sessionId && NATIVE_CONTROL_COMMANDS.includes(slashCommand.name)) {
+        const state = await nativeControlSnapshot(gatewayResult.sessionId, slashCommand.name);
+        if (state !== undefined) gatewayResult[slashCommand.name] = state;
       }
       noteHermesGatewayContract({
         resumedSessionId: resumedGatewaySessionId,
@@ -9823,6 +9844,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         googleWorkspaceActions.googleWorkspaceWriteKinds(message, safeGoogleRefs)
       )
       : '';
+    const maxCopies = copiesAllowed(agent);
     const turnMessage = [
       platformContext ? `Current Mia platform state for this turn (authoritative):\n${String(platformContext).trim()}` : '',
       googleActionInstruction,
@@ -9832,6 +9854,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       slashCommand || EFFECTIVE_RELEASE_PROFILE.agentSearchOnly ? '' : botMcpRequests.mcpAppsInstruction({
         apps: botMcpApps.apps, available: botMcpApps.available, canRequest: privateBotChat && botMcpApps.available }),
       sameSession ? newSkillsNotice(botPromptAgent, knownSkills) : '',
+      slashCommand || !maxCopies ? '' : copiesNote(maxCopies),
       nativePromptLine(trigger) || message,
       nativeSiteNoticeReplyNote(trigger, historyEvents),
       turnAttachments.note,
@@ -9843,6 +9866,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     ].filter(Boolean).join('\n\n');
     const botGatewayKey = nativeDispatchChainKey(dispatch);
     let activeBotRecord = null;
+    let copiesSession = null;
     const botRunArgs = {
       storedSessionId: sameSession
         ? conversation.metadata.hermesGatewaySessionId
@@ -9869,6 +9893,39 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         };
         activateBrowserRun(browserTarget, 'dispatch');
         nativeGatewaySessionConversations.set(String(session.sessionId), browserTarget);
+        // Copies of this bot (bot-copy-turns.js): each starts from the bot's
+        // instructions and this conversation, posts its summary here as the
+        // bot, and browses in the bot's own tab group.
+        if (maxCopies && !slashCommand) {
+          copiesSession = session;
+          botCopies.registerTurn(session, {
+            bot: { id: agent.id, name: agent.name },
+            max: maxCopies,
+            instructions: systemPrompt,
+            lines: [...transcript, nativePromptLine(trigger) || message],
+            // No dispatchId: a copy's summary is not the bot's reply.
+            post: (label, text, metadata) => createNativeDispatchReplyEvent(dispatch, trigger, {
+              type: replyEventType,
+              content: { text },
+              parentEventId,
+              clientIdempotencyKey: `copy-${metadata.copy.summaryId}`,
+              metadata: { runtime: 'hermes', agentName: label, ...metadata },
+            }),
+            activity: (label) => nativeConversationRealtime.publishActivity(dispatch.conversationId, {
+              dispatchId: dispatch.id, agentName: agent.name, at: Date.now(), step: dispatch.toolSteps || 0,
+              phase: 'start', tool: 'fork_task', label, kind: 'other', files: [],
+            }),
+            onLinked: (child) => nativeGatewaySessionConversations.set(child, browserTarget),
+            onUnlinked: (child) => {
+              if (nativeGatewaySessionConversations.get(child) === browserTarget) nativeGatewaySessionConversations.delete(child);
+            },
+            findSummary: (summaryId) => {
+              const found = allNativeConversationEvents({ companyId: dispatch.companyId, conversationId: dispatch.conversationId, includeDeleted: false })
+                .find((event) => event.metadata && event.metadata.copy && event.metadata.copy.summaryId === summaryId);
+              return found ? nativeEventText(found) : null;
+            },
+          });
+        }
         persistNativeHermesGatewaySession(conversation, trigger.id, session.storedSessionId, sessionKey);
       },
       signal,
@@ -9889,15 +9946,16 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         })
         : await runInferenceViaHermesGateway({ ...botRunArgs, message: turnMessage });
     } finally {
+      if (copiesSession) botCopies.endTurn(copiesSession);
       settleNativeFollowUpAtRunEnd(activeBotRecord);
       if (activeBotRecord && nativeActiveGatewaySessions.get(botGatewayKey) === activeBotRecord) {
         expireBrowserRun(nativeGatewaySessionConversations.get(String(activeBotRecord.sessionId)), 'dispatch');
         nativeActiveGatewaySessions.delete(botGatewayKey);
       }
     }
-    if (slashCommand && inferenceResult && inferenceResult.sessionId && slashCommand.name === 'goal') {
-      const goal = await nativeGoalSnapshot(inferenceResult.sessionId);
-      if (goal !== undefined) inferenceResult.goal = goal;
+    if (slashCommand && inferenceResult && inferenceResult.sessionId && NATIVE_CONTROL_COMMANDS.includes(slashCommand.name)) {
+      const state = await nativeControlSnapshot(inferenceResult.sessionId, slashCommand.name);
+      if (state !== undefined) inferenceResult[slashCommand.name] = state;
     }
     flushHermesProgress(inferenceResult && inferenceResult.text);
     throwIfNativeDispatchStopped(signal);
@@ -10063,6 +10121,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       ...nextStepMetadata,
       ...(slashCommand ? { slashCommand: slashCommand.name } : {}),
       ...(inferenceResult && inferenceResult.goal !== undefined ? { goal: inferenceResult.goal } : {}),
+      ...(inferenceResult && inferenceResult.loop !== undefined ? { loop: inferenceResult.loop } : {}),
     },
   });
   recordTidyPlanEvent(result, tidyPlan);
@@ -10297,7 +10356,7 @@ async function refreshNativeConversationTitle(dispatch) {
   const trigger = events.find((event) => event.id === dispatch.eventId);
   if (!trigger || trigger.senderType !== 'user' || nativeSlashCommand(trigger)) return;
   const said = events.filter((event) => ['user', 'agent', 'bot'].includes(event.senderType)
-    && nativeEventText(event) && !nativeSlashCommand(event) && !event.metadata?.goalStatus);
+    && nativeEventText(event) && !nativeSlashCommand(event) && !event.metadata?.goalStatus && !event.metadata?.loopStatus);
   const people = said.filter((event) => event.senderType === 'user');
   const conversation = nativeConversationRepository.getConversation(lookup);
   if (!conversation || !conversationTitles.shouldRetitle(people.length, conversation.metadata)) return;
@@ -10902,7 +10961,7 @@ let browserWorkWorkerBroker = null;
 let askBeforeDoGate = null;
 async function initializeAskBeforeDoGate() {
   const { createAskBeforeDoGate } = require('./ask-before-do');
-  askBeforeDoGate = await createAskBeforeDoGate({ scheduledRun: scheduledRunAskBeforeDo });
+  askBeforeDoGate = await createAskBeforeDoGate({ scheduledRun: scheduledRunAskBeforeDo, copies: botCopies });
   // In process.env so a gateway restarted after a clean slate inherits it too.
   // The token can only ask; a yes comes only from the user's own reply.
   process.env.GATEWAY_RELAY_MIA_ASK_BEFORE_DO_TOKEN = askBeforeDoGate.token;

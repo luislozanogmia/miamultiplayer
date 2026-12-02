@@ -280,6 +280,24 @@ candidate acceptance gate.
   History so multiple conversations with the same bot remain distinguishable.
 - **Website and app bookmarks.** Extend bookmarks beyond conversations so
   users can save and return to websites and apps from Mia.
+- **Agent omnipresence.** Many small watcher bots check one thing each (an
+  inbox, a payment, a page, a build) and do nothing but notice. When something
+  changes they notify one main agent, which decides what it means and what to
+  do, and passes to Mia only what needs the person. The main agent settles
+  routine cases from the person's earlier decisions; the rest reach the person
+  as a decision card with three short options plus "write your own". Watchers
+  stay cheap and step-by-step, with reasoning only in the main agent. They are
+  checked on a steady loop (every few minutes by day, longer at night) and
+  their instructions improve from what the main agent finds and from the
+  person's feedback.
+  Where this goes: the agent becomes an extension of the person, with that
+  person's memory, decisions and access, and it forks copies of itself for
+  parallel work. The levels above it are the company's people, whose agents
+  work together through the Hub. Users still think in SaaS terms today, so the
+  surface stays familiar for now: named bots by job, one chat with Mia, and a
+  needs-you inbox. The pieces underneath (a bot registry with status, a
+  decision log, Mia's check-in loop, the three-option decision card in Flow)
+  are useful today and are the base for this later.
 
 The remaining P3 items are sourced from a Sept 2026 competitive scan of Meta's
 Muse agent and Alexandr Wang's public product commentary.

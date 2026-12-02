@@ -183,6 +183,50 @@ test('a scheduled run follows its owner: off runs, on asks in the bot chat, no c
   assert.equal((await unknown.decideAny({ sessionId: 'subagent-1', summary: 'send' })).allow, false, 'other sessions unchanged');
 });
 
+test('a copy of a bot is tied to its bot\'s turn and only its writer may ask', async () => {
+  const context = bound();
+  const { gate, turn, shown } = context;
+  assert.equal(gate.linkCopy('stored', 'child'), false, 'no turn, no copy');
+  turn();
+  assert.equal(gate.linkCopy('stored', 'stored'), false, 'the bot\'s own session is never a copy');
+  assert.equal(gate.linkCopy('stored', ''), false);
+  assert.equal(gate.linkCopy('unknown', 'child'), false);
+  assert.equal(gate.linkCopy('stored', 'child'), true);
+  assert.equal(gate.linkCopy('live', 'child'), false, 'a known session is not linked again');
+  assert.deepEqual(gate.copyOf('child'), { scope: 'c1:bot', writer: false });
+  assert.equal(gate.copyOf('stored'), null);
+  const blocked = gate.decide({ sessionId: 'child', category: 'delete', summary: 'rm a.txt', fingerprint: 'rm-a' });
+  assert.equal(blocked.allow, false);
+  assert.match(blocked.message, /BLOCKED, nothing ran: rm a\.txt\. A copy does not do this/);
+  assert.equal(await gate.authorizeBrowser({ sessionId: 'child', summary: 'click Send' }), false);
+  assert.equal(shown.length, 0, 'nothing is put to the user for a copy that is not the writer');
+
+  assert.equal(gate.linkCopy('stored', 'writer', { writer: true }), true);
+  const asked = gate.decide({ sessionId: 'writer', category: 'delete', summary: 'rm a.txt', fingerprint: 'rm-a' });
+  const answer = await asking(context, asked.message, ({ id }) => gate.answer({ id, requester: 'a@example.com', approved: true }));
+  assert.equal(answer.approved, true);
+  assert.equal(gate.decide({ sessionId: 'child', summary: 'rm a.txt', fingerprint: 'rm-a' }).allow, false, 'the yes is not another copy\'s');
+  assert.equal(gate.decide({ sessionId: 'writer', summary: 'rm a.txt', fingerprint: 'rm-a' }).allow, true);
+
+  gate.unlinkCopy('child');
+  assert.equal(gate.copyOf('child'), null);
+  assert.match(gate.decide({ sessionId: 'child', summary: 'rm a.txt', fingerprint: 'rm-a' }).message, /Nobody can approve this here/);
+  gate.unlinkCopy('stored');
+  assert.equal(context.call().allow, false, 'unlinking never drops the bot\'s own session');
+  assert.match(context.call().message, /request_id/);
+  turn();
+  assert.equal(gate.copyOf('writer'), null, 'the bot\'s next turn drops its copies');
+});
+
+test('a copy that is not the writer is read-only with ask-before-do off', () => {
+  const { gate, turn } = bound({ enabled: false });
+  turn();
+  gate.linkCopy('stored', 'child');
+  gate.linkCopy('stored', 'writer', { writer: true });
+  assert.equal(gate.decide({ sessionId: 'child', summary: 'rm a.txt', fingerprint: 'rm-a' }).allow, false);
+  assert.equal(gate.decide({ sessionId: 'writer', summary: 'rm a.txt', fingerprint: 'rm-a' }).allow, true);
+});
+
 test('each turn reads the setting where promptInstructions puts it', async () => {
   const { readFile } = await import('node:fs/promises');
   const server = await readFile(new URL('./server.js', import.meta.url), 'utf8');

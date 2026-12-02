@@ -32,6 +32,13 @@ function scheduledRunMessage(summary) {
     + 'then carry on with the steps that do not depend on it, and list it in your final report.';
 }
 
+// A copy of a bot (see bot-copy-turns.js) only reads, researches and drafts, with
+// ask-before-do on or off. The one copy its bot marked writer asks like the bot.
+function copyMessage(summary) {
+  return `BLOCKED, nothing ran: ${summary}. A copy does not do this. Do not try it another way. `
+    + 'Carry on with the rest of your part and say in your summary exactly what is still needed, so the bot can do it.';
+}
+
 function noUserMessage(summary) {
   return `BLOCKED by ask-before-do, nothing ran: ${summary}. Nobody can approve this here. Report it as waiting for the user.`;
 }
@@ -231,6 +238,15 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
     if (!folderGrants.has(chat)) folderGrants.set(chat, new Set());
     folderGrants.get(chat).add(folder);
   }
+  const copies = new Map(); // a copy's session -> { scope, writer }
+
+  function forget(id) {
+    sessions.delete(id);
+    copies.delete(id);
+  }
+  function trim() {
+    while (sessions.size > MAX_SESSIONS) forget(sessions.keys().next().value);
+  }
 
   function dropRequests(state) {
     for (const request of state.blocked.values()) requests.delete(request.id);
@@ -270,13 +286,13 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
       state.repeatable = new Set();
       Object.assign(state, { scope, epoch: (state.epoch || 0) + 1, conversationId, enabled: enabled !== false, requester, present });
       scopes.set(scope, state);
-      for (const [id, assigned] of sessions) if (assigned === scope) sessions.delete(id);
+      for (const [id, assigned] of sessions) if (assigned === scope) forget(id);
       for (const id of [session.sessionId, session.storedSessionId]) {
         if (typeof id !== 'string' || !id) continue;
-        sessions.delete(id);
+        forget(id);
         sessions.set(id, scope);
       }
-      while (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
+      trim();
   }
 
   // A scheduled run binds once, on its first gated call, and keeps that scope
@@ -293,9 +309,9 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
     if (!state) {
       bind({ sessionId: id }, run);
     } else if (sessions.get(id) !== run.scope) {
-      sessions.delete(id);
+      forget(id);
       sessions.set(id, run.scope);
-      while (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
+      trim();
     }
     if (state) state.enabled = true;
     return null;
@@ -304,11 +320,29 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
   return {
     // Called once per user turn, before the turn is submitted.
     bindTurn: bind,
+    // Ties a copy's session to its bot's turn, so the writer copy's request
+    // shows in the bot's chat. A session the gate already knows is never
+    // turned into a copy, and the next turn of that chat drops the tie.
+    linkCopy(parentSessionId, childSessionId, { writer = false } = {}) {
+      const scope = sessions.get(String(parentSessionId || ''));
+      const child = String(childSessionId || '');
+      if (!scope || !child || sessions.has(child)) return false;
+      sessions.set(child, scope);
+      copies.set(child, { scope, writer: writer === true });
+      trim();
+      return copies.has(child);
+    },
+    unlinkCopy(childSessionId) {
+      const child = String(childSessionId || '');
+      if (copies.has(child)) forget(child);
+    },
+    copyOf(sessionId) { return copies.get(String(sessionId || '')) || null; },
     // Browser work has already resolved the real native target. Keep the tool
     // call suspended and consume this answer for this operation only.
     async authorizeBrowser({ sessionId, summary }) {
       const state = scopes.get(sessions.get(String(sessionId || '')));
-      if (!state) return false;
+      const copy = copies.get(String(sessionId || ''));
+      if (!state || (copy && !copy.writer)) return false;
       if (!state.enabled) return true;
       const epoch = state.epoch;
       const status = await showApproval(state, String(summary || 'this browser action'));
@@ -328,6 +362,8 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
       const what = String(summary || 'this action').slice(0, 1200);
       if (id.startsWith('cron_') && !sessions.has(id)) return { allow: false, message: scheduledRunMessage(what) };
       const state = scopes.get(sessions.get(id));
+      const copy = copies.get(id);
+      if (copy && !copy.writer) return { allow: false, message: copyMessage(what) };
       // Delegated work and unknown sessions have no user to answer them.
       if (!state) return { allow: false, message: noUserMessage(what) };
       if (!state.enabled) return { allow: true };
@@ -390,12 +426,14 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
   };
 }
 
-// options.scheduledRun: see createGateState.
+// options.scheduledRun: see createGateState. options.copies: a createBotCopies()
+// whose routes are served here too, behind the same token.
 async function createAskBeforeDoGate(options) {
   const state = createGateState(options);
   const token = crypto.randomBytes(32).toString('base64url');
   const expected = Buffer.from(`Bearer ${token}`);
-  const routes = { '/decide': (body) => state.decideAny(body), '/request': state.requestApproval };
+  const routes = { '/decide': (body) => state.decideAny(body), '/request': state.requestApproval,
+    ...(options && options.copies ? options.copies.routes({ linkCopy: state.linkCopy, unlinkCopy: state.unlinkCopy, copyOf: state.copyOf }) : {}) };
   const server = http.createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     const supplied = Buffer.from(String(req.headers.authorization || ''));
