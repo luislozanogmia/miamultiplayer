@@ -202,9 +202,16 @@ def _browser_work(args: Dict[str, Any], session: str) -> Optional[Tuple[str, str
 FILES_PREFIX = "Use your files in "
 FILES_SUFFIX = " (for the rest of this chat)"
 FILE_TOOLS = {"read_file", "write_file", "patch", "search_files"}
+# Windows homes come in three spellings: C:\Users\x, Git Bash's /c/Users/x
+# (Mia's terminal on Windows) and WSL's or Cygwin's /mnt/c/Users/x.
 HOME_PATH = re.compile(
-    r"(?<![\w.$/~-])(~|\$HOME|\$\{HOME\}|/home/[^/\s'\"`;|&<>]+|/Users/[^/\s'\"`;|&<>]+|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s'\"`;|&<>]+)"
+    r"(?<![\w.$/~%-])(~|\$HOME|\$\{HOME\}|\$USERPROFILE|\$\{USERPROFILE\}|\$env:USERPROFILE|%USERPROFILE%"
+    r"|/home/[^/\s'\"`;|&<>]+|/Users/[^/\s'\"`;|&<>]+"
+    r"|(?:/mnt|/cygdrive)?/[A-Za-z]/Users/[^/\s'\"`;|&<>]+|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s'\"`;|&<>]+)"
     r"((?:[\\/]+[^\\/\s'\"`;|&<>]*)*)")
+
+
+HOME_WORDS = ("~", "$HOME", "${HOME}", "$USERPROFILE", "${USERPROFILE}", "$env:USERPROFILE", "%USERPROFILE%")
 
 
 def _mia_roots() -> list:
@@ -231,7 +238,11 @@ def _home_dir() -> str:
 def _personal_folder(match: "re.Match") -> str:
     """The first folder below the home in a path, or "" for Mia's own folders."""
     head, tail = match.group(1), match.group(2) or ""
-    home = _home_dir() if head in ("~", "$HOME", "${HOME}") else head
+    if head in HOME_WORDS:
+        home = _home_dir()
+    else:
+        drive = re.match(r"(?:/mnt|/cygdrive)?/([A-Za-z])(/Users/.*)$", head)
+        home = drive.group(1).upper() + ":" + drive.group(2) if drive else head
     parts = [part for part in re.split(r"[\\/]+", tail) if part and part != "."]
     if not parts or parts[0] == "..":
         return ""
@@ -239,8 +250,9 @@ def _personal_folder(match: "re.Match") -> str:
     for root in _mia_roots():
         if full == root or full.startswith(root.rstrip("\\/") + os.sep):
             return ""
-    # Hidden folders (.config, .cache, ...) are app settings, not the person's documents.
-    if parts[0].startswith("."):
+    # Hidden folders (.config, .cache, ...) and Windows' AppData are app
+    # settings, not the person's documents.
+    if parts[0].startswith(".") or parts[0].lower() == "appdata":
         return ""
     return "~/" + parts[0]
 

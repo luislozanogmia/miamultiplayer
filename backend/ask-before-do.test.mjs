@@ -522,6 +522,10 @@ print(json.dumps([m.classify(c[0], c[1]) for c in calls]))
     ['terminal', { command: 'cat /home/ana/.miaos/hermes/skills/a/SKILL.md' }],
     ['terminal', { command: 'ls ~/.config' }],
     ['terminal', { command: 'rm ~/Downloads/a.pdf' }],
+    ['terminal', { command: 'ls -la "/c/Users/ana/Downloads" | head' }],
+    ['terminal', { command: 'ls /mnt/c/Users/ana/Desktop' }],
+    ['terminal', { command: 'dir %USERPROFILE%\\Documents' }],
+    ['terminal', { command: 'ls /c/Users/ana/AppData/Roaming/Mia/runtime' }],
   ];
   const { stdout } = await promisify(execFile)('python3', ['-c', script, pluginDir, JSON.stringify(calls)]);
   const found = JSON.parse(stdout);
@@ -533,4 +537,10 @@ print(json.dumps([m.classify(c[0], c[1]) for c in calls]))
   ]);
   assert.deepEqual(found.slice(4, 8), [null, null, null, null], "Mia's own folders and app settings do not ask");
   assert.equal(found[8][0], 'delete', 'deleting stays its own question');
+  assert.deepEqual(found.slice(9, 12).map((item) => item[1]), [
+    'Use your files in ~/Downloads (for the rest of this chat)',
+    'Use your files in ~/Desktop (for the rest of this chat)',
+    'Use your files in ~/Documents (for the rest of this chat)',
+  ], 'Git Bash, WSL and cmd spellings of a Windows home ask too');
+  assert.equal(found[12], null, "Windows' AppData is app settings");
 });
