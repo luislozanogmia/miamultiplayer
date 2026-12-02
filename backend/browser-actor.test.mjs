@@ -209,7 +209,8 @@ test('Mia app actions also reject a completed or expired Hermes session', () => 
   const end = source.indexOf('  postCard(target, proposal)', start);
   const sessions = new Map();
   const context = { Date, String, nativeGatewaySessionConversations: sessions,
-    nativeConversationService: { getConversation: () => ({ id: 'chat' }) } };
+    nativeCompanyId: (kind, owner) => `local:${kind}:${owner}`, DEFAULT_WORKSPACE_ID: 'default',
+    nativeConversationService: { getConversation: () => ({ id: 'chat', type: 'agent', createdBy: 'owner', metadata: {} }) } };
   const { resolveTurn } = vm.runInNewContext('({' + source.slice(start, end) + '})', context);
   const target = { companyId: 'local:solo:owner', conversationId: 'chat', browserActiveUntil: Date.now() + 60_000 };
   sessions.set('run', target);

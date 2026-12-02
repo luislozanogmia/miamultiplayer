@@ -2372,6 +2372,9 @@
     }
     var title = el('#harnessOnboardingTitle');
     if(title) title.textContent = 'Connect your AI';
+    // Mia cannot work without a model, so first setup has no close button.
+    var closeButton = el('#harnessOnboardingClose');
+    if(closeButton) closeButton.hidden = !harnessSettingsCache.onboardingComplete;
     renderHarnessConnectionActions();
     renderHarnessFooterActions();
   }
