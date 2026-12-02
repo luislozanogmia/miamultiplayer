@@ -622,6 +622,8 @@ function resultHtml(){
 function askHtml(a){
   if(a.status!=='pending')return '<div class="panel ask"><span class="lbl">'+(a.status==='approved'?'Approved':a.status==='declined'?'Not approved':'No longer open')+'</span>'+(a.line?'<p>'+esc(a.line)+'</p>':'')+'</div>';
   return '<div class="panel ask open"><span class="lbl">'+(a.by?esc(a.by)+' needs you':'Needs you')+'</span><b>Do you approve?</b>'+(a.line?'<p>'+esc(a.line)+'</p>':'')+(a.summary?'<pre>'+esc(a.summary)+'</pre>':'')+
+    // Every file a delete names, when the line shows only some.
+    (a.items&&a.items.length?'<details class="ask-items"><summary>Details</summary><pre>'+esc(a.items.join('\n'))+'</pre></details>':'')+
     '<div class="acts"><button class="btn primary" data-ask="'+esc(a.id)+'" data-ok="1">Yes</button><button class="btn" data-ask="'+esc(a.id)+'" data-ok="0">No</button></div></div>';
 }
 // A new bot Mia drafted. The draft and the creation are the app's (the card in Mia's chat there);
@@ -1080,7 +1082,7 @@ function onEvent(ev){
   if(meta.askBeforeDo&&meta.askBeforeDo.id){
     var q=meta.askBeforeDo,old=R.asks.filter(function(a){return a.id===q.id;})[0];
     if(old){if(old.status==='pending')old.status=q.status;}
-    else{R.asks.push({id:q.id,line:str(q.line,300),summary:str(q.summary,600),status:q.status||'pending'});if(q.status==='pending')speak(tandem?'I need your OK: '+str(q.line,160)+'. Say yes or no.':'I need your OK before I go on.');}
+    else{R.asks.push({id:q.id,line:str(q.line,300),summary:str(q.summary,600),items:Array.isArray(q.items)?q.items.filter(function(i){return typeof i==='string';}).slice(0,200):[],status:q.status||'pending'});if(q.status==='pending')speak(tandem?'I need your OK: '+str(q.line,160)+'. Say yes or no.':'I need your OK before I go on.');}
     redraw();return;
   }
   if((ev.senderType!=='agent'&&ev.senderType!=='bot')||ev.deletedAt||meta.progress===true||meta.diagnostic===true||!R.sent)return;

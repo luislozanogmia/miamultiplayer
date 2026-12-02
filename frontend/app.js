@@ -435,7 +435,8 @@
       confirm.className = 'btn app-confirm-danger';
       confirm.textContent = confirmLabel || 'Delete';
 
-      actions.appendChild(cancel);
+      if(options.infoOnly) confirm.className = 'btn';
+      else actions.appendChild(cancel);
       actions.appendChild(confirm);
       card.appendChild(copy);
       card.appendChild(actions);
@@ -461,7 +462,7 @@
       confirm.addEventListener('click', function(){ finish(true); });
       overlay.addEventListener('click', function(event){ if(event.target === overlay) finish(false); });
       document.addEventListener('keydown', onKeydown);
-      (options.fileList ? cancel : confirm).focus();
+      (options.fileList && !options.infoOnly ? cancel : confirm).focus();
     });
   }
   function appPrompt(initialText, options){
@@ -3214,7 +3215,7 @@
       : (a.department ? [a.department] : guessDepartmentsFor(a.instructions));
     return {
       id: a.id, name: a.name, brief: excerpt(a.instructions, 120),
-      state: stateMap[a.status] || 'watch', model: a.model, isBuiltin: a.builtin === true,
+      state: stateMap[a.status] || 'watch', model: a.model, modelProvider: a.modelProvider || '', isBuiltin: a.builtin === true,
       agentId: a.builtin === true ? a.id : null,
       updatedAt: a.updatedAt, createdAt: a.createdAt,
       runs: '—', last: 'never run', instructions: a.instructions, skills: a.skills,
@@ -13130,7 +13131,21 @@
       '<div class="chat-approval-title">Do you approve?</div>' +
       (request.line ? '<div class="chat-approval-line">' + esc(request.line) + '</div>' : '') +
       (request.summary ? '<pre class="chat-approval-action">' + esc(request.summary) + '</pre>' : '') +
-      '<div class="chat-approval-actions">' + askBeforeDoActionsHtml(request) + '</div></div>';
+      '<div class="chat-approval-actions">' + askBeforeDoActionsHtml(request) +
+      (askBeforeDoItems(request).length ? '<button type="button" class="chat-approval-button chat-approval-details" data-ask-before-do-details="' + esc(request.id) + '">Details</button>' : '') +
+      '</div></div>';
+  }
+  // Every file a delete names, when the line can show only some of them.
+  function askBeforeDoItems(request){
+    return request && Array.isArray(request.items) ? request.items.filter(function(item){ return typeof item === 'string' && item; }) : [];
+  }
+  function showAskBeforeDoDetails(id){
+    var found = null;
+    var messages = (chatWs.activeRoomId && chatRoomState(chatWs.activeRoomId).messages) || [];
+    messages.forEach(function(message){ if(message.askBeforeDo && message.askBeforeDo.id === id) found = message.askBeforeDo; });
+    var items = askBeforeDoItems(found);
+    if(!items.length) return;
+    appConfirm(items.length + (items.length === 1 ? ' file or folder' : ' files and folders') + ':\n\n' + items.join('\n'), 'Close', {fileList:true, infoOnly:true});
   }
 
   function openAskBeforeDoRequest(roomId){
@@ -13155,6 +13170,8 @@
   }
 
   document.addEventListener('click', function(event){
+    var details = event.target.closest && event.target.closest('[data-ask-before-do-details]');
+    if(details) return showAskBeforeDoDetails(details.getAttribute('data-ask-before-do-details'));
     var button = event.target.closest && event.target.closest('[data-ask-before-do]');
     if(!button) return;
     button.disabled = true;
@@ -16806,7 +16823,8 @@
     var places = bench ? agentDepartments(bench).length : 0;
     return '<section class="cip-section"><div class="cip-routines-head"><span class="cip-routines-title">Bot settings</span></div>' +
       row('Model', '<span id="cipModelValue">' + esc(tags ? tags.textContent.trim() : '') + '</span>', 'data-bot-setting="model"') +
-      (agent ? row('Instructions', '', 'data-bot-setting="edit"') + row('Workplaces', places ? String(places) : '', 'data-bot-setting="edit"') + row('Avatar color', color, 'data-bot-setting="edit"') : '') + '</section>';
+      (agent ? row('Instructions', '', 'data-bot-setting="edit"') + row('Workplaces', places ? String(places) : '', 'data-bot-setting="edit"') + row('Avatar color', color, 'data-bot-setting="edit"') : '') +
+      (bench && !hubWorkspace() ? '<button type="button" class="cip-setting-row cip-setting-danger" data-bot-setting="archive"><span class="cip-setting-label">Archive bot</span></button>' : '') + '</section>';
   }
   // The same editor the details pane opens, from the conversation's menu.
   function openActiveBotSettings(){
@@ -16878,9 +16896,11 @@
           if(picker) picker.click();
           return;
         }
+        var archive = button.getAttribute('data-bot-setting') === 'archive';
         loadBenchAgents().then(function(){
           var bench = detailsBotRecord(agent);
           if(!bench){ showBenchToast('Bot editor is unavailable right now'); return; }
+          if(archive) return deleteBenchAgent(bench);
           openEditCinema(bench.id);
           chatInfo.editFromDetails = chatInfo.mode === 'agent-edit';
         });
@@ -18505,7 +18525,9 @@
         name: 'Mia',
         tag: agentTagFor('Mia') || 'Agent',
         intro: 'Review the draft. Edit any field, then accept it.',
-        confirmCopy: 'Ready to create it?',
+        // The bot runs on the model picked in this chat; say which.
+        confirmCopy: 'Ready to create it?' + (selectedConnectedBotModel() && el('#ccModelTags') && el('#ccModelTags').textContent.trim()
+          ? ' It will run on ' + el('#ccModelTags').textContent.trim() + ', the model picked in this chat.' : ''),
         confirmLabel: 'Accept',
         busyLabel: 'Creating…',
         hideLater: true
@@ -22763,8 +22785,14 @@
         picker.selection.speed = cached.speed === 'fast' && !item.fast ? 'normal' : cached.speed;
         return;
       }
-      item = currentEntry(all);
-      setEntry(item, true);
+      // A bot's chat starts on the bot's own model, the one it was made with.
+      var scope = chatModelSelectionScope();
+      var bot = scope && findBenchAgentByServerId(scope.slice(4));
+      item = bot && bot.model && all.filter(function(candidate){
+        return String(candidate.model).toLowerCase() === String(bot.model).toLowerCase()
+          && (!bot.modelProvider || candidate.provider === bot.modelProvider);
+      })[0];
+      setEntry(item || currentEntry(all), true);
     }
 
     function stage(){

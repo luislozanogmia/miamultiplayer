@@ -66,7 +66,7 @@ function plainName(value) {
   if (['.', './'].includes(text)) return 'this folder';
   if (['~', '~/', '$HOME'].includes(text)) return 'your home folder';
   if (!text || SECRETISH.test(text) || text.length > 80) return '';
-  return text.replace(/\/+$/, '').split('/').pop() || text;
+  return text.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || text;
 }
 function listOf(names) {
   const named = names.map(plainName).filter(Boolean);
@@ -74,6 +74,18 @@ function listOf(names) {
   if (named.length === 1) return named[0];
   if (named.length <= 3) return `${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}`;
   return `${named.slice(0, 2).join(', ')} and ${named.length - 2} more`;
+}
+// The files a delete names, as the card's Details list shows them: the home
+// folder as ~, nothing that looks like a key, at most MAX_ITEMS.
+const MAX_ITEMS = 200;
+function shownItems(items) {
+  const shown = [];
+  for (const item of Array.isArray(items) ? items.slice(0, MAX_ITEMS) : []) {
+    const text = String(item || '').replace(/^['"]|['"]$/g, '').trim()
+      .replace(/^(?:\/home\/[^/\s]+|\/Users\/[^/\s]+|(?:\/mnt|\/cygdrive)?\/[A-Za-z]\/Users\/[^/\s]+|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s]+)(?=$|[\\/])/i, '~');
+    if (text && text.length <= 300 && !SECRETISH.test(text) && !shown.includes(text)) shown.push(text);
+  }
+  return shown;
 }
 function hostOf(text) {
   const url = /https?:\/\/[^\s'"]+/i.exec(text);
@@ -170,17 +182,23 @@ function describeSegment(segment) {
   return tool ? `Run the command ${plainName(tool) || 'shown'}` : 'Do this action';
 }
 
-function approvalCard(summary, chatOutput, whatHappens, repeatable = false) {
-  const line = actionLine(summary) + (repeatable ? ', and keep editing it in this reply' : '');
+// items: the files a delete names. The line names them, and past three the
+// card's Details button lists every one.
+function approvalCard(summary, chatOutput, whatHappens, repeatable = false, items = []) {
+  const shown = shownItems(items);
+  const named = shown.length ? listOf(shown) : '';
+  const base = actionLine(summary);
+  const line = (named && !/^Move /.test(base) ? `Delete ${named}` : base) + (repeatable ? ', and keep editing it in this reply' : '');
   const text = `Do you approve?\n\n${line}`;
-  if (chatOutput !== 'verbose') return { text, line };
+  const list = shown.length > 3 ? { items: shown } : {};
+  if (chatOutput !== 'verbose') return { text, line, ...list };
   // The raw gate summary can contain command arguments, connector data, or a
   // credential-bearing URL. It is authority for the exact-call gate, not chat
   // or event metadata. Verbose mode explains the scope without persisting it.
   const detail = repeatable
     ? 'This approval covers that action and further edits to the same document in this reply.'
     : 'This approval covers this action once in this reply.';
-  return { text: `${text}\n\n${detail}`, line, summary: line };
+  return { text: `${text}\n\n${detail}`, line, summary: line, ...list };
 }
 
 const ANSWERS = {
@@ -225,11 +243,11 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
     approval.finish(status);
   }
 
-  async function showApproval(state, summary, whatHappens = '', repeatable = false) {
+  async function showApproval(state, summary, whatHappens = '', repeatable = false, items = []) {
     const id = crypto.randomUUID();
     const epoch = state.epoch;
     let record;
-    try { record = await state.present({ id, summary, whatHappens, repeatable, requester: state.requester }); }
+    try { record = await state.present({ id, summary, whatHappens, repeatable, items, requester: state.requester }); }
     catch (_) { return 'declined'; }
     if (state.epoch !== epoch || scopes.get(state.scope) !== state) {
       await record('declined');
@@ -305,7 +323,7 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
       }
       return this.decide(body);
     },
-    decide({ sessionId, summary, fingerprint, repeatKey, folderKey }) {
+    decide({ sessionId, summary, fingerprint, repeatKey, folderKey, items }) {
       const id = String(sessionId || '');
       const what = String(summary || 'this action').slice(0, 1200);
       if (id.startsWith('cron_') && !sessions.has(id)) return { allow: false, message: scheduledRunMessage(what) };
@@ -322,7 +340,7 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
       if (repeat && state.repeatable.has(repeat)) return { allow: true };
       let request = state.blocked.get(key);
       if (!request) {
-        request = { id: crypto.randomUUID(), key, repeat, folder, summary: what, state };
+        request = { id: crypto.randomUUID(), key, repeat, folder, summary: what, items: Array.isArray(items) ? items.slice(0, MAX_ITEMS).map(String) : [], state };
         state.blocked.set(key, request);
         requests.set(request.id, request);
       }
@@ -336,7 +354,7 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
       request.answer = (async () => {
         const { state } = request;
         const epoch = state.epoch;
-        const status = await showApproval(state, request.summary, whatHappens, !!request.repeat);
+        const status = await showApproval(state, request.summary, whatHappens, !!request.repeat, request.items);
         requests.delete(request.id);
         if (state.blocked.get(request.key) === request) state.blocked.delete(request.key);
         const approved = status === 'approved' && state.epoch === epoch;

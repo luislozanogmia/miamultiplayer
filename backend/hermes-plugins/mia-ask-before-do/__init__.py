@@ -15,7 +15,9 @@ catches mistakes, it is not a sandbox against a model hiding a command.
 import hashlib
 import json
 import os
+import glob
 import re
+import shlex
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
 
@@ -319,6 +321,68 @@ def classify(tool_name: str, args: Any, session: str = "") -> Optional[Tuple[str
     return ("change", name + " " + _short(json.dumps(args, default=str)))
 
 
+# The files and folders a delete names, so the card can list every one. Read
+# from the whole command or code, not the cut-short summary. Only names that
+# look like paths are kept; Mia's backend keeps just each one's own name.
+DELETE_COMMANDS = ("rm", "rmdir", "unlink", "shred", "truncate")
+STRING_LITERAL = re.compile(r"""(['"])((?:(?!\1)[^\\\n]|\\.){1,400})\1""")
+MAX_ITEMS = 200
+
+
+def _looks_like_path(text: str) -> bool:
+    if not text.strip() or re.search(r"[{}%\n]|^\w+://", text):
+        return False
+    return bool(re.search(r"[/\\]", text) or re.search(r"\.\w{1,8}$", text))
+
+
+def _affected_items(tool_name: str, args: Any, category: str) -> list:
+    if category != "delete" or not isinstance(args, dict):
+        return []
+    names = []
+    if tool_name == "terminal":
+        for part in re.split(r"\s*(?:&&|\|\||;|\||\n)\s*", str(args.get("command") or "")):
+            try:
+                words = shlex.split(part)
+            except ValueError:
+                words = part.split()
+            if words and words[0] == "sudo":
+                words = words[1:]
+            if not words:
+                continue
+            tool = words[0].lower()
+            if tool in DELETE_COMMANDS:
+                names += [word for word in words[1:] if not word.startswith("-")]
+            elif tool == "mv" and ".Trash" in part:
+                names += [word for word in words[1:-1] if not word.startswith("-")]
+    elif tool_name == "execute_code":
+        names = [found.group(2) for found in STRING_LITERAL.finditer(str(args.get("code") or ""))
+                 if _looks_like_path(found.group(2))]
+    seen = []
+    for name in names:
+        for each in _expanded(name):
+            if each not in seen:
+                seen.append(each)
+    return seen[:MAX_ITEMS]
+
+
+def _expanded(name: str) -> list:
+    """A pattern such as ~/Downloads/*.txt as the files it matches now, else as written."""
+    if not re.search(r"[*?\[]", name):
+        return [name]
+    path = os.path.expanduser(re.sub(r"^\$\{?HOME\}?(?=/|$)", "~", name))
+    drive = re.match(r"(?:/mnt|/cygdrive)?/([A-Za-z])(/.*)$", path) if os.name == "nt" else None
+    if drive:
+        path = drive.group(1).upper() + ":" + drive.group(2)
+    try:
+        found = sorted(glob.glob(path))[:MAX_ITEMS]
+    except (OSError, ValueError, re.error):
+        found = []
+    # Windows' glob joins with a backslash; keep the slashes the command used.
+    if "/" in path and "\\" not in path:
+        found = [each.replace("\\", "/") for each in found]
+    return found or [name]
+
+
 def _post(path: str, body: Dict[str, Any], timeout: float) -> Optional[Dict[str, Any]]:
     base = os.environ.get("MIA_ASK_BEFORE_DO_URL", "")
     token = os.environ.get("GATEWAY_RELAY_MIA_ASK_BEFORE_DO_TOKEN", "")
@@ -343,7 +407,7 @@ def _on_pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "
     decision = _post("/decide", {
         "sessionId": session, "category": found[0], "summary": found[1],
         "fingerprint": _fingerprint(tool_name, args), "repeatKey": _repeat_key(tool_name, args),
-        "folderKey": _folder_key(found),
+        "folderKey": _folder_key(found), "items": _affected_items(str(tool_name or ""), args, found[0]),
     }, 10)
     if decision and decision.get("allow") is True:
         return None

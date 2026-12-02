@@ -116,6 +116,12 @@ async function readHubMessages(call, team, channel, limit) {
 // cannot be called, whatever Mia asks for. A runs at once, B runs and is logged,
 // C becomes a card unless the person switched its trust category on. A C tool
 // with no category reaches other people, so it always asks.
+// The chat's picked model as { provider, model }, only plain short ids.
+function pickedModel(turn) {
+  const chosen = turn && turn.chatModel;
+  const id = value => typeof value === 'string' && /^[\w.:/@+-]{1,160}$/.test(value);
+  return chosen && id(chosen.provider) && id(chosen.model) ? { provider: chosen.provider, model: chosen.model } : null;
+}
 function createMiaAppTools({ browserWork, botRuns, botAutomationActions, automationDestination, workspaceDir, botModel }) {
   const coordinator = () => {
     const found = browserWork();
@@ -283,14 +289,17 @@ function createMiaAppTools({ browserWork, botRuns, botAutomationActions, automat
     } },
 
     bot_create_propose: { group: 'C', trust: 'bots', description: 'Ask to create a bot.', args: { name: 'string', instructions: 'string', departments: 'string[], optional' },
-      prepare({ args }) {
+      prepare({ args, turn }) {
         const name = text(args.name, 'name', 120);
         const instructions = text(args.instructions, 'instructions', 100000);
         const departments = Array.isArray(args.departments) ? args.departments.map(String).slice(0, 20) : [];
-        return { summary: `Create the bot ${name}`, details: [instructions, ...(departments.length ? [`Departments: ${departments.join(', ')}`] : [])], input: { name, instructions, departments } };
+        // The bot runs on the model picked in this chat, and the card says which.
+        const picked = pickedModel(turn);
+        return { summary: `Create the bot ${name}`, details: [instructions, ...(departments.length ? [`Departments: ${departments.join(', ')}`] : []),
+          ...(picked ? [`Model: ${picked.model}`] : [])], input: { name, instructions, departments, ...(picked ? { picked } : {}) } };
       },
       async apply({ call, owner }, input) {
-        const model = await botModel(owner);
+        const model = await botModel(owner, input.picked);
         if (!model) throw fail(409, 'Connect a model in Mia first.');
         const created = await call('POST', '/api/bots', { name: input.name, instructions: input.instructions, model, ...(input.departments.length ? { departments: input.departments } : {}) });
         const bot = created.bot || created;
@@ -376,14 +385,16 @@ function createMiaAppTools({ browserWork, botRuns, botAutomationActions, automat
         return { bot_id: input.bot_id, skill_ids: input.skill_ids };
       } },
     marketplace_get_propose: { group: 'C', trust: 'bots', description: "Ask to get a bot from the marketplace's From Mia shelf (marketplace_list). Its skills become skill folders in the library, then the bot carries them.", args: { catalog_id: 'string' },
-      async prepare({ call, args }) {
+      async prepare({ call, args, turn }) {
         const manifest = await call('GET', `/api/bots/catalog/${seg(text(args.catalog_id, 'catalog_id', 80))}`);
+        const picked = pickedModel(turn);
         return { summary: `Get ${manifest.bot.name} from the Bot marketplace`, details: [manifest.store && manifest.store.tagline,
-          ...(manifest.skills || []).map(skill => `Skill: ${skill.name}`)].filter(Boolean), input: { catalog_id: manifest.id } };
+          ...(manifest.skills || []).map(skill => `Skill: ${skill.name}`), picked && `Model: ${picked.model}`].filter(Boolean),
+          input: { catalog_id: manifest.id, ...(picked ? { picked } : {}) } };
       },
       async apply({ call, owner }, input) {
         const manifest = await call('GET', `/api/bots/catalog/${seg(input.catalog_id)}`);
-        const model = await botModel(owner);
+        const model = await botModel(owner, input.picked);
         if (!model) throw fail(409, 'Connect a model in Mia first.');
         const skillIds = [];
         for (const skill of (manifest.skills || []).slice(0, 10)) {
@@ -532,7 +543,7 @@ function registerMiaAppRoutes(app, { requireAuth, requireInteractiveAuth, loadSe
     const session = typeof req.body?.turn === 'string' ? req.body.turn : '';
     const target = session ? resolveTurn(session, owner) : null;
     if ((session && (!target || target.botId)) || (!target && tool.group !== 'A')) return res.status(403).json({ error: 'Only Mia, in a chat turn, can use this' });
-    const turn = target ? { session, conversationId: target.conversationId, companyId: target.companyId } : null;
+    const turn = target ? { session, conversationId: target.conversationId, companyId: target.companyId, chatModel: target.chatModel || null } : null;
     const workspace = target ? target.workspace : DEFAULT_WORKSPACE_ID;
     const call = routeCaller(req, workspace);
     const name = req.body.tool;

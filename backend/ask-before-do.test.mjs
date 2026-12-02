@@ -544,3 +544,26 @@ print(json.dumps([m.classify(c[0], c[1]) for c in calls]))
   ], 'Git Bash, WSL and cmd spellings of a Windows home ask too');
   assert.equal(found[12], null, "Windows' AppData is app settings");
 });
+
+test('a delete card names the files it deletes, and lists every one past three', async () => {
+  const one = approvalCard('Run code: os.remove(p)', 'concise', '', false, ['/home/ana/Downloads/notes.txt']);
+  assert.equal(one.line, 'Delete notes.txt');
+  assert.equal(one.items, undefined);
+  const many = approvalCard('rm a b c d e', 'concise', '', false,
+    ['/c/Users/ana/Downloads/a.txt', 'C:\\Users\\ana\\Downloads\\b.txt', 'c.txt', 'd.txt', 'ghp_abcdefghijklmnopqrstuvwxyz0123456789ab', 'c.txt']);
+  assert.equal(many.line, 'Delete a.txt, b.txt and 2 more');
+  assert.deepEqual(many.items, ['~/Downloads/a.txt', '~\\Downloads\\b.txt', 'c.txt', 'd.txt']);
+  assert.equal(approvalCard('Run code: x', 'concise').line, 'Run code that can change or delete files');
+  const script = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("gate", sys.argv[1] + "/__init__.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+print(json.dumps({
+  "terminal": m._affected_items("terminal", {"command": "ls && rm -f ~/Downloads/a.txt '/c/Users/ana/Downloads/b c.pdf'"}, "delete"),
+  "code": m._affected_items("execute_code", {"code": "import os\\nfor f in ['a.txt', 'r.pdf']:\\n    os.remove(f)\\nprint('Deleted %s' % f)"}, "delete"),
+  "send": m._affected_items("terminal", {"command": "curl -d x https://a.test"}, "send"),
+}))
+`;
+  const { stdout } = await promisify(execFile)('python3', ['-c', script, pluginDir]);
+  assert.deepEqual(JSON.parse(stdout), { terminal: ['~/Downloads/a.txt', '/c/Users/ana/Downloads/b c.pdf'], code: ['a.txt', 'r.pdf'], send: [] });
+});

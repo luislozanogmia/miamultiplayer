@@ -9362,9 +9362,9 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     requester: trigger.senderId,
     conversationId: conversation.id,
     // No dispatchId: a request is not the reply, so the task keeps running.
-    present: async ({ id, summary, whatHappens, repeatable, requester }) => {
-      const card = approvalCard(summary, db.loadSingleton(conn, 'settings', DEFAULT_SETTINGS).chatOutput, whatHappens, repeatable);
-      const metadata = { runtime: 'hermes', agentName: agent.name, askBeforeDo: { id, line: card.line, summary: card.summary, requester, status: 'pending' } };
+    present: async ({ id, summary, whatHappens, repeatable, items, requester }) => {
+      const card = approvalCard(summary, db.loadSingleton(conn, 'settings', DEFAULT_SETTINGS).chatOutput, whatHappens, repeatable, items);
+      const metadata = { runtime: 'hermes', agentName: agent.name, askBeforeDo: { id, line: card.line, summary: card.summary, ...(card.items ? { items: card.items } : {}), requester, status: 'pending' } };
       const created = await createNativeDispatchReplyEvent(dispatch, trigger, {
         type: replyEventType,
         content: { text: card.text },
@@ -9737,6 +9737,10 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
             companyId: conversation.companyId,
             conversationId: conversation.id,
             miaUserTurnOwner: trigger.senderType === 'user' ? senderLabel : null,
+            // The model this turn runs on (the chat's picker), the one a bot
+            // Mia makes in this chat gets.
+            chatModel: inferenceOptions.provider && inferenceOptions.model
+              ? { provider: inferenceOptions.provider, model: inferenceOptions.model } : null,
           };
           activateBrowserRun(browserTarget, 'dispatch');
           nativeGatewaySessionConversations.set(String(session.sessionId), browserTarget);
@@ -10909,9 +10913,9 @@ let miaAppBrowserWork = null;
 // Shows a bot's request for an OK as a card in that bot's own chat, and
 // keeps the card's status current. -> the gate's `present`.
 function botChatApprovalPresenter(bot, conversation) {
-  return async ({ id, summary, whatHappens, repeatable, requester }) => {
-    const card = approvalCard(summary, db.loadSingleton(conn, 'settings', DEFAULT_SETTINGS).chatOutput, whatHappens, repeatable);
-    const metadata = { runtime: 'hermes', agentName: bot.name, askBeforeDo: { id, line: card.line, summary: card.summary, requester, status: 'pending' } };
+  return async ({ id, summary, whatHappens, repeatable, items, requester }) => {
+    const card = approvalCard(summary, db.loadSingleton(conn, 'settings', DEFAULT_SETTINGS).chatOutput, whatHappens, repeatable, items);
+    const metadata = { runtime: 'hermes', agentName: bot.name, askBeforeDo: { id, line: card.line, summary: card.summary, ...(card.items ? { items: card.items } : {}), requester, status: 'pending' } };
     const created = nativeConversationRepository.createEvent({
       companyId: conversation.companyId,
       conversationId: conversation.id,
@@ -11131,7 +11135,9 @@ const miaAppAnswers = miaAppRoutes.registerMiaAppRoutes(miaAppRouter, {
       return { conversationId: conversation ? conversation.id : undefined, companyId: nativeCompanyId(workspaceIdForRecord(bot), ownerOf(bot)) };
     },
     workspaceDir: () => miaosWorkspaceDir(),
-    botModel: async owner => ((await botModelSelectionForUser(owner, null)) || {}).model,
+    // The chat's model while it is still connected, else the person's default.
+    botModel: async (owner, picked) => ((picked && await chatModelSelectionForUser(picked, owner).catch(() => null))
+      || await botModelSelectionForUser(owner, null) || {}).model,
   }),
   activity: miaAppRoutes.createActivityLog(ARTIFACTS_DATA_DIR),
   authorizeTeamWorkspace,

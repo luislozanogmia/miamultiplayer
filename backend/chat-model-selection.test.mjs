@@ -87,7 +87,8 @@ test('every path outside a chat turn asks the one bot model resolver', () => {
   assert.match(serverSource, /const botModel = await botModelSelectionForUser\(owner, bot\);\n  return cronSync\.syncBotAutomation\(bot, existingJob, existingRegistry, \{ globalInstructions, botModel \}\);/);
   assert.match(serverSource, /botModelFor: \(bot\) => botModelSelectionForUser\(ownerOf\(bot\), bot\),/);
   assert.match(serverSource, /botModel: bot => botModelSelectionForUser\(owner, bot\),/);
-  assert.match(serverSource, /botModel: async owner => \(\(await botModelSelectionForUser\(owner, null\)\) \|\| \{\}\)\.model,/);
+  // Mia's bot cards take the chat's picked model while it is connected, else this resolver.
+  assert.match(serverSource, /botModel: async \(owner, picked\) => \(\(picked && await chatModelSelectionForUser\(picked, owner\)\.catch\(\(\) => null\)\)\n      \|\| await botModelSelectionForUser\(owner, null\) \|\| \{\}\)\.model,/);
   // Saving a bot stamps the provider that lists its model, not just the default one.
   assert.equal((serverSource.match(/stampBotModelProvider\(record, req\.userEmail\)/g) || []).length, 2);
 });
