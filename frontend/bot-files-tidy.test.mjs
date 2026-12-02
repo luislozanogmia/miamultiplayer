@@ -31,9 +31,8 @@ test('Mia\'s plan card moves only on Go ahead, and only the newest plan offers i
   assert.equal(tidy.planHtml({ nativeEvent: { id: 'x', metadata: {} } }, { esc, latest: true }), '');
 });
 
-test('the app opens Mia\'s chat for the review and posts Go ahead to her plan', () => {
+test('the tidy-up card no longer opens by itself; plan cards in chats still post Go ahead', () => {
   const app = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-  assert.match(app, /reviewWithMia: reviewBotFilesWithMia/);
-  assert.match(app, /\{botFilesTidy: \{count: count\}\}/);
+  assert.doesNotMatch(app, /MiaBotFilesTidy\.showOnce/);
   assert.match(app, /'\/api\/bot-files-tidy\/plans\/' \+ encodeURIComponent\(eventId\)/);
 });

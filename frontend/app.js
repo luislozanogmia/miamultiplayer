@@ -13413,21 +13413,6 @@
   var miaAppCardStates = {};
   var tidyPlanCardStates = {};
 
-  /* TEMPORARY (bot files tidy-up): remove in 0.3.6. Let Mia look opens
-     Mia's chat with the request; the server adds the file list and rules.
-     Her reply's plan card moves files only on Go ahead. */
-  function reviewBotFilesWithMia(count){
-    var mia = chatWs.gatewayAgent || {id:'gateway', name:'Mia'};
-    clearChatBack();
-    chatRoster.open = null;
-    clearChatActive();
-    Promise.resolve(selectAgentRoom(mia)).then(function(){
-      var roomId = chatWs.activeRoomId;
-      if(!roomId || chatWs.activeKind !== 'agent') return showBenchToast('Open your chat with Mia to see her plan.');
-      sendNativeConversationEvent('Organize my bot files (' + (count === 1 ? '1 file' : count + ' files') + ' found)', null, null, roomId, {botFilesTidy: {count: count}});
-    });
-  }
-
   function reviewAutomationAppsWithMia(count){
     if(hubWorkspace()){
       Promise.resolve(openTeamMiaChat()).then(function(){
@@ -19957,8 +19942,8 @@
         reviewWithMia: reviewAutomationAppsWithMia});
     }, 2000);
     if(hubWorkspace()) return initHubChat().then(openPendingPerson);
-    // TEMPORARY: the one-time bot files tidy-up card, reviewed in Mia's own chat. Remove in 0.3.6.
-    if(window.MiaBotFilesTidy) window.MiaBotFilesTidy.showOnce({api: api, toast: showBenchToast, reviewWithMia: reviewBotFilesWithMia});
+    // The one-time bot files tidy-up card no longer opens by itself; plan
+    // cards already in chats still draw. The rest goes with bot-files-tidy.js.
     return Promise.all([
       loadNativeConversations(),
       loadAgents(),
