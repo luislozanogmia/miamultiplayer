@@ -330,7 +330,8 @@ MAX_ITEMS = 200
 
 
 def _looks_like_path(text: str) -> bool:
-    if not text.strip() or re.search(r"[{}%\n]|^\w+://", text):
+    # "n/a", "y/n", "and/or" are labels, not paths.
+    if not text.strip() or re.search(r"[{}%\n]|^\w+://", text) or re.fullmatch(r"\w{1,3}/\w{1,3}", text):
         return False
     return bool(re.search(r"[/\\]", text) or re.search(r"\.\w{1,8}$", text))
 
@@ -355,8 +356,14 @@ def _affected_items(tool_name: str, args: Any, category: str) -> list:
             elif tool == "mv" and ".Trash" in part:
                 names += [word for word in words[1:-1] if not word.startswith("-")]
     elif tool_name == "execute_code":
-        names = [found.group(2) for found in STRING_LITERAL.finditer(str(args.get("code") or ""))
-                 if _looks_like_path(found.group(2))]
+        code = str(args.get("code") or "")
+        names = [found.group(2) for found in STRING_LITERAL.finditer(code) if _looks_like_path(found.group(2))]
+        files = [name for name in names if re.search(r"\.\w{1,8}$", name)]
+        if files:
+            # A folder that only builds the files' paths is not deleted itself,
+            # unless the code hands it straight to a delete call.
+            names = [name for name in names if name in files or re.search(
+                r"(?:rmtree|rmdir|remove|unlink|send2trash)\(\s*['\"]" + re.escape(name) + r"['\"]", code)]
     seen = []
     for name in names:
         for each in _expanded(name):

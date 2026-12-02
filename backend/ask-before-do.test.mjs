@@ -562,8 +562,10 @@ print(json.dumps({
   "terminal": m._affected_items("terminal", {"command": "ls && rm -f ~/Downloads/a.txt '/c/Users/ana/Downloads/b c.pdf'"}, "delete"),
   "code": m._affected_items("execute_code", {"code": "import os\\nfor f in ['a.txt', 'r.pdf']:\\n    os.remove(f)\\nprint('Deleted %s' % f)"}, "delete"),
   "send": m._affected_items("terminal", {"command": "curl -d x https://a.test"}, "send"),
+  "joined": m._affected_items("execute_code", {"code": "d = os.path.join(os.path.expanduser('~/Downloads'), 'x')\\nfor n in ['a.txt']:\\n    os.remove(os.path.join(d, n))\\nprint(os.listdir(d) if os.path.isdir(d) else 'n/a')"}, "delete"),
+  "folder": m._affected_items("execute_code", {"code": "shutil.rmtree('~/old')\\nos.remove('~/b.txt')"}, "delete"),
 }))
 `;
   const { stdout } = await promisify(execFile)('python3', ['-c', script, pluginDir]);
-  assert.deepEqual(JSON.parse(stdout), { terminal: ['~/Downloads/a.txt', '/c/Users/ana/Downloads/b c.pdf'], code: ['a.txt', 'r.pdf'], send: [] });
+  assert.deepEqual(JSON.parse(stdout), { terminal: ['~/Downloads/a.txt', '/c/Users/ana/Downloads/b c.pdf'], code: ['a.txt', 'r.pdf'], send: [], joined: ['a.txt'], folder: ['~/old', '~/b.txt'] });
 });

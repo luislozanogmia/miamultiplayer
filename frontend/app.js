@@ -18525,9 +18525,10 @@
         name: 'Mia',
         tag: agentTagFor('Mia') || 'Agent',
         intro: 'Review the draft. Edit any field, then accept it.',
-        // The bot runs on the model picked in this chat; say which.
-        confirmCopy: 'Ready to create it?' + (selectedConnectedBotModel() && el('#ccModelTags') && el('#ccModelTags').textContent.trim()
-          ? ' It will run on ' + el('#ccModelTags').textContent.trim() + ', the model picked in this chat.' : ''),
+        // The bot runs on the model picked in this chat; say which. A bot
+        // keeps a model but no effort, so name the model alone.
+        confirmCopy: 'Ready to create it?' + (selectedConnectedBotModel() && el('#ccModelTags') && el('#ccModelTags').getAttribute('data-model-label')
+          ? ' It will run on ' + el('#ccModelTags').getAttribute('data-model-label') + ', the model picked in this chat.' : ''),
         confirmLabel: 'Accept',
         busyLabel: 'Creating…',
         hideLater: true
@@ -22853,6 +22854,8 @@
         label = chosen.family + ' ' + label;
       }
       label = String(label || '').replace(/^GPT (\d)/, 'GPT-$1');
+      // The model alone, for places that keep no effort (a new bot's draft).
+      tags.setAttribute('data-model-label', label);
       // Don't show "None" in the pill — it's the implicit default for
       // non-reasoning models and just adds noise (e.g. "DeepSeek V4 Flash None").
       if(s.reasoningEffort && s.reasoningEffort !== 'none') label += ' ' + (effortLabels[s.reasoningEffort] || s.reasoningEffort);
