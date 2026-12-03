@@ -21,10 +21,13 @@ const {
   CLAUDE_SUBSCRIPTION_PLUGIN_SOURCE,
   GHOST_FIRST_PLUGIN,
   ASK_BEFORE_DO_PLUGIN,
+  COPIES_PLUGIN,
+  COPIES_TOOLSET,
   PROVIDER_LIMITS_PLUGIN,
   GOOGLE_WORKSPACE_MCP_SERVER,
   GOOGLE_WORKSPACE_MCP_TOOLS,
   googleWorkspaceToolsConfigured,
+  provisionBundledPlugin,
   provisionHermesRuntimeProfiles,
   setHermesProfileModel,
 } = require('./hermes-bot-profile');
@@ -129,6 +132,26 @@ test('Hermes may reserialize a Mia-owned apps profile without making it unsafe t
   }
 });
 
+test('changed bundled security plugins replace their earlier installed code', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mia-security-plugin-upgrade-'));
+  try {
+    for (const [name, previous] of [['mia-copies', '0.1.0'], ['mia-ask-before-do', '0.2.11']]) {
+      const installed = path.join(root, 'plugins', name);
+      fs.mkdirSync(installed, { recursive: true });
+      fs.writeFileSync(path.join(installed, 'MIAOS_PLUGIN_PROVENANCE.json'),
+        JSON.stringify({ plugin: name, source: 'miamultiplayer backend/hermes-plugins', version: previous }));
+      fs.writeFileSync(path.join(installed, '__init__.py'), '# old code');
+      provisionBundledPlugin(root, name);
+      const bundled = path.join(path.dirname(new URL(import.meta.url).pathname), 'hermes-plugins', name);
+      assert.equal(fs.readFileSync(path.join(installed, '__init__.py'), 'utf8'),
+        fs.readFileSync(path.join(bundled, '__init__.py'), 'utf8'));
+      assert.notEqual(JSON.parse(fs.readFileSync(path.join(installed, 'MIAOS_PLUGIN_PROVENANCE.json'), 'utf8')).version, previous);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Hermes profile-local shell guard copy remains trusted only while its contents match Mia', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'miaos-hermes-local-guard-'));
   const profilesRoot = path.join(root, 'profiles');
@@ -177,6 +200,27 @@ test('bots cannot delegate to background subagents; Mia can', () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('bot profiles get the copies tools, with delegation still off; Mia\'s profiles do not', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'miaos-hermes-copies-'));
+  const profilesRoot = path.join(root, 'profiles');
+  try {
+    provisionHermesRuntimeProfiles({ profilesRoot });
+    for (const [profile, copies] of [[MIAOS_BOT_HERMES_PROFILE, true], [MIAOS_BOT_GOOGLE_HERMES_PROFILE, true],
+      [MIAOS_AGENT_HERMES_PROFILE, false], [MIAOS_AGENT_GOOGLE_HERMES_PROFILE, false]]) {
+      const config = YAML.parse(fs.readFileSync(path.join(profilesRoot, profile, 'config.yaml'), 'utf8'));
+      assert.equal(config.toolsets.includes(COPIES_TOOLSET), copies, profile);
+      assert.equal(config.plugins.enabled.includes(COPIES_PLUGIN), copies, profile);
+      const installed = path.join(profilesRoot, profile, 'plugins', COPIES_PLUGIN);
+      assert.equal(fs.existsSync(path.join(installed, '__init__.py')), copies, profile);
+      if (copies) {
+        assert.deepEqual(config.agent.disabled_toolsets, ['delegation'], profile);
+        assert.equal(fs.readFileSync(path.join(installed, 'plugin.yaml'), 'utf8'),
+          fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'hermes-plugins', COPIES_PLUGIN, 'plugin.yaml'), 'utf8'));
+      }
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('Claude DirectSDK is provisioned unchanged for agent, Google-agent, and bot profiles', () => {
@@ -541,7 +585,8 @@ test('full workspace profiles all receive the Ghost-first plugin; search-only pr
       for (const profile of profiles) {
         const config = YAML.parse(fs.readFileSync(path.join(profilesRoot, profile, 'config.yaml'), 'utf8'));
         assert.equal(config.terminal, undefined, profile);
-        assert.deepEqual(config.plugins.enabled, [ASK_BEFORE_DO_PLUGIN, PROVIDER_LIMITS_PLUGIN], profile);
+        const bot = profile === MIAOS_BOT_HERMES_PROFILE || profile === MIAOS_BOT_GOOGLE_HERMES_PROFILE;
+        assert.deepEqual(config.plugins.enabled, [ASK_BEFORE_DO_PLUGIN, PROVIDER_LIMITS_PLUGIN, ...(bot ? [COPIES_PLUGIN] : [])], profile);
         assert.equal(fs.existsSync(path.join(profilesRoot, profile, 'plugins', PROVIDER_LIMITS_PLUGIN, '__init__.py')), true, profile);
         assert.equal(fs.existsSync(path.join(profilesRoot, profile, 'plugins', ASK_BEFORE_DO_PLUGIN, '__init__.py')), true, profile);
         assert.equal(fs.existsSync(path.join(profilesRoot, profile, 'plugins', GHOST_FIRST_PLUGIN)), false, profile);

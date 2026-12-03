@@ -2,4 +2,8 @@
 # Mia's handle on the Mia app; see ../miaos-app-cli.py.
 set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-exec "${HERMES_PYTHON:-python3}" "$script_dir/../miaos-app-cli.py" "$@"
+target="$script_dir/../miaos-app-cli.py"
+# Under Git Bash on Windows a native python.exe reads /c/Users/... as
+# C:\c\Users\..., so hand it the Windows spelling of the path.
+if command -v cygpath >/dev/null 2>&1; then target="$(cygpath -w "$target")"; fi
+exec "${HERMES_PYTHON:-python3}" "$target" "$@"

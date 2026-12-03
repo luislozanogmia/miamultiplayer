@@ -435,7 +435,8 @@
       confirm.className = 'btn app-confirm-danger';
       confirm.textContent = confirmLabel || 'Delete';
 
-      actions.appendChild(cancel);
+      if(options.infoOnly) confirm.className = 'btn';
+      else actions.appendChild(cancel);
       actions.appendChild(confirm);
       card.appendChild(copy);
       card.appendChild(actions);
@@ -461,7 +462,7 @@
       confirm.addEventListener('click', function(){ finish(true); });
       overlay.addEventListener('click', function(event){ if(event.target === overlay) finish(false); });
       document.addEventListener('keydown', onKeydown);
-      (options.fileList ? cancel : confirm).focus();
+      (options.fileList && !options.infoOnly ? cancel : confirm).focus();
     });
   }
   function appPrompt(initialText, options){
@@ -2371,6 +2372,9 @@
     }
     var title = el('#harnessOnboardingTitle');
     if(title) title.textContent = 'Connect your AI';
+    // Mia cannot work without a model, so first setup has no close button.
+    var closeButton = el('#harnessOnboardingClose');
+    if(closeButton) closeButton.hidden = !harnessSettingsCache.onboardingComplete;
     renderHarnessConnectionActions();
     renderHarnessFooterActions();
   }
@@ -3214,7 +3218,7 @@
       : (a.department ? [a.department] : guessDepartmentsFor(a.instructions));
     return {
       id: a.id, name: a.name, brief: excerpt(a.instructions, 120),
-      state: stateMap[a.status] || 'watch', model: a.model, isBuiltin: a.builtin === true,
+      state: stateMap[a.status] || 'watch', model: a.model, modelProvider: a.modelProvider || '', isBuiltin: a.builtin === true,
       agentId: a.builtin === true ? a.id : null,
       updatedAt: a.updatedAt, createdAt: a.createdAt,
       runs: '—', last: 'never run', instructions: a.instructions, skills: a.skills,
@@ -7382,7 +7386,7 @@
     return {
       id: event.id,
       sender: event.senderId || 'unknown',
-      nativeAgentName: event.senderId === 'gateway' ? ((window.miaPrivateAgents && window.miaPrivateAgents.nameForConversation(chatWs.nativeConversations, event.conversationId)) || 'Mia')
+      nativeAgentName: event.senderId === 'gateway' ? 'Mia'
         : (event.metadata && typeof event.metadata.botName === 'string' ? event.metadata.botName
           : (event.metadata && typeof event.metadata.agentName === 'string' ? event.metadata.agentName : null)),
       body: body,
@@ -7397,6 +7401,7 @@
       clientIdempotencyKey: event.clientIdempotencyKey || null,
       nativeDispatchId: event.metadata && typeof event.metadata.dispatchId === 'string' ? event.metadata.dispatchId : null,
       nativeProgress: !!(event.metadata && event.metadata.progress === true),
+      continuePressed: !!(event.metadata && event.metadata.continueCard === true) && event.senderType !== 'agent',
       nativeWorking: !!(event.metadata && event.metadata.progress === true && event.metadata.status === 'working'),
       nativeDiagnostic: !!(event.metadata && event.metadata.diagnostic === true),
       askBeforeDo: event.metadata && event.metadata.askBeforeDo && typeof event.metadata.askBeforeDo === 'object' ? event.metadata.askBeforeDo : null,
@@ -7738,8 +7743,7 @@
     chatWs.rooms.home = rooms.filter(function(room){ return room.kind === 'home'; })[0] || null;
     chatWs.rooms.departments = rooms.filter(function(room){ return room.kind === 'department'; });
     chatWs.rooms.dms = rooms.filter(function(room){ return room.kind === 'dm' || room.kind === 'group'; });
-    // A personal agent's chat is neither Mia nor a bot; its own sidebar list opens it.
-    var agentRooms = rooms.filter(function(room){ return room.kind === 'agent' && !(typeof window !== 'undefined' && window.miaPrivateAgents && window.miaPrivateAgents.isConversation(room.nativeConversation)); });
+    var agentRooms = rooms.filter(function(room){ return room.kind === 'agent'; });
     var seenBotRooms = {};
     // A bot's sidebar row opens the chat you last had open with it, else its
     // main chat; chats started with "New conversation" live in History and only
@@ -9476,7 +9480,8 @@
       };
       api('/api/bots/' + encodeURIComponent(found.bot.id) + '/automations/' + encodeURIComponent(found.automation.id) + '/run-now', {method:'POST', body:{}}).then(function(res){
         if(res.status !== 200 || !res.data || res.data.status !== 'started'){
-          var reason = res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
+          var reason = res.data && res.data.reason === 'app_review_required' ? 'Review this automation\u2019s connected apps and save, then run it.'
+            : res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
             : res.data && res.data.status === 'missing' ? 'Mia could not find its scheduled run. Save the automation again.'
               : res.data && (res.data.message || res.data.error) || 'Could not start this automation.';
           startFailed(reason);
@@ -12784,7 +12789,15 @@
   function displayBotBody(body){
     var visible = (!CHAT_SECURITY || !CHAT_SECURITY.sanitizeBotMessage)
       ? String(body || '') : CHAT_SECURITY.sanitizeBotMessage(body);
-    return isLegacyTaskFiller(visible) ? '' : visible;
+    return isLegacyTaskFiller(visible) ? '' : mediaLinesAsFileNames(visible);
+  }
+  // Hermes' "MEDIA:/full/path" attachment lines are for chat apps that send
+  // files. Here they read as the saved file's name.
+  function mediaLinesAsFileNames(text){
+    return String(text || '').replace(/^[ \t]*MEDIA:[ \t]*(\S+)[ \t]*$/gm, function(_line, file){
+      var name = file.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'file';
+      return 'Saved file: **' + name.replace(/[*_`\[\]]/g, '') + '**';
+    });
   }
 
   /* A department room's bot reply is signed "[AgentName] ..." so one room can
@@ -13053,7 +13066,12 @@
     chatContinued[eventId] = true;
     button.disabled = true;
     button.textContent = 'Continuing…';
-    Promise.resolve(sendActiveRoomMessage(chatContinueMessage(state.messages, eventId), threadRootId, null, roomId)).then(function(res){
+    var continueText = chatContinueMessage(state.messages, eventId);
+    // Shown as "You pressed Continue", not as words the person typed.
+    var continueSend = inHubRoom(roomId) || chatWs.activeKind === 'agent-setup'
+      ? sendActiveRoomMessage(continueText, threadRootId, null, roomId)
+      : sendNativeConversationEvent(continueText, threadRootId, null, roomId, {continueCard: true});
+    Promise.resolve(continueSend).then(function(res){
       // The chat may have redrawn while sending, so find the card again.
       var actions = el('[data-chat-continue-card="' + eventId + '"] .chat-approval-actions');
       if(res && (res.status === 200 || res.status === 201)){
@@ -13116,7 +13134,21 @@
       '<div class="chat-approval-title">Do you approve?</div>' +
       (request.line ? '<div class="chat-approval-line">' + esc(request.line) + '</div>' : '') +
       (request.summary ? '<pre class="chat-approval-action">' + esc(request.summary) + '</pre>' : '') +
-      '<div class="chat-approval-actions">' + askBeforeDoActionsHtml(request) + '</div></div>';
+      '<div class="chat-approval-actions">' + askBeforeDoActionsHtml(request) +
+      (askBeforeDoItems(request).length ? '<button type="button" class="chat-approval-button chat-approval-details" data-ask-before-do-details="' + esc(request.id) + '">Details</button>' : '') +
+      '</div></div>';
+  }
+  // Every file a delete names, when the line can show only some of them.
+  function askBeforeDoItems(request){
+    return request && Array.isArray(request.items) ? request.items.filter(function(item){ return typeof item === 'string' && item; }) : [];
+  }
+  function showAskBeforeDoDetails(id){
+    var found = null;
+    var messages = (chatWs.activeRoomId && chatRoomState(chatWs.activeRoomId).messages) || [];
+    messages.forEach(function(message){ if(message.askBeforeDo && message.askBeforeDo.id === id) found = message.askBeforeDo; });
+    var items = askBeforeDoItems(found);
+    if(!items.length) return;
+    appConfirm(items.length + (items.length === 1 ? ' file or folder' : ' files and folders') + ':\n\n' + items.join('\n'), 'Close', {fileList:true, infoOnly:true});
   }
 
   function openAskBeforeDoRequest(roomId){
@@ -13141,6 +13173,8 @@
   }
 
   document.addEventListener('click', function(event){
+    var details = event.target.closest && event.target.closest('[data-ask-before-do-details]');
+    if(details) return showAskBeforeDoDetails(details.getAttribute('data-ask-before-do-details'));
     var button = event.target.closest && event.target.closest('[data-ask-before-do]');
     if(!button) return;
     button.disabled = true;
@@ -13378,21 +13412,6 @@
   var instructionCardStates = {};
   var miaAppCardStates = {};
   var tidyPlanCardStates = {};
-
-  /* TEMPORARY (bot files tidy-up): remove in 0.3.6. Let Mia look opens
-     Mia's chat with the request; the server adds the file list and rules.
-     Her reply's plan card moves files only on Go ahead. */
-  function reviewBotFilesWithMia(count){
-    var mia = chatWs.gatewayAgent || {id:'gateway', name:'Mia'};
-    clearChatBack();
-    chatRoster.open = null;
-    clearChatActive();
-    Promise.resolve(selectAgentRoom(mia)).then(function(){
-      var roomId = chatWs.activeRoomId;
-      if(!roomId || chatWs.activeKind !== 'agent') return showBenchToast('Open your chat with Mia to see her plan.');
-      sendNativeConversationEvent('Organize my bot files (' + (count === 1 ? '1 file' : count + ' files') + ' found)', null, null, roomId, {botFilesTidy: {count: count}});
-    });
-  }
 
   function reviewAutomationAppsWithMia(count){
     if(hubWorkspace()){
@@ -14122,6 +14141,8 @@
   }
   function chatMsgHtml(m, grouped, opts){
     opts = opts || {};
+    // A Continue button press: the words go to the bot, the person sees what they did.
+    if(m.continuePressed && !m.deleted) return '<div class="chat-msg-system"><p>' + esc(isHumanSender(m.sender) ? 'You pressed Continue' : 'Continue') + '</p></div>';
     if(m.system){
       // A site's notification is a message from the site: its own icon with
       // Mia's dot, never an emoji, and it can be replied to in a thread.
@@ -15112,6 +15133,12 @@
       footerHtml = miaOnboardingChoicesHtml(m, state) + footerHtml;
       return chatMsgHtml(m, grouped, {footerHtml: footerHtml});
     }).join('');
+    // "<bot> is ready" belongs where the bot was made: once a newer message
+    // lands it is part of the past, so it stops following the chat's end.
+    if(botDraftFlow && botDraftFlow.phase === 'created' && mainMessages.some(function(m){ return (m.ts || 0) > (botDraftFlow.createdAtMs || 0); })){
+      state.botDraft = null;
+      botDraftFlow = null;
+    }
     html += miaBotDraftHtml(botDraftFlow, thread);
     if(state.thinking){
       // Who's replying, not what room this is: state.thinkingAgentName (set
@@ -16784,7 +16811,8 @@
     var places = bench ? agentDepartments(bench).length : 0;
     return '<section class="cip-section"><div class="cip-routines-head"><span class="cip-routines-title">Bot settings</span></div>' +
       row('Model', '<span id="cipModelValue">' + esc(tags ? tags.textContent.trim() : '') + '</span>', 'data-bot-setting="model"') +
-      (agent ? row('Instructions', '', 'data-bot-setting="edit"') + row('Workplaces', places ? String(places) : '', 'data-bot-setting="edit"') + row('Avatar color', color, 'data-bot-setting="edit"') : '') + '</section>';
+      (agent ? row('Instructions', '', 'data-bot-setting="edit"') + row('Workplaces', places ? String(places) : '', 'data-bot-setting="edit"') + row('Avatar color', color, 'data-bot-setting="edit"') : '') +
+      (bench && !hubWorkspace() ? '<button type="button" class="cip-setting-row cip-setting-danger" data-bot-setting="archive"><span class="cip-setting-label">Archive bot</span></button>' : '') + '</section>';
   }
   // The same editor the details pane opens, from the conversation's menu.
   function openActiveBotSettings(){
@@ -16856,9 +16884,11 @@
           if(picker) picker.click();
           return;
         }
+        var archive = button.getAttribute('data-bot-setting') === 'archive';
         loadBenchAgents().then(function(){
           var bench = detailsBotRecord(agent);
           if(!bench){ showBenchToast('Bot editor is unavailable right now'); return; }
+          if(archive) return deleteBenchAgent(bench);
           openEditCinema(bench.id);
           chatInfo.editFromDetails = chatInfo.mode === 'agent-edit';
         });
@@ -18158,6 +18188,7 @@
     var pendingMsg = {
       id: 'pending-' + Date.now(),
       sender: chatSenderLabel(),
+      continuePressed: !!(extraMetadata && extraMetadata.continueCard === true),
       body: String(text || ''),
       ts: Date.now(),
       pending: true,
@@ -18431,6 +18462,7 @@
       if(!createdBotChatOpens(result.conversation)) return fail(botCreationRecoveryMessage(flow));
       flow.created = result.created;
       flow.conversation = result.conversation;
+      flow.createdAtMs = Date.now();
       flow.phase = 'created';
       answerMiaBotSetupRequest(roomId, flow, 'accepted', result.created && result.created.id);
       flow.automationHandedOff = handOffAgentSetupAutomation(result.conversation.id, flow.draft);
@@ -18481,7 +18513,10 @@
         name: 'Mia',
         tag: agentTagFor('Mia') || 'Agent',
         intro: 'Review the draft. Edit any field, then accept it.',
-        confirmCopy: 'Ready to create it?',
+        // The bot runs on the model picked in this chat; say which. A bot
+        // keeps a model but no effort, so name the model alone.
+        confirmCopy: 'Ready to create it?' + (selectedConnectedBotModel() && el('#ccModelTags') && el('#ccModelTags').getAttribute('data-model-label')
+          ? ' It will run on ' + el('#ccModelTags').getAttribute('data-model-label') + ', the model picked in this chat.' : ''),
         confirmLabel: 'Accept',
         busyLabel: 'Creating…',
         hideLater: true
@@ -18866,52 +18901,78 @@
     renderChatSuggestions(); // was deferred while the popover was open
   }
 
-  // Slash commands the composer offers. Hermes runs goal/compact on
+  // Slash commands the composer offers. Hermes runs goal/loop/compact on
   // the chat's own session (Mia's, or a bot's own chat); /clear is a composer action that starts a
   // new conversation and never reaches the backend.
   var COMPOSER_SLASH_COMMANDS = [
     {name: 'goal', args: '<what to achieve>', desc: 'Keep working until it is done'},
+    {name: 'loop', args: '[5m] <what to repeat>', desc: 'Repeat this on a timer while Mia is open'},
     {name: 'compact', args: '', desc: 'Summarize earlier messages to free up context'},
     {name: 'clear', args: '', desc: 'Start a new conversation'}
   ];
-  var HERMES_SLASH_COMMAND_NAMES = ['goal', 'compact', 'compress'];
+  var HERMES_SLASH_COMMAND_NAMES = ['goal', 'loop', 'compact', 'compress'];
 
-  // The newest goal snapshot Hermes attached to one of Mia's or the bot's
-  // messages in this room: an object, null once cleared, or undefined when no
-  // goal was ever set. Anyone can put metadata on their own message, so only
-  // agent and bot events count.
-  function roomGoalState(roomId){
+  // The newest goal or loop snapshot Hermes attached to one of Mia's or the
+  // bot's messages in this room: an object, null once cleared, or undefined
+  // when none was ever set. Anyone can put metadata on their own message, so
+  // only agent and bot events count.
+  function roomGoalState(roomId, name){
+    var key = name || 'goal';
     var messages = roomId ? chatRoomState(roomId).messages : [];
     for(var i = messages.length - 1; i >= 0; i--){
       var event = messages[i].nativeEvent;
       var metadata = event && (event.senderType === 'agent' || event.senderType === 'bot') && event.metadata;
-      if(metadata && Object.prototype.hasOwnProperty.call(metadata, 'goal')) return metadata.goal;
+      if(metadata && Object.prototype.hasOwnProperty.call(metadata, key)) return metadata[key];
     }
     return undefined;
   }
 
-  // Shows a running or paused goal above the composer. The goal keeps
-  // working after the user leaves the chat, so its controls stay in reach.
+  // "every 5m", "every 1h 30m", or "at its own pace" for a loop that picks its own waits.
+  function loopCadenceText(loop){
+    if(loop.mode === 'self_paced') return 'at its own pace';
+    var seconds = Math.round(Number(loop.interval_seconds) || 0);
+    if(seconds <= 0) return '';
+    var parts = [[3600, 'h'], [60, 'm'], [1, 's']].map(function(unit){
+      var count = Math.floor(seconds / unit[0]);
+      seconds -= count * unit[0];
+      return count ? count + unit[1] : '';
+    }).filter(Boolean);
+    return 'every ' + parts.join(' ');
+  }
+
+  // Shows a running or paused goal, and a running or paused loop, above the
+  // composer. Both keep working after the user leaves the chat, so their
+  // controls stay in reach.
   function renderGoalChip(){
-    var chip = el('#ccGoalChip');
+    var offered = chatWs.activeKind === 'agent' && composerSlashCommands().length;
+    var goal = offered ? roomGoalState(chatWs.activeRoomId) : null;
+    var loop = offered ? roomGoalState(chatWs.activeRoomId, 'loop') : null;
+    var live = function(state, title){ return !!(state && title && (state.status === 'active' || state.status === 'paused')); };
+    drawControlChip('#ccGoalChip', 'goal', live(goal, goal && goal.title) ? {
+      label: 'Goal', title: goal.title, paused: goal.status === 'paused', end: 'clear', endLabel: 'Clear',
+      note: Number(goal.max_turns) > 0 ? 'turn ' + (Number(goal.turns_used) || 0) + '/' + Number(goal.max_turns) : ''
+    } : null);
+    drawControlChip('#ccLoopChip', 'loop', live(loop, loop && loop.prompt) ? {
+      label: 'Loop', title: loop.prompt, paused: loop.status === 'paused', end: 'stop', endLabel: 'Stop',
+      note: [loopCadenceText(loop), Number(loop.times) > 0 ? 'run ' + (Number(loop.ticks_fired) || 0) + '/' + Number(loop.times) : ''].filter(Boolean).join(' · ')
+    } : null);
+  }
+  function drawControlChip(selector, command, state){
+    var chip = el(selector);
     if(!chip) return;
-    var goal = chatWs.activeKind === 'agent' && composerSlashCommands().length ? roomGoalState(chatWs.activeRoomId) : null;
-    var live = !!(goal && goal.title && (goal.status === 'active' || goal.status === 'paused'));
-    chip.hidden = !live;
-    if(!live){ chip.innerHTML = ''; return; }
-    var paused = goal.status === 'paused';
-    var turns = Number(goal.max_turns) > 0 ? 'turn ' + (Number(goal.turns_used) || 0) + '/' + Number(goal.max_turns) : '';
-    chip.innerHTML = '<span class="cc-goal-dot' + (paused ? ' paused' : '') + '" aria-hidden="true"></span>' +
-      '<span class="cc-goal-label">' + (paused ? 'Goal paused' : 'Goal') + '</span>' +
-      '<span class="cc-goal-title" title="' + esc(goal.title) + '">' + esc(goal.title) + '</span>' +
-      (turns ? '<span class="cc-goal-turns">' + esc(turns) + '</span>' : '') +
-      '<button type="button" class="cc-goal-btn" data-goal-action="' + (paused ? 'resume' : 'pause') + '">' + (paused ? 'Resume' : 'Pause') + '</button>' +
-      '<button type="button" class="cc-goal-btn" data-goal-action="clear">Clear</button>';
+    chip.hidden = !state;
+    if(!state){ chip.innerHTML = ''; return; }
+    chip.innerHTML = '<span class="cc-goal-dot' + (state.paused ? ' paused' : '') + '" aria-hidden="true"></span>' +
+      '<span class="cc-goal-label">' + (state.paused ? state.label + ' paused' : state.label) + '</span>' +
+      '<span class="cc-goal-title" title="' + esc(state.title) + '">' + esc(state.title) + '</span>' +
+      (state.note ? '<span class="cc-goal-turns">' + esc(state.note) + '</span>' : '') +
+      '<button type="button" class="cc-goal-btn" data-' + command + '-action="' + (state.paused ? 'resume' : 'pause') + '">' + (state.paused ? 'Resume' : 'Pause') + '</button>' +
+      '<button type="button" class="cc-goal-btn" data-' + command + '-action="' + state.end + '">' + state.endLabel + '</button>';
     var roomId = chatWs.activeRoomId;
-    els('[data-goal-action]', chip).forEach(function(btn){
+    els('[data-' + command + '-action]', chip).forEach(function(btn){
       btn.addEventListener('click', function(){
         btn.disabled = true;
-        sendActiveRoomMessage('/goal ' + btn.getAttribute('data-goal-action'), null, null, roomId);
+        sendActiveRoomMessage('/' + command + ' ' + btn.getAttribute('data-' + command + '-action'), null, null, roomId);
       });
     });
   }
@@ -19563,7 +19624,6 @@
     if(botsWrap) botsWrap.innerHTML = botEntries.length ? botEntries.map(conversationRowHtml).join('') : '<div class="chat-sidebar-empty">No bots yet</div>';
     allWrap.innerHTML = dmRowsHtml + hiddenHtml;
     renderChatStarterBots();
-    if(typeof window !== 'undefined' && window.miaPrivateAgents) window.miaPrivateAgents.sync();
     [pinnedWrap, allWrap, botsWrap].filter(Boolean).forEach(function(wrap){
       var homeRow = el('.chat-recent-row[data-chat-kind="home"]', wrap);
       if(homeRow) homeRow.addEventListener('click', function(){ clearChatBack(); clearChatActive(); homeRow.classList.add('active'); selectHomeRoom(); });
@@ -19882,8 +19942,8 @@
         reviewWithMia: reviewAutomationAppsWithMia});
     }, 2000);
     if(hubWorkspace()) return initHubChat().then(openPendingPerson);
-    // TEMPORARY: the one-time bot files tidy-up card, reviewed in Mia's own chat. Remove in 0.3.6.
-    if(window.MiaBotFilesTidy) window.MiaBotFilesTidy.showOnce({api: api, toast: showBenchToast, reviewWithMia: reviewBotFilesWithMia});
+    // The one-time bot files tidy-up card no longer opens by itself; plan
+    // cards already in chats still draw. The rest goes with bot-files-tidy.js.
     return Promise.all([
       loadNativeConversations(),
       loadAgents(),
@@ -20108,44 +20168,6 @@
     if(input) input.addEventListener('keydown', function(event){ if(event.key === 'Enter') createNamedChannel(); });
   })();
 
-  // Personal agents (private-agents-ui.js): the sidebar list and its actions.
-  if(window.miaPrivateAgents) window.miaPrivateAgents.init({
-    container: function(){ return el('#chatPrivateAgents'); },
-    api: api, esc: esc, toast: showBenchToast, confirm: appConfirm,
-    prompt: appPrompt,
-    avatar: function(name, id){ return agentAvatarHtml(name, id, 40, null, null, true); },
-    hubWorkspace: hubWorkspace,
-    currentUser: function(){ return currentUser; },
-    activeRoomId: function(){ return chatWs.activeRoomId; },
-    conversations: function(){ return chatWs.nativeConversations || []; },
-    loadChatRoom: loadChatRoom,
-    adopt: function(conversation){
-      if(!(chatWs.nativeConversations || []).some(function(item){ return item.id === conversation.id; })) chatWs.nativeConversations.push(conversation);
-      applyNativeConversationList(chatWs.nativeConversations);
-      renderChatSidebar();
-    },
-    renamed: function(agentId, name){
-      (chatWs.nativeConversations || []).forEach(function(item){
-        if(window.miaPrivateAgents.agentIdOf(item) === agentId) item.name = name;
-      });
-      if(chatWs.activeKind === 'agent' && window.miaPrivateAgents.agentIdOf((chatWs.nativeConversations || []).filter(function(item){ return item.id === chatWs.activeRoomId; })[0]) === agentId){
-        chatWs.activeLabel = name;
-        renderChatHeaderBar();
-      }
-    },
-    removed: function(agentId){
-      var wasActive = false;
-      chatWs.nativeConversations = (chatWs.nativeConversations || []).filter(function(item){
-        var mine = window.miaPrivateAgents.agentIdOf(item) === agentId;
-        if(mine && item.id === chatWs.activeRoomId) wasActive = true;
-        return !mine;
-      });
-      applyNativeConversationList(chatWs.nativeConversations);
-      renderChatSidebar();
-      if(wasActive && chatWs.gatewayAgent) selectAgentRoom(chatWs.gatewayAgent, null);
-    }
-  });
-
   function openHarnessAgentSetup(){
     loadHarnessSettings(false).then(function(settings){ openHarnessOnboarding(settings); });
   }
@@ -20229,7 +20251,6 @@
     if(appsPage.open && action !== 'apps' && action !== 'new-bot' && action !== 'bot-store') closeAppsPage();
     if(action === 'new-chat') openDmCompose();
     else if(action === 'new-bot') startAgentSetupChat();
-    else if(action === 'new-agent'){ if(window.miaPrivateAgents) window.miaPrivateAgents.create(); }
     else if(action === 'new-channel') openNewChannelFlow();
     else if(action === 'bot-store') openBotStorePane();
     else if(action === 'skills') openBotStorePane('skills');
@@ -20628,10 +20649,36 @@
   function chatFileRows(){
     if(!window.MiaViewShelf) return [];
     var state = chatWs.activeRoomId ? chatRoomState(chatWs.activeRoomId) : null;
-    return window.MiaViewShelf.chatFiles(state ? state.messages : [], function(m){
+    var rows = window.MiaViewShelf.chatFiles(state ? state.messages : [], function(m){
       var media = m.media && m.media.url ? m.media : null;
       return m.hubMessage ? hubAttachmentsFor(m) : Array.isArray(m.attachments) && m.attachments.length ? m.attachments : (media ? [media] : []);
     }, chatFileFrom);
+    if(!miaChatOpen()) return rows;
+    loadMiaFolderFiles();
+    return rows.concat(miaFolderFiles.rows).sort(function(a, b){ return b.ts - a.ts; });
+  }
+  // Mia's own folder (<Mia folder>/Mia): the files she saved there show in
+  // her chat's Files beside the ones shared in the chat. Fetched again when
+  // the list is older than a few seconds, then the section redraws.
+  var MIA_FOLDER_FILES_FRESH_MS = 5000;
+  var miaFolderFiles = {rows: [], loadedAt: 0, loading: false};
+  function miaChatOpen(){ return chatWs.activeKind === 'agent' && isMiaOrchestrator(chatWs.activeLabel); }
+  function miaFolderFileRow(file){
+    var tile = window.MiaViewShelf.fileKind(file.name, '');
+    return {kind: 'file', id: 'mia-folder:' + file.name, name: file.name, from: 'Mia\'s folder', ts: Number(file.modifiedAt) || 0,
+      tile: tile.kind, tileLabel: tile.label, url: '/api/mia-files/download?name=' + encodeURIComponent(file.name), previewUrl: '', canPreview: false};
+  }
+  function loadMiaFolderFiles(){
+    if(miaFolderFiles.loading || Date.now() - miaFolderFiles.loadedAt < MIA_FOLDER_FILES_FRESH_MS) return;
+    miaFolderFiles.loading = true;
+    api('/api/mia-files').then(function(res){
+      var files = res && res.data && Array.isArray(res.data.files) ? res.data.files : [];
+      miaFolderFiles.rows = files.map(miaFolderFileRow);
+    }).catch(function(){}).then(function(){
+      miaFolderFiles.loading = false;
+      miaFolderFiles.loadedAt = Date.now();
+      syncDetailsFiles();
+    });
   }
   function shelfWhen(ms){ return window.MiaArtifactsPage ? window.MiaArtifactsPage.when(ms) : ''; }
   // Team files (shared 100 GB store): team conversations only, never Solo.
@@ -20658,7 +20705,7 @@
     return '<section class="cip-section" id="cipFiles"><div class="cip-routines-head"><span class="cip-routines-title">Files</span>' +
       (rows.length ? '<span class="cip-section-count">' + rows.length + '</span>' : '') + '</div>' +
       (more && chatInfo.filesExpanded ? '<input type="search" class="cip-files-search" id="cipFilesSearch" placeholder="Search files" aria-label="Search files" autocomplete="off" spellcheck="false">' : '') +
-      (rows.length ? '<div class="cip-files-list" id="cipFilesList"></div>' : '<div class="cip-section-empty">Files shared in this chat appear here.</div>') +
+      (rows.length ? '<div class="cip-files-list" id="cipFilesList"></div>' : '<div class="cip-section-empty">' + (miaChatOpen() ? 'Files shared in this chat and files Mia saves in her folder appear here.' : 'Files shared in this chat appear here.') + '</div>') +
       (more ? '<button type="button" class="cip-section-link" id="cipFilesAll">' + (chatInfo.filesExpanded ? 'Show less' : 'See all') + '</button>' : '') +
       (teamFiles ? '<button type="button" class="cip-section-link" id="cipTeamFiles">Company files</button>' : '') + '</section>';
   }
@@ -22779,8 +22826,14 @@
         picker.selection.speed = cached.speed === 'fast' && !item.fast ? 'normal' : cached.speed;
         return;
       }
-      item = currentEntry(all);
-      setEntry(item, true);
+      // A bot's chat starts on the bot's own model, the one it was made with.
+      var scope = chatModelSelectionScope();
+      var bot = scope && findBenchAgentByServerId(scope.slice(4));
+      item = bot && bot.model && all.filter(function(candidate){
+        return String(candidate.model).toLowerCase() === String(bot.model).toLowerCase()
+          && (!bot.modelProvider || candidate.provider === bot.modelProvider);
+      })[0];
+      setEntry(item || currentEntry(all), true);
     }
 
     function stage(){
@@ -22841,6 +22894,8 @@
         label = chosen.family + ' ' + label;
       }
       label = String(label || '').replace(/^GPT (\d)/, 'GPT-$1');
+      // The model alone, for places that keep no effort (a new bot's draft).
+      tags.setAttribute('data-model-label', label);
       // Don't show "None" in the pill — it's the implicit default for
       // non-reasoning models and just adds noise (e.g. "DeepSeek V4 Flash None").
       if(s.reasoningEffort && s.reasoningEffort !== 'none') label += ' ' + (effortLabels[s.reasoningEffort] || s.reasoningEffort);

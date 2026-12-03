@@ -357,6 +357,60 @@ test('/compact compresses Mia\'s session and posts what Hermes reports', async (
   assert.equal(hermes.calls.some((call) => call.method === 'prompt.submit'), false);
 });
 
+test('/loop runs as a Hermes command and its wakeups land in Mia\'s chat', async (t) => {
+  const data = fixture(t);
+  let loop = null;
+  const hermes = await startFakeHermes((request, push) => {
+    if (request.method === 'session.create') return { session_id: 'live-mia', stored_session_id: 'stored-mia' };
+    if (request.method === 'session.control.read') return { control: { goal: null, loop } };
+    if (request.method === 'command.dispatch') {
+      assert.equal(request.params.name, 'loop');
+      loop = { prompt: 'check the build', status: 'active', mode: 'interval', interval_seconds: 300, times: 2, ticks_fired: 0 };
+      // Hermes fires the wakeups itself once the session is idle.
+      setTimeout(() => {
+        push('status.update', { kind: 'loop', text: '↻ /loop wakeup #1 firing…' });
+        push('message.start');
+        push('message.complete', { text: 'Build is still running.', status: 'complete' });
+        push('status.update', { kind: 'loop', text: '↻ /loop wakeup #2 firing…' });
+        push('message.start');
+        push('message.complete', { text: 'Build is green.\nLOOP_COMPLETE', status: 'complete' });
+        loop = { ...loop, status: 'done', ticks_fired: 2 };
+        push('status.update', { kind: 'loop', text: '✓ Loop finished after 2 ticks — task complete.' });
+      }, 150);
+      return { type: 'exec', output: '↻ Loop set (every 5m): check the build' };
+    }
+    return {};
+  });
+  t.after(() => hermes.close());
+  const server = await startServer(data, t, hermes.port);
+  const created = await request(server, data.aliceSession, '/api/conversations', {
+    method: 'POST',
+    body: JSON.stringify({ type: 'agent', name: 'Mia', metadata: { agentId: 'gateway' } }),
+  });
+  const conversationId = (await created.json()).conversation.id;
+  await request(server, data.aliceSession, `/api/conversations/${conversationId}/events`, {
+    method: 'POST',
+    body: JSON.stringify({ type: 'message', content: { text: '/loop 5m check the build --times 2' }, metadata: { slashCommand: true } }),
+  });
+  const all = await waitFor(async () => {
+    const list = (await (await request(server, data.aliceSession, `/api/conversations/${conversationId}/events?limit=100`)).json()).events || [];
+    return list.some((event) => event.metadata && event.metadata.loopStatus) ? list : null;
+  }, 'loop ending in the chat');
+  assert.deepEqual(hermes.calls.find((call) => call.method === 'command.dispatch').params,
+    { session_id: 'live-mia', name: 'loop', arg: '5m check the build --times 2' });
+  assert.equal(hermes.calls.some((call) => call.method === 'prompt.submit'), false, 'Hermes starts the wakeups, not the app');
+  const fromMia = all.filter((event) => event.senderType === 'agent' && !(event.metadata && event.metadata.progress));
+  assert.deepEqual(fromMia.map((event) => event.content.text), [
+    '↻ Loop set (every 5m): check the build',
+    'Build is still running.',
+    'Build is green.',
+    '✓ Loop finished after 2 ticks — task complete.',
+  ], 'no "firing" lines, and the stop line stays out of the chat');
+  assert.equal(fromMia[0].metadata.slashCommand, 'loop');
+  assert.equal(fromMia[0].metadata.loop.status, 'active', 'the set reply raises the chip');
+  assert.equal(fromMia[3].metadata.loop.status, 'done', 'the ending clears it');
+});
+
 function botConversation(dbPath, botId) {
   const database = new Database(dbPath, { readonly: true });
   try {

@@ -369,6 +369,8 @@ div.bot{cursor:default;opacity:1}
 .newbot .err{color:var(--ink)}
 .newbot .btn:disabled{cursor:default;opacity:.6}
 .ask pre{margin:0;font:12px/1.5 var(--mono);color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow-y:auto}
+.ask-items summary{cursor:pointer;font-size:12px;color:var(--muted)}
+.ask-items pre{margin-top:6px}
 .opts{display:flex;flex-wrap:wrap;gap:8px}
 .opts .btn{height:auto;min-height:34px;padding:7px 14px;white-space:normal;text-align:left}
 .files{display:flex;flex-wrap:wrap;gap:6px}

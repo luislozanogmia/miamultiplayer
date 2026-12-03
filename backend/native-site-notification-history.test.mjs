@@ -6,7 +6,7 @@ import vm from 'node:vm';
 function seedMessages(events) {
   const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
   const filterStart = source.indexOf('function nativeModelHistoryEvents(');
-  const filterEnd = source.indexOf('// The actor for a personal agent', filterStart);
+  const filterEnd = source.indexOf('function nativeDispatchActor(', filterStart);
   const start = source.indexOf('function nativeHermesGatewaySeedMessages(');
   const end = source.indexOf('// Hermes slash commands', start);
   assert.ok(filterStart >= 0 && filterEnd > filterStart && start >= 0 && end > start, 'production history filter and builder are present');

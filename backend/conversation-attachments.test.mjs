@@ -171,3 +171,23 @@ test('native conversation storage accepts the priority artifact formats', async 
     assert.equal(attachment.mimeType, mimeType);
   }
 });
+
+test('a Solo company id with ":" is stored under a folder name Windows accepts, and reads back', async (t) => {
+  const db = new Database(':memory:');
+  const repository = createConversationRepository(db);
+  const companyId = 'miaos:solo:0123456789abcdef0123';
+  const conversation = repository.createConversation({
+    id: 'conv_solo', companyId, type: 'agent', name: 'Mia', createdBy: 'owner@example.com',
+    owner: { principalId: 'owner@example.com', principalType: 'user' },
+  });
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mia-conversations-attachments-'));
+  t.after(() => { db.close(); fs.rmSync(rootDir, { recursive: true, force: true }); });
+  const store = createConversationAttachmentStore({ repository, authorization: createConversationAuthorization(repository), rootDir, maxBytes: 1024 });
+  const principal = { companyId, principalId: 'owner@example.com', principalType: 'user' };
+  const attachment = await store.createAttachment({ companyId, conversationId: conversation.id, principal,
+    filename: 'test.txt', mimeType: 'text/plain', bytes: Buffer.from('hello') });
+  assert.doesNotMatch(attachment.storagePath, /:/, 'no ":" in any folder on disk');
+  assert.match(attachment.storagePath, /^miaos~solo~0123456789abcdef0123[\\/]conv_solo[\\/]att_/);
+  const loaded = await store.readAttachment({ companyId, conversationId: conversation.id, principal, id: attachment.id });
+  assert.equal(loaded.bytes.toString(), 'hello');
+});

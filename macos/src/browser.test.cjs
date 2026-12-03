@@ -1579,9 +1579,14 @@ test("hidden screenshot forces assigned page frames and rejects navigation witho
   const focus = h.views.map(view => view.webContents.focusCalls || 0);
   const result = await h.controller.execute(binding, { method: "screenshot", params: {} });
   assert.equal(result.tab_id, worker.tab_id); assert.equal(result.data_url, "data:image/png;base64," + Buffer.from("worker-pixels").toString("base64"));
-  assert.equal(calls[0].attach, "1.3"); assert.equal(calls[1].method, "Page.captureScreenshot");
-  assert.equal(calls[1].params.fromSurface, true); assert.equal(calls[1].params.captureBeyondViewport, false);
-  assert.equal(calls[2].detach, true); assert.equal(attached, false); assert.equal(h.controller.state().activeId, 2);
+  assert.equal(calls[0].attach, "1.3");
+  const capture = calls.find(call => call.method === "Page.captureScreenshot");
+  assert.ok(capture); assert.equal(capture.params.fromSurface, true); assert.equal(capture.params.captureBeyondViewport, false);
+  if (process.platform === "linux") {
+    assert.ok(calls.some(call => call.method === "Emulation.setDeviceMetricsOverride"));
+    assert.ok(calls.some(call => call.method === "Emulation.clearDeviceMetricsOverride"));
+  }
+  assert.equal(calls.at(-1).detach, true); assert.equal(attached, false); assert.equal(h.controller.state().activeId, 2);
   assert.deepEqual(h.views.map(view => view.webContents.focusCalls || 0), focus);
   wc.debugger.sendCommand = async () => { wc.emit("did-start-navigation", {}, "https://example.com/changed", false, true); return { data: Buffer.from("stale").toString("base64") }; };
   await assert.rejects(h.controller.execute(binding, { method: "screenshot", params: {} }), { code: "TAB_NAVIGATED" });
@@ -1605,7 +1610,8 @@ test("overlapping hidden captures serialize their debugger attachments and retur
   await h.controller.protocol("tab_open", { actor_session: "s-mia", url: "https://example.com/human", wait: "none" });
   const wc = h.views[0].webContents; let attached = false; let frame = 0; let release; let started;
   const firstStarted = new Promise(resolve => { started = resolve; });
-  wc.debugger = { isAttached: () => attached, attach: () => { assert.equal(attached, false); attached = true; }, detach: () => { attached = false; }, sendCommand: async () => {
+  wc.debugger = { isAttached: () => attached, attach: () => { assert.equal(attached, false); attached = true; }, detach: () => { attached = false; }, sendCommand: async (method) => {
+    if (method !== "Page.captureScreenshot") return {};
     const current = ++frame;
     if (current === 1) { started(); await new Promise(resolve => { release = resolve; }); }
     return { data: Buffer.from("frame-" + current).toString("base64") };
@@ -2065,7 +2071,10 @@ test("queued bot screenshots keep their controller until all captures settle", a
   let attached = false;
   page.debugger = {
     isAttached: () => attached, attach: () => { attached = true; }, detach: () => { attached = false; },
-    sendCommand: async () => { captures++; await gate; return { data: Buffer.from("png").toString("base64") }; },
+    sendCommand: async (method) => {
+      if (method !== "Page.captureScreenshot") return {};
+      captures++; await gate; return { data: Buffer.from("png").toString("base64") };
+    },
   };
   const front = h.command("state").activeId;
   const first = h.controller.protocol("screenshot", { actor_session: "s-a" });
@@ -4058,4 +4067,49 @@ test("an app tab comes back after a restart, and one whose app is gone shows why
   assert.equal(JSON.stringify(after.tabs.map(tab => tab.url)), JSON.stringify(["app:sales-dashboard"]));
   assert.match(after.tabs[0].error, /No app named "sales-dashboard" is on this computer/);
   gone.window.emit("closed");
+});
+
+test("company chat tools carry the host workspace and fresh native credential only after Mia actor verification", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mia-company-read-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const workspace = "hub_" + "c".repeat(32);
+  let actor = { kind: "mia", workspace }, tokenReads = 0;
+  const requests = [];
+  let onFetch;
+  const main = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
+  const request = vm.runInNewContext(main.slice(main.indexOf("async function desktopAppRequest("),
+    main.indexOf("// Asks the backend which bot")) + "\ndesktopAppRequest", {
+    URL, AbortSignal, backendUrl: "http://localhost:1234", desktopAuth: { getSessionToken: async () => "fixture-" + ++tokenReads },
+  });
+  const window = { isDestroyed: () => false, webContents: { session: { fetch: async (url, options) => {
+    requests.push({ url, ...options });
+    onFetch?.();
+    return Response.json({ result: {} });
+  } } } };
+  const h = harness({ statePath: path.join(directory, "browser.json"), resolveActor: async () => actor,
+    appRequest: (path, options) => request(window, path, options) });
+  t.after(() => h.window.emit("closed"));
+  h.command("workspace", { key: workspace });
+  const call = tool => h.controller.protocol("app_call", { actor_session: "live", tool, teamWorkspace: "untrusted" });
+  for (const tool of ["chat_threads", "chat_read"]) {
+    await call(tool);
+    const sent = requests.at(-1);
+    assert.equal(sent.url, "http://localhost:1234/api/mia-app/call");
+    assert.equal(sent.headers["x-mia-team-workspace"], workspace);
+    assert.equal(sent.headers["x-hub-token"], "fixture-" + requests.length);
+    assert.equal(JSON.parse(sent.body).turn, "live");
+    assert.equal(sent.credentials, "include");
+  }
+  actor = { kind: "bot", botId: "shared", workspace };
+  await assert.rejects(call("chat_read"), { code: "FORBIDDEN_FOR_ACTOR" });
+  actor = { kind: "mia", workspace: "solo" };
+  await assert.rejects(call("chat_threads"), { code: "BROWSER_OTHER_WORKSPACE" });
+  h.command("workspace", { key: "solo" });
+  await call("chat_threads");
+  assert.equal(requests.at(-1).headers["x-hub-token"], undefined);
+  assert.equal(tokenReads, 2);
+  actor = { kind: "mia", workspace };
+  h.command("workspace", { key: workspace });
+  onFetch = () => h.command("workspace", { key: "solo" });
+  await assert.rejects(call("chat_read"), { code: "BROWSER_OTHER_WORKSPACE" });
 });

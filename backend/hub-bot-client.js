@@ -124,7 +124,7 @@ function stopError(code) {return Object.assign(new Error(code),{reason:code});}
 function logStop(event,code,jobId) {
   console.warn('[team-bot] '+event+': '+code+(jobId?' (run '+String(jobId).slice(0,8)+')':''));
 }
-function createHubBotClient({db,dataDirectory,getBot,listBots,bundleSkills=()=>[],isPrivateAgent=()=>false,isOwnerActive,getAccountIdentity,runBot,isHeld=()=>false,isClosing=()=>false,checkIntervalMs=15000,runTimeoutMs=10*60*1000,
+function createHubBotClient({db,dataDirectory,getBot,listBots,bundleSkills=()=>[],isOwnerActive,getAccountIdentity,runBot,isHeld=()=>false,isClosing=()=>false,checkIntervalMs=15000,runTimeoutMs=10*60*1000,
   tokenWaitMs=30000,tokenPollMs=1000,retryDelayMs=2000,log=logStop,fetcher=fetch}) {
   const journal=createHubBotJournal(db);
   // Sign-in tokens are the person's, not a channel's, and last about a minute:
@@ -455,8 +455,6 @@ function createHubBotClient({db,dataDirectory,getBot,listBots,bundleSkills=()=>[
     // the instructions and of its skills' text; automations and memories stay
     // in Solo. A bot the company already has is only placed in the channel.
     async share(owner,input,token) {
-      // Personal agents are private to their owner and never leave the machine.
-      if(isPrivateAgent(String(input.localBotId||''))) throw failure(403,'agent_not_shareable');
       const scope=await context(owner,input,token);
       const bot=getBot(String(input.localBotId||''),scope.owner);
       if(!bot) throw failure(404,'bot_not_found');

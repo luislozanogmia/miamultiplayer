@@ -1,5 +1,5 @@
 /* The sidebar's sign that a new version of Mia is on its way: a small pill
-   that fills while the update downloads and turns into "Restart to update"
+   that fills while the update downloads and turns into "Restart Mia to update"
    once it can install. Without it a download ran with nothing on screen. */
 (function(root, factory){
   var api = factory();
@@ -17,7 +17,7 @@
       return {text: 'Downloading ' + name, detail: percent + '%', percent: percent, ready: false};
     }
     if(phase === 'preparing') return {text: 'Preparing ' + name, detail: '', percent: 100, ready: false};
-    if(phase === 'ready') return {text: 'Restart to update', detail: name, percent: 100, ready: true};
+    if(phase === 'ready') return {text: 'Restart Mia to update', detail: name, percent: 100, ready: true};
     return null;
   }
 
@@ -28,7 +28,7 @@
     node.classList.toggle('is-ready', shown.ready);
     node.disabled = !shown.ready;
     node.setAttribute('aria-label', shown.text + (shown.detail ? ', ' + shown.detail : ''));
-    node.title = shown.ready ? 'Restart Mia to finish the update' : 'Mia keeps working while the update downloads';
+    node.title = shown.ready ? 'Mia closes and opens again with the update. Your chats and bots are kept; a reply in progress stops.' : 'Mia keeps working while the update downloads';
     node.querySelector('[data-update-text]').textContent = shown.text;
     node.querySelector('[data-update-detail]').textContent = shown.detail;
     node.querySelector('[data-update-bar]').style.width = shown.percent + '%';

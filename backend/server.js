@@ -41,8 +41,10 @@ const { EFFECTIVE_RELEASE_PROFILE, MIAOS_AGENT_SEARCH_ONLY } = require('./releas
 const { DEMO_FRAME_CSP, DEMO_LIBRARY_CSP, isDemoFramePath, isDemoLibraryPath } = require('./demo-frame-policy');
 const { provisionHermesWebSearchConfig } = require('./hermes-web-search-config');
 const { approvalCard } = require('./ask-before-do');
+const { copiesAllowed, validCopies, copiesNote, createBotCopies } = require('./bot-copy-turns');
+const botCopies = createBotCopies();
 const { localDateString } = require('./local-date');
-const { provisionHermesRuntimeProfiles, googleWorkspaceToolsConfigured, provisionHermesPrivateAgentProfile, MCP_APP_PROFILES, botProfileFor } = require('./hermes-bot-profile');
+const { provisionHermesRuntimeProfiles, googleWorkspaceToolsConfigured, MCP_APP_PROFILES, botProfileFor } = require('./hermes-bot-profile');
 const botMcpRequests = require('./bot-mcp-requests');
 const { buildConnectedAppsTurn } = require('./connected-apps-turn');
 const browserSuggestions = require('./browser-suggestions');
@@ -110,7 +112,6 @@ const {
   restartHermesGatewayRuntime,
   stopHermesGatewayRuntime,
   withStoppedHermesGateway,
-  setPrivateAgentProfileValidator,
   MIAOS_AGENT_HERMES_PROFILE,
   MIAOS_AGENT_GOOGLE_HERMES_PROFILE,
   MIAOS_BOT_HERMES_PROFILE,
@@ -188,7 +189,7 @@ const {
   OUTPUT_LIMIT_NOTICE,
   createNativeDispatchTokenBudgetTracker,
 } = require('./native-dispatch-runtime');
-const { miaosWorkspacePromptContext, PAGE_ICON_RULE, workspaceDir: miaosWorkspaceDir } = require('./miaos-workspace');
+const { miaosWorkspacePromptContext, PAGE_ICON_RULE, workspaceDir: miaosWorkspaceDir, listMiaFiles, miaFilePath } = require('./miaos-workspace');
 const {
   DEFAULT_WORKSPACE_ID,
   departmentsMetaKey,
@@ -1388,7 +1389,6 @@ interruptedWorkModule.registerInterruptedWorkRoutes(app, {
 app.use('/api/hub-bots', requireSessionAuth, require('./hub-bot-client').createHubBotRouter({
   isHeld: (jobId) => interruptedWork.isOpen('team-bot', jobId),
   isClosing: () => backendShutdownStarted,
-  isPrivateAgent: (id) => require('./private-agents').isPrivateAgentId(id),
   db: conn,
   dataDirectory: path.dirname(path.resolve(DB_PATH)),
   isOwnerActive: isActiveWorkspaceUser,
@@ -1783,18 +1783,22 @@ function requireAuthForApiPrefix(prefix) {
   };
 }
 
-app.use('/api', requireAuthForApiPrefix('/conversations'), createConversationRouter({
-  service: nativeConversationService,
-  attachmentStore: nativeConversationAttachmentStore,
-  resolvePrincipal: (req) => nativeConversationPrincipal(req.userEmail, workspaceIdFromRequest(req)),
-  authorizeTeamWorkspace: (req, workspace) => require('./team-workspace-membership').verifyTeamWorkspaceMembership({
+function authorizeTeamWorkspace(req, workspace) {
+  return require('./team-workspace-membership').verifyTeamWorkspaceMembership({
     workspace,
     token: req.get('x-hub-token'),
     owner: String(req.userEmail || '').trim().toLowerCase(),
     dataDirectory: path.dirname(path.resolve(DB_PATH)),
     getIdentity: (owner) => owner === LOCAL_PROFILE_PRINCIPAL ? clerkAccountProfile() : null,
     isOwnerActive: isActiveWorkspaceUser,
-  }),
+  });
+}
+
+app.use('/api', requireAuthForApiPrefix('/conversations'), createConversationRouter({
+  service: nativeConversationService,
+  attachmentStore: nativeConversationAttachmentStore,
+  resolvePrincipal: (req) => nativeConversationPrincipal(req.userEmail, workspaceIdFromRequest(req)),
+  authorizeTeamWorkspace,
 }));
 
 // Backend-first multiplayer slice. The existing workspace switcher is not an
@@ -1926,6 +1930,29 @@ app.post('/api/speech/transcribe', requireAuth, express.raw({ type: 'audio/wav',
   } catch (error) {
     res.status(error.status || 500).json({ error: error.code || 'transcribe_failed', message: error.message });
   }
+});
+
+// Mia's own folder (<Mia folder>/Mia): what she saved there shows in her
+// chat's Files. None in search-only releases, which have no file tools.
+function miaFilesAvailable() {
+  return !EFFECTIVE_RELEASE_PROFILE.agentSearchOnly && !!String(process.env.MIAOS_WORKSPACE_DIR || '').trim();
+}
+function requireMiaFilesOwner(req, res, next) {
+  if (!sameOwner({ owner: DEFAULT_OWNER }, req.userEmail) || workspaceIdFromRequest(req) !== 'solo') {
+    return res.status(404).json({ error: 'not_found' });
+  }
+  next();
+}
+app.get('/api/mia-files', requireAuth, requireMiaFilesOwner, (req, res) => {
+  res.json({ files: miaFilesAvailable() ? listMiaFiles() : [] });
+});
+app.get('/api/mia-files/download', requireAuth, requireMiaFilesOwner, (req, res) => {
+  const file = miaFilesAvailable() ? miaFilePath(req.query.name) : '';
+  if (!file) return res.status(404).json({ error: 'File not found' });
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.download(file, path.basename(file), { dotfiles: 'deny' }, (error) => {
+    if (error && !res.headersSent) res.status(404).json({ error: 'File not found' });
+  });
 });
 
 // One-time bot files tidy-up, asked once with the person's OK. Mia reviews
@@ -6063,11 +6090,10 @@ function pendingAutomationAppReviews(owner, workspace) {
   const email = String(owner || '').trim().toLowerCase();
   if (!email || email !== String(DEFAULT_OWNER || '').trim().toLowerCase()) return [];
   const targetWorkspace = String(workspace || 'solo');
-  const catalog = automationGrantCatalog();
   return db.loadAll(conn, 'bots').filter((bot) => sameOwner(bot, email) && bot.status !== 'draft')
     .flatMap((bot) => (bot.automations || []).filter((automation) => automation.enabled === true
       && (automationTeamWorkspace(automation) || workspaceIdForRecord(bot)) === targetWorkspace
-      && automationAppGrants.read(conn, bot, automation, catalog).status !== 'valid')
+      && scheduledAppGrantStatus(bot, automation) !== 'valid')
       .map((automation) => ({ botId: bot.id, botName: bot.name, automationId: automation.id,
         name: automation.name, prompt: String(automation.prompt || '').slice(0, 1200),
         steps: Array.isArray(automation.steps) ? automation.steps.slice(0, 20).map((step) =>
@@ -6193,9 +6219,16 @@ function botMcpAppsFor(bot, askerEmail) {
 }
 // Scheduled runs use only the interactive owner's saved, still-current app
 // grant. Bot records and model-written automation proposals cannot edit it.
+// With no app added there is nothing to grant: the run has no apps, so it does
+// not wait for an app review the person cannot make.
+function scheduledAppGrantStatus(bot, automation) {
+  if (!sameOwner(bot, DEFAULT_OWNER)) return 'valid';
+  const catalog = automationGrantCatalog();
+  if (!catalog.length) return 'valid';
+  return automationAppGrants.read(conn, bot, automation, catalog).status;
+}
 cronSync.setScheduledMcpAppsPolicy({
-  approvalStatus: (bot, automation) => !sameOwner(bot, DEFAULT_OWNER) ? 'valid'
-    : automationAppGrants.read(conn, bot, automation, automationGrantCatalog()).status,
+  approvalStatus: scheduledAppGrantStatus,
   approvalStatusForJob: (job) => {
     const owned = cronSync.jobOwnerFromJob(job);
     if (!owned) return 'missing';
@@ -6203,8 +6236,7 @@ cronSync.setScheduledMcpAppsPolicy({
     const automation = bot && (owned.legacy
       ? (bot.automations || [])[0]
       : (bot.automations || []).find((item) => item.id === owned.automationId));
-    return bot && automation ? (!sameOwner(bot, DEFAULT_OWNER) ? 'valid'
-      : automationAppGrants.read(conn, bot, automation, automationGrantCatalog()).status) : 'missing';
+    return bot && automation ? scheduledAppGrantStatus(bot, automation) : 'missing';
   },
   approvedServers: (bot, automation) => {
     if (MIAOS_AGENT_SEARCH_ONLY || !bot || !sameOwner(bot, DEFAULT_OWNER)) return [];
@@ -6379,16 +6411,20 @@ app.post('/api/bots/interpret', requireAuth, async (req, res) => {
   }
   // The model reads the request; when it can't, the user tries again.
   // There is no keyword-built stand-in draft.
+  // Mia has already said the draft is coming, so a reply that is not a
+  // draft (a fast model sometimes answers in prose) gets one more try.
   let draft = null;
-  try {
-    const reply = await scheduleInference(
-      buildAgentSetupPrompt(intent, librarySkills),
-      'suggestion',
-      await inferenceOptionsForUser(req.userEmail, chatModelSelectionInferenceOptions(null, modelSelection))
-    );
-    draft = normalizeAgentDraft(reply, { intent, skills: librarySkills });
-  } catch (err) {
-    draft = null;
+  for (let attempt = 0; attempt < 2 && !draft; attempt += 1) {
+    try {
+      const reply = await scheduleInference(
+        buildAgentSetupPrompt(intent, librarySkills),
+        'suggestion',
+        await inferenceOptionsForUser(req.userEmail, chatModelSelectionInferenceOptions(null, modelSelection))
+      );
+      draft = normalizeAgentDraft(reply, { intent, skills: librarySkills });
+    } catch (err) {
+      draft = null;
+    }
   }
   if (!draft) {
     return res.status(502).json({ error: 'draft_unavailable', message: 'The model didn’t return a bot draft. Try again.' });
@@ -6727,6 +6763,9 @@ registerResource({
     if (body.replyAlways !== undefined && typeof body.replyAlways !== 'boolean') {
       return 'replyAlways must be a boolean';
     }
+    if (!validCopies(body.copies)) {
+      return 'copies must be a whole number from 0 to 5';
+    }
     if (body.avatarColor !== undefined && !isValidAgentAvatarColor(body.avatarColor)) {
       return 'avatarColor must be a six-digit hex color or null';
     }
@@ -6812,28 +6851,6 @@ app.get('/api/agents', requireAuth, (req, res) => {
   res.status(200).json({ agents: agent ? [agent] : [] });
 });
 
-// Extra personal agents: a private registry, a Hermes profile pair each, and a
-// chat that is a Mia-shaped conversation carrying metadata.privateAgentId.
-const privateAgents = require('./private-agents');
-const privateAgentStore = privateAgents.createPrivateAgentStore(conn);
-const privateAgentLifecycle = require('./private-agent-lifecycle').createPrivateAgentLifecycle({
-  store: privateAgentStore,
-  repository: nativeConversationRepository,
-  companyIdFor: (owner) => nativeCompanyId('solo', owner),
-  isSoloWorkspace: (req) => workspaceIdFromRequest(req) === 'solo',
-  profilesRoot: path.join(process.env.HERMES_HOME, 'profiles'),
-  provisionProfile: (options) => provisionHermesPrivateAgentProfile({
-    ...options,
-    ...(!EFFECTIVE_RELEASE_PROFILE.agentSearchOnly && String(process.env.MIAOS_WORKSPACE_DIR || '').trim()
-      ? { workspaceDir: miaosWorkspaceDir() } : {}),
-  }),
-});
-require('./private-agent-routes').registerPrivateAgentRoutes(app, {
-  store: privateAgentStore, requireAuth, lifecycle: privateAgentLifecycle,
-});
-// Inference accepts a personal agent's profile only while it is registered.
-setPrivateAgentProfileValidator((profile) => privateAgentStore.hasProfile(profile));
-
 app.get('/api/agents/gateway', requireAuth, (req, res) => {
   const agent = privateGatewayAgent(req);
   if (!agent) return res.status(404).json({ error: 'not_found' });
@@ -6886,7 +6903,8 @@ async function saveBotAutomationFromProposal(bot, proposal, { conversationId, co
   // The card says whether a job exists: drafts are never scheduled, and a
   // failed sync is retried at boot.
   const schedule = updatedBot.status === 'draft' ? 'draft'
-    : (savedBot.hermesCronJobIds && savedBot.hermesCronJobIds[record.id]) ? 'scheduled' : 'pending';
+    : scheduledAppGrantStatus(savedBot, record) !== 'valid' ? 'review'
+      : (savedBot.hermesCronJobIds && savedBot.hermesCronJobIds[record.id]) ? 'scheduled' : 'pending';
   return { record, savedBot, schedule };
 }
 
@@ -7580,9 +7598,12 @@ function nativePromptLine(event) {
   if (!body) return null;
   if (event.senderType === 'agent' || event.senderType === 'bot') {
     const bot = event.senderType === 'bot' ? db.loadOne(conn, 'bots', event.senderId) : null;
+    // A copy's summary reads as that copy, with the id its full text is read by.
+    const copy = event.metadata && event.metadata.copy;
     const name = event.senderId === 'gateway'
       ? 'Mia'
-      : (bot && bot.name ? bot.name : event.senderId);
+      : (copy && typeof event.metadata.agentName === 'string' ? `${event.metadata.agentName}, summary_id ${copy.summaryId}`
+        : (bot && bot.name ? bot.name : event.senderId));
     return `[${name}] ${body}`;
   }
   // A system line is the app speaking (a card's answer), not the person.
@@ -7618,27 +7639,7 @@ function nativeModelHistoryEvents(events) {
     && event.metadata && event.metadata.siteNotification));
 }
 
-// The actor for a personal agent's turn: its own name and a short persona, no
-// bot roster, not a manager.
-function privateAgentActor(resolved, ownerEmail) {
-  return {
-    id: GATEWAY_AGENT_ID,
-    name: resolved.name,
-    department: resolved.name,
-    manager: false,
-    editsBots: false,
-    instructions:
-      `You are ${resolved.name}, a personal agent that runs on ${senderDisplayName(ownerEmail)}'s computer. ` +
-      `You keep your own memory and conversations, separate from Mia and from every bot, and you are private: ` +
-      `you are never shared with a company. You do not manage bots; if the user wants a bot created or changed, ` +
-      `tell them to ask Mia.`,
-  };
-}
-
 function nativeDispatchActor(dispatch, conversation, trigger) {
-  if (conversation.metadata && conversation.metadata.privateAgentId !== undefined) {
-    return privateAgentActor(privateAgentStore.resolveForConversation(trigger.senderId, conversation.metadata), trigger.senderId);
-  }
   if (dispatch.targetType === 'gateway') {
     const department = conversation.metadata && conversation.metadata.department;
     return miaReplyAgent(trigger.senderId, department || 'Mia', conversation.companyId);
@@ -7662,9 +7663,6 @@ function nativeReplyParentEventId(trigger) {
 
 function nativeMiaHandoffBots(conversation, reply) {
   if (!conversation || conversation.type === 'bot') return [];
-  // A personal agent does not manage bots: its replies never call one in or
-  // mirror the user's message into a bot's chat.
-  if (conversation.metadata && conversation.metadata.privateAgentId !== undefined) return [];
   const roster = db.loadAll(conn, 'bots')
     .filter((bot) => recordBelongsToCompany(bot, NATIVE_COMPANY_ID, conversation.companyId))
     .map((bot) => ({
@@ -7679,7 +7677,6 @@ function nativeMiaHandoffBots(conversation, reply) {
 // AI mode: Mia is the router. The bots she can hand a job to are the person's own.
 function aiModeRouterBots(conversation, email) {
   if (!conversation || conversation.type === 'bot') return [];
-  if (conversation.metadata && conversation.metadata.privateAgentId !== undefined) return [];
   // Every bot of theirs, whichever list it is kept in: the ones of this chat's own list come
   // first, and a name is offered once.
   const names = new Set();
@@ -7732,7 +7729,7 @@ function aiModeHandoffReports(conversation) {
         companyId: entry.companyId, conversationId: entry.conversationId, latest: true, limit: 8, includeDeleted: false,
       });
       const reply = events.filter((event) => (event.senderType === 'bot' || event.senderType === 'agent')
-        && !(event.metadata && (event.metadata.progress === true || event.metadata.diagnostic === true || event.metadata.askBeforeDo))
+        && !(event.metadata && (event.metadata.progress === true || event.metadata.diagnostic === true || event.metadata.askBeforeDo || event.metadata.copy))
         && Date.parse(event.createdAt) >= entry.at && nativeEventText(event)).pop();
       if (reply) return { ...report, state: 'finished', report: nativeEventText(reply) };
       const dispatch = entry.dispatchId
@@ -7920,8 +7917,6 @@ function buildHermesGatewaySystemPrompt(agentForPrompt, senderLabel, globalInstr
     globalInstructions
   );
   const onboardingGuide = 'For a new user, help them get one useful thing done. Ask one relevant question at a time. If they ask to be shown around, briefly explain chat, connected apps, bots, and automations, then offer a small first task. Do not require a biography or invent a name from an email address. Respect the preferred name confirmed in the conversation.';
-  // A personal agent does not manage bots, so it gets no bot-instruction guidance.
-  if (agentForPrompt && agentForPrompt.editsBots === false) return [basePrompt, onboardingGuide, loadMiaGhostSkill(), miaosAgentWorkspacePromptContext()].filter(Boolean).join('\n\n');
   return [basePrompt, onboardingGuide, loadMiaGhostSkill(), miaosAgentWorkspacePromptContext(), miaosBotInstructionsPromptContext()].filter(Boolean).join('\n\n');
 }
 
@@ -8078,7 +8073,7 @@ function nativeHermesGatewaySeedMessages(systemPrompt, events, triggerId) {
 // (metadata.slashCommand) so a message that merely starts with "/" stays text.
 // /clear is a composer action (it starts a new conversation) and never
 // reaches the backend.
-const NATIVE_SLASH_COMMANDS = new Set(['goal', 'compact', 'compress']);
+const NATIVE_SLASH_COMMANDS = new Set(['goal', 'loop', 'compact', 'compress']);
 
 function nativeSlashCommand(trigger) {
   const metadata = trigger && trigger.metadata && typeof trigger.metadata === 'object' ? trigger.metadata : {};
@@ -8475,17 +8470,20 @@ const aiModeStepLabel = (tool) => {
   return (step && step.label) || 'Working';
 };
 
-// Hermes' goal state for the chip: an object, null (no goal), or undefined
-// when it could not be read (the chip then keeps what it had).
-async function nativeGoalSnapshot(sessionId) {
+// Hermes' goal or loop state for its chip: an object, null (none), or
+// undefined when it could not be read (the chip then keeps what it had).
+const NATIVE_CONTROL_COMMANDS = ['goal', 'loop'];
+async function nativeControlSnapshot(sessionId, name) {
   if (!sessionId) return undefined;
   try {
     const control = await readHermesGatewaySessionControl(sessionId);
-    return control && Object.prototype.hasOwnProperty.call(control, 'goal') ? (control.goal || null) : undefined;
+    return control && Object.prototype.hasOwnProperty.call(control, name) ? (control[name] || null) : undefined;
   } catch (_) {
     return undefined;
   }
 }
+// The line a loop's reply ends with to stop the loop; Hermes reads it, the chat does not show it.
+const LOOP_COMPLETE_LINE = /^[ \t]*LOOP_COMPLETE[ \t]*[.!]?[ \t]*$/gim;
 
 async function handleNativeHermesSessionEvent(sessionId, kind, data) {
   const target = nativeGatewaySessionConversations.get(String(sessionId || ''));
@@ -8503,22 +8501,32 @@ async function handleNativeHermesSessionEvent(sessionId, kind, data) {
         failureReason: data.failureReason,
       }))
       : String(data.text || '');
-    text = sanitizeChatReply(replyText)
+    const shown = sanitizeChatReply(replyText)
       .replace(/^\s*\[[^\]\n]{1,120}\]\s*/, '')
       .replace(new RegExp(`\\s*${signature}\\s*$`, 'i'), '')
       .trim();
+    text = shown.replace(LOOP_COMPLETE_LINE, '').trim();
     metadata.goalContinuation = true;
     // Like a normal bot reply, only files inside the bot's workspace attach.
     artifacts = target.agent
       ? cronSync.validateBotArtifacts(target.agent, Array.isArray(data.artifacts) ? data.artifacts : [])
       : [];
+    // A wakeup that only said the loop is done: Hermes' "Loop finished" line follows.
+    if (!text && shown && artifacts.length === 0) return;
   } else if (kind === 'goal.status') {
     text = String(data.text || '').trim();
     metadata.goalStatus = true;
     // "↻ Continuing toward goal" is progress; done/paused/failed need the user.
     metadata.goalFinal = !text.startsWith('↻');
-    const goal = await nativeGoalSnapshot(sessionId);
+    const goal = await nativeControlSnapshot(sessionId, 'goal');
     if (goal !== undefined) metadata.goal = goal;
+  } else if (kind === 'loop.status') {
+    text = String(data.text || '').trim();
+    // "↻ /loop wakeup #3 firing…" is followed by the wakeup's own reply.
+    if (text.startsWith('↻')) return;
+    metadata.loopStatus = true;
+    const loop = await nativeControlSnapshot(sessionId, 'loop');
+    if (loop !== undefined) metadata.loop = loop;
   } else {
     return;
   }
@@ -9388,25 +9396,6 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     chatModelSelectionInferenceOptions(null, chatModelSelection)
   );
   const parentEventId = nativeReplyParentEventId(trigger);
-  // A conversation carrying metadata.privateAgentId belongs to one personal
-  // agent. It resolves for the requesting owner only; anything else fails closed
-  // with a visible message and never runs on Mia's profile.
-  let privateAgent = null;
-  if (conversation.metadata && conversation.metadata.privateAgentId !== undefined) {
-    try {
-      privateAgent = privateAgentStore.resolveForConversation(trigger.senderId, conversation.metadata);
-      privateAgentLifecycle.ensureProfiles(privateAgent.id);
-    } catch (error) {
-      console.error('personal agent unavailable', dispatch.id, error && error.message);
-      return createNativeDispatchReplyEvent(dispatch, trigger, {
-        type: 'agent_message',
-        content: { text: 'This personal agent is not available, so nothing was run. Open it again from the sidebar, or create a new one.' },
-        parentEventId: nativeReplyParentEventId(trigger),
-        clientIdempotencyKey: `native-dispatch-${dispatch.id}`,
-        metadata: { runtime: 'hermes', dispatchId: dispatch.id, status: 'failed', agentName: 'Agent' },
-      });
-    }
-  }
   const agent = nativeDispatchActor(dispatch, conversation, trigger);
   const globalInstructions = promptInstructions(isGatewayAgent ? trigger.senderId : ownerOf(agent));
   // One scope per conversation and actor: a bot outside its own chat gets a new
@@ -9417,9 +9406,9 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     requester: trigger.senderId,
     conversationId: conversation.id,
     // No dispatchId: a request is not the reply, so the task keeps running.
-    present: async ({ id, summary, whatHappens, repeatable, requester }) => {
-      const card = approvalCard(summary, db.loadSingleton(conn, 'settings', DEFAULT_SETTINGS).chatOutput, whatHappens, repeatable);
-      const metadata = { runtime: 'hermes', agentName: agent.name, askBeforeDo: { id, line: card.line, summary: card.summary, requester, status: 'pending' } };
+    present: async ({ id, summary, whatHappens, repeatable, items, requester }) => {
+      const card = approvalCard(summary, db.loadSingleton(conn, 'settings', DEFAULT_SETTINGS).chatOutput, whatHappens, repeatable, items);
+      const metadata = { runtime: 'hermes', agentName: agent.name, askBeforeDo: { id, line: card.line, summary: card.summary, ...(card.items ? { items: card.items } : {}), requester, status: 'pending' } };
       const created = await createNativeDispatchReplyEvent(dispatch, trigger, {
         type: replyEventType,
         content: { text: card.text },
@@ -9497,13 +9486,8 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
   const googleWorkspaceWriteAuthorized = googleWorkspaceWriteRequested
     && googleWorkspaceWriteKinds.length > 0
     && googleWorkspaceConnected;
-  // A personal agent runs under its own profile pair; Mia keeps the fixed names above.
-  const gatewayProfile = privateAgent
-    ? (googleProfileAuthorized ? privateAgent.googleProfile : privateAgent.profile)
-    : googleGatewayProfile;
-  const gatewaySessionKey = privateAgent
-    ? gatewayProfile + ':' + connectionInventory.revision
-    : googleGatewaySessionKey;
+  const gatewayProfile = googleGatewayProfile;
+  const gatewaySessionKey = googleGatewaySessionKey;
   const platformContext = `${buildPlatformContext(false, senderLabel, conversation.companyId)}\n${workspaceContext}`;
   const artifactWorkspace = !isGatewayAgent ? cronSync.artifactWorkspaceForBot(agent) : null;
   // A bot works in its own folder inside Mia, like its automations, and
@@ -9731,12 +9715,12 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
   };
   if (dispatch.targetType === 'gateway') {
     const systemPrompt = buildHermesGatewaySystemPrompt(agent, senderLabel, globalInstructions.agent);
-    const ownsPrivateAgentConversation = conversation.type === 'agent'
+    const ownsGatewayConversation = conversation.type === 'agent'
       && String(conversation.createdBy || '').toLowerCase() === senderLabel;
-    const resumedGatewaySessionId = ownsPrivateAgentConversation && conversation.metadata
+    const resumedGatewaySessionId = ownsGatewayConversation && conversation.metadata
       && (conversation.metadata.hermesGatewayProfile
         ? conversation.metadata.hermesGatewayProfile === gatewaySessionKey
-        : (gatewayProfile === MIAOS_AGENT_HERMES_PROFILE || (privateAgent && !googleProfileAuthorized)))
+        : gatewayProfile === MIAOS_AGENT_HERMES_PROFILE)
       ? conversation.metadata.hermesGatewaySessionId
       : null;
     const contractHash = hermesGatewayContractHash(globalInstructions.agent);
@@ -9747,8 +9731,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       senderLabel,
       platformContext,
       safeGoogleRefs,
-      googleWorkspaceWriteAuthorized && gatewayProfile !== MIAOS_AGENT_GOOGLE_HERMES_PROFILE
-        && !(privateAgent && googleProfileAuthorized),
+      googleWorkspaceWriteAuthorized && gatewayProfile !== MIAOS_AGENT_GOOGLE_HERMES_PROFILE,
       globalInstructions.agent,
       { repeatContract }
     ), nativeSiteNoticeReplyNote(trigger, historyEvents), turnAttachments.note, nativeBrowserContextNote(trigger, {
@@ -9756,19 +9739,19 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     }),
     sharedBrowserNote(),
     // Only Mia's own chat shows the bot setup card.
-    ownsPrivateAgentConversation && !slashCommand && !privateAgent ? miaBotSetupActions.botSetupInstruction() : '',
+    ownsGatewayConversation && !slashCommand ? miaBotSetupActions.botSetupInstruction() : '',
     // TEMPORARY (bot files tidy-up): remove in 0.3.6.
-    ownsPrivateAgentConversation && conversation.companyId === nativeCompanyId('solo', senderLabel)
-      && !slashCommand && !privateAgent ? botFilesTidyTurnNote(trigger) : '',
-    ownsPrivateAgentConversation && conversation.companyId === nativeCompanyId('solo', senderLabel)
-      && !slashCommand && !privateAgent ? automationAppReviewTurnNote(trigger, senderLabel, conversation) : '',
+    ownsGatewayConversation && conversation.companyId === nativeCompanyId('solo', senderLabel)
+      && !slashCommand ? botFilesTidyTurnNote(trigger) : '',
+    ownsGatewayConversation && conversation.companyId === nativeCompanyId('solo', senderLabel)
+      && !slashCommand ? automationAppReviewTurnNote(trigger, senderLabel, conversation) : '',
     slashCommand ? '' : nextStep.nextStepInstruction(),
     aiModeRun ? aiMode.turnNote(aiModeHub(conversation, trigger))
-      : ownsPrivateAgentConversation && !slashCommand && !privateAgent ? aiMode.aboutNote() : '',
+      : ownsGatewayConversation && !slashCommand ? aiMode.aboutNote() : '',
     ].filter(Boolean).join('\n\n');
     const gatewayKey = nativeDispatchChainKey(dispatch);
-    ownsMiaChat = ownsPrivateAgentConversation && !slashCommand && !privateAgent;
-    if (slashCommand && !ownsPrivateAgentConversation) {
+    ownsMiaChat = ownsGatewayConversation && !slashCommand;
+    if (slashCommand && !ownsGatewayConversation) {
       return createNativeDispatchReplyEvent(dispatch, trigger, {
         type: replyEventType,
         content: { text: `/${slashCommand.name} works in your own chat with Mia.` },
@@ -9785,7 +9768,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       seedMessages: nativeHermesGatewaySeedMessages(systemPrompt, historyEvents, trigger.id),
       title: conversation.name || 'Mia conversation',
       // Her own chat keeps one session, so it is worth compacting while quiet.
-      options: ownsPrivateAgentConversation ? { ...inferenceOptions, compactWhenIdle: true } : inferenceOptions,
+      options: ownsGatewayConversation ? { ...inferenceOptions, compactWhenIdle: true } : inferenceOptions,
       onEvent: postHermesProgress,
       onSession: (session) => {
         throwIfNativeDispatchUserInactive(dispatch, trigger);
@@ -9793,10 +9776,15 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         gatewayStoredSessionAtStart = String(session.storedSessionId || '');
         activeGatewayRecord = { dispatchId: dispatch.id, sessionId: session.sessionId, capabilityRevision: connectionInventory.revision, agentName: agent.name };
         nativeActiveGatewaySessions.set(gatewayKey, activeGatewayRecord);
-        if (ownsPrivateAgentConversation) {
+        if (ownsGatewayConversation) {
           const browserTarget = {
             companyId: conversation.companyId,
             conversationId: conversation.id,
+            miaUserTurnOwner: trigger.senderType === 'user' ? senderLabel : null,
+            // The model this turn runs on (the chat's picker), the one a bot
+            // Mia makes in this chat gets.
+            chatModel: inferenceOptions.provider && inferenceOptions.model
+              ? { provider: inferenceOptions.provider, model: inferenceOptions.model } : null,
           };
           activateBrowserRun(browserTarget, 'dispatch');
           nativeGatewaySessionConversations.set(String(session.sessionId), browserTarget);
@@ -9822,9 +9810,9 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
           }),
         })
         : await runInferenceViaHermesGateway({ ...gatewayRunArgs, message: gatewayMessage });
-      if (slashCommand && gatewayResult && gatewayResult.sessionId && slashCommand.name === 'goal') {
-        const goal = await nativeGoalSnapshot(gatewayResult.sessionId);
-        if (goal !== undefined) gatewayResult.goal = goal;
+      if (slashCommand && gatewayResult && gatewayResult.sessionId && NATIVE_CONTROL_COMMANDS.includes(slashCommand.name)) {
+        const state = await nativeControlSnapshot(gatewayResult.sessionId, slashCommand.name);
+        if (state !== undefined) gatewayResult[slashCommand.name] = state;
       }
       noteHermesGatewayContract({
         resumedSessionId: resumedGatewaySessionId,
@@ -9845,7 +9833,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     throwIfNativeDispatchUserInactive(dispatch, trigger);
     await hermesProgressSequence;
     throwIfNativeDispatchUserInactive(dispatch, trigger);
-    if (ownsPrivateAgentConversation) {
+    if (ownsGatewayConversation) {
       const sessionOwner = persistNativeHermesGatewaySession(
         conversation,
         trigger.id,
@@ -9879,6 +9867,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         googleWorkspaceActions.googleWorkspaceWriteKinds(message, safeGoogleRefs)
       )
       : '';
+    const maxCopies = copiesAllowed(agent);
     const turnMessage = [
       platformContext ? `Current Mia platform state for this turn (authoritative):\n${String(platformContext).trim()}` : '',
       googleActionInstruction,
@@ -9888,6 +9877,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       slashCommand || EFFECTIVE_RELEASE_PROFILE.agentSearchOnly ? '' : botMcpRequests.mcpAppsInstruction({
         apps: botMcpApps.apps, available: botMcpApps.available, canRequest: privateBotChat && botMcpApps.available }),
       sameSession ? newSkillsNotice(botPromptAgent, knownSkills) : '',
+      slashCommand || !maxCopies ? '' : copiesNote(maxCopies),
       nativePromptLine(trigger) || message,
       nativeSiteNoticeReplyNote(trigger, historyEvents),
       turnAttachments.note,
@@ -9899,6 +9889,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     ].filter(Boolean).join('\n\n');
     const botGatewayKey = nativeDispatchChainKey(dispatch);
     let activeBotRecord = null;
+    let copiesSession = null;
     const botRunArgs = {
       storedSessionId: sameSession
         ? conversation.metadata.hermesGatewaySessionId
@@ -9925,6 +9916,39 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         };
         activateBrowserRun(browserTarget, 'dispatch');
         nativeGatewaySessionConversations.set(String(session.sessionId), browserTarget);
+        // Copies of this bot (bot-copy-turns.js): each starts from the bot's
+        // instructions and this conversation, posts its summary here as the
+        // bot, and browses in the bot's own tab group.
+        if (maxCopies && !slashCommand) {
+          copiesSession = session;
+          botCopies.registerTurn(session, {
+            bot: { id: agent.id, name: agent.name },
+            max: maxCopies,
+            instructions: systemPrompt,
+            lines: [...transcript, nativePromptLine(trigger) || message],
+            // No dispatchId: a copy's summary is not the bot's reply.
+            post: (label, text, metadata) => createNativeDispatchReplyEvent(dispatch, trigger, {
+              type: replyEventType,
+              content: { text },
+              parentEventId,
+              clientIdempotencyKey: `copy-${metadata.copy.summaryId}`,
+              metadata: { runtime: 'hermes', agentName: label, ...metadata },
+            }),
+            activity: (label) => nativeConversationRealtime.publishActivity(dispatch.conversationId, {
+              dispatchId: dispatch.id, agentName: agent.name, at: Date.now(), step: dispatch.toolSteps || 0,
+              phase: 'start', tool: 'fork_task', label, kind: 'other', files: [],
+            }),
+            onLinked: (child) => nativeGatewaySessionConversations.set(child, browserTarget),
+            onUnlinked: (child) => {
+              if (nativeGatewaySessionConversations.get(child) === browserTarget) nativeGatewaySessionConversations.delete(child);
+            },
+            findSummary: (summaryId) => {
+              const found = allNativeConversationEvents({ companyId: dispatch.companyId, conversationId: dispatch.conversationId, includeDeleted: false })
+                .find((event) => event.metadata && event.metadata.copy && event.metadata.copy.summaryId === summaryId);
+              return found ? nativeEventText(found) : null;
+            },
+          });
+        }
         persistNativeHermesGatewaySession(conversation, trigger.id, session.storedSessionId, sessionKey);
       },
       signal,
@@ -9945,15 +9969,16 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         })
         : await runInferenceViaHermesGateway({ ...botRunArgs, message: turnMessage });
     } finally {
+      if (copiesSession) botCopies.endTurn(copiesSession);
       settleNativeFollowUpAtRunEnd(activeBotRecord);
       if (activeBotRecord && nativeActiveGatewaySessions.get(botGatewayKey) === activeBotRecord) {
         expireBrowserRun(nativeGatewaySessionConversations.get(String(activeBotRecord.sessionId)), 'dispatch');
         nativeActiveGatewaySessions.delete(botGatewayKey);
       }
     }
-    if (slashCommand && inferenceResult && inferenceResult.sessionId && slashCommand.name === 'goal') {
-      const goal = await nativeGoalSnapshot(inferenceResult.sessionId);
-      if (goal !== undefined) inferenceResult.goal = goal;
+    if (slashCommand && inferenceResult && inferenceResult.sessionId && NATIVE_CONTROL_COMMANDS.includes(slashCommand.name)) {
+      const state = await nativeControlSnapshot(inferenceResult.sessionId, slashCommand.name);
+      if (state !== undefined) inferenceResult[slashCommand.name] = state;
     }
     flushHermesProgress(inferenceResult && inferenceResult.text);
     throwIfNativeDispatchStopped(signal);
@@ -10119,6 +10144,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       ...nextStepMetadata,
       ...(slashCommand ? { slashCommand: slashCommand.name } : {}),
       ...(inferenceResult && inferenceResult.goal !== undefined ? { goal: inferenceResult.goal } : {}),
+      ...(inferenceResult && inferenceResult.loop !== undefined ? { loop: inferenceResult.loop } : {}),
     },
   });
   recordTidyPlanEvent(result, tidyPlan);
@@ -10353,7 +10379,7 @@ async function refreshNativeConversationTitle(dispatch) {
   const trigger = events.find((event) => event.id === dispatch.eventId);
   if (!trigger || trigger.senderType !== 'user' || nativeSlashCommand(trigger)) return;
   const said = events.filter((event) => ['user', 'agent', 'bot'].includes(event.senderType)
-    && nativeEventText(event) && !nativeSlashCommand(event) && !event.metadata?.goalStatus);
+    && nativeEventText(event) && !nativeSlashCommand(event) && !event.metadata?.goalStatus && !event.metadata?.loopStatus);
   const people = said.filter((event) => event.senderType === 'user');
   const conversation = nativeConversationRepository.getConversation(lookup);
   if (!conversation || !conversationTitles.shouldRetitle(people.length, conversation.metadata)) return;
@@ -10635,7 +10661,6 @@ app.use(
           console.error('Google account credential cleanup failed for deleted user', err.message);
         }
         const ownedAgents = db.loadAll(conn, 'bots').filter((agent) => ownerOf(agent) === owner);
-        privateAgentLifecycle.removeAllFor(owner);
         const deletedAt = new Date().toISOString();
         for (const agent of ownedAgents) {
           for (const conversation of nativeBotConversations(agent, true)) {
@@ -10959,7 +10984,7 @@ let browserWorkWorkerBroker = null;
 let askBeforeDoGate = null;
 async function initializeAskBeforeDoGate() {
   const { createAskBeforeDoGate } = require('./ask-before-do');
-  askBeforeDoGate = await createAskBeforeDoGate({ scheduledRun: scheduledRunAskBeforeDo });
+  askBeforeDoGate = await createAskBeforeDoGate({ scheduledRun: scheduledRunAskBeforeDo, copies: botCopies });
   // In process.env so a gateway restarted after a clean slate inherits it too.
   // The token can only ask; a yes comes only from the user's own reply.
   process.env.GATEWAY_RELAY_MIA_ASK_BEFORE_DO_TOKEN = askBeforeDoGate.token;
@@ -10970,9 +10995,9 @@ let miaAppBrowserWork = null;
 // Shows a bot's request for an OK as a card in that bot's own chat, and
 // keeps the card's status current. -> the gate's `present`.
 function botChatApprovalPresenter(bot, conversation) {
-  return async ({ id, summary, whatHappens, repeatable, requester }) => {
-    const card = approvalCard(summary, db.loadSingleton(conn, 'settings', DEFAULT_SETTINGS).chatOutput, whatHappens, repeatable);
-    const metadata = { runtime: 'hermes', agentName: bot.name, askBeforeDo: { id, line: card.line, summary: card.summary, requester, status: 'pending' } };
+  return async ({ id, summary, whatHappens, repeatable, items, requester }) => {
+    const card = approvalCard(summary, db.loadSingleton(conn, 'settings', DEFAULT_SETTINGS).chatOutput, whatHappens, repeatable, items);
+    const metadata = { runtime: 'hermes', agentName: bot.name, askBeforeDo: { id, line: card.line, summary: card.summary, ...(card.items ? { items: card.items } : {}), requester, status: 'pending' } };
     const created = nativeConversationRepository.createEvent({
       companyId: conversation.companyId,
       conversationId: conversation.id,
@@ -11192,16 +11217,22 @@ const miaAppAnswers = miaAppRoutes.registerMiaAppRoutes(miaAppRouter, {
       return { conversationId: conversation ? conversation.id : undefined, companyId: nativeCompanyId(workspaceIdForRecord(bot), ownerOf(bot)) };
     },
     workspaceDir: () => miaosWorkspaceDir(),
-    botModel: async owner => ((await botModelSelectionForUser(owner, null)) || {}).model,
+    // The chat's model while it is still connected, else the person's default.
+    botModel: async (owner, picked) => ((picked && await chatModelSelectionForUser(picked, owner).catch(() => null))
+      || await botModelSelectionForUser(owner, null) || {}).model,
   }),
   activity: miaAppRoutes.createActivityLog(ARTIFACTS_DATA_DIR),
+  authorizeTeamWorkspace,
   resolveTurn(session, owner) {
     const target = session.length <= 200 ? nativeGatewaySessionConversations.get(session) : null;
     if (!target || !target.browserActiveUntil || target.browserActiveUntil <= Date.now()) return null;
     try {
-      nativeConversationService.getConversation({ companyId: target.companyId, conversationId: target.conversationId, principal: { principalId: owner, principalType: 'user' } });
+      const conversation = nativeConversationService.getConversation({ companyId: target.companyId, conversationId: target.conversationId, principal: { principalId: owner, principalType: 'user' } });
+      if (target.botId || conversation.type !== 'agent' || String(conversation.createdBy).toLowerCase() !== owner) return null;
+      return { ...target, workspace: target.companyId === nativeCompanyId('solo', owner) ? 'solo' : DEFAULT_WORKSPACE_ID,
+        teamWorkspace: conversation.metadata?.teamWorkspace,
+        miaUserTurn: target.browserDispatchActive === true && target.miaUserTurnOwner === owner };
     } catch (_) { return null; }
-    return { ...target, workspace: String(target.companyId).includes(':solo:') ? 'solo' : 'multiplayer_test' };
   },
   postCard(target, proposal) {
     const created = nativeConversationService.createEvent({

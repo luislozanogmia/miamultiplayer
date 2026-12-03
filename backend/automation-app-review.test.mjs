@@ -20,7 +20,7 @@ test('Mia reviews only automations in the current workspace', () => {
   ];
   const context = {
     DEFAULT_OWNER: 'owner@example.test',
-    automationGrantCatalog: () => [],
+    automationGrantCatalog: () => [{ id: 'crm' }],
     automationAppGrants: { read: () => ({ status: 'missing' }) },
     db: { loadAll: () => bots }, conn: {},
     sameOwner: (record, email) => record.owner === email,
@@ -29,7 +29,10 @@ test('Mia reviews only automations in the current workspace', () => {
     listedMcpApps: () => [], googleAutomationGrantApp: () => null,
   };
   vm.createContext(context);
-  vm.runInContext(source.slice(start, route) + '\n' + source.slice(note, afterNote), context);
+  const grantStart = source.indexOf('function scheduledAppGrantStatus(');
+  const grantEnd = source.indexOf('cronSync.setScheduledMcpAppsPolicy(', grantStart);
+  assert.ok(grantStart > 0 && grantEnd > grantStart);
+  vm.runInContext(source.slice(grantStart, grantEnd) + '\n' + source.slice(start, route) + '\n' + source.slice(note, afterNote), context);
   const solo = context.automationAppReviewTurnNote({ metadata: { automationAppReview: true } },
     'owner@example.test', { metadata: {} });
   const team = context.automationAppReviewTurnNote({ metadata: { automationAppReview: true } },
@@ -40,4 +43,8 @@ test('Mia reviews only automations in the current workspace', () => {
   assert.match(team, /Solo bot in team workspace/);
   assert.doesNotMatch(team, /Solo review/);
   assert.doesNotMatch(solo, /Solo bot in team workspace/);
+
+  // With no app added there is nothing to review, so nothing is listed.
+  context.automationGrantCatalog = () => [];
+  assert.match(context.automationAppReviewTurnNote({ metadata: { automationAppReview: true } }, 'owner@example.test', { metadata: {} }), /No app access needs approval/);
 });

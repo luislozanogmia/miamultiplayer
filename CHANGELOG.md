@@ -9,6 +9,18 @@ automatically through the in-app updater.
 
 ## [Unreleased]
 
+## [0.3.14] — 2026-12-03
+
+### Added
+- Linux bots can capture hidden browser tabs and continue using the screenshot in a run. Automation steps report their required results, and Mia shows when a step needs the person.
+
+### Changed
+- File access approvals name the folder actually used. Bot copies can research in parallel; only the copy marked writer can use tools that change files, apps, browser state, or external services, under the usual Ask Before Do rules.
+
+### Fixed
+- Mia's saved files can be listed and downloaded only by the installation owner in Solo. Folder approvals cannot be reused through a `..` path to reach another folder or leave the person's home.
+- Windows path handling, bot removal, model selection, and images shared during bot runs have the fixes included in this release.
+
 ## [0.3.13] — 2026-11-23
 
 ### Added

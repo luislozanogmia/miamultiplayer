@@ -183,6 +183,50 @@ test('a scheduled run follows its owner: off runs, on asks in the bot chat, no c
   assert.equal((await unknown.decideAny({ sessionId: 'subagent-1', summary: 'send' })).allow, false, 'other sessions unchanged');
 });
 
+test('a copy of a bot is tied to its bot\'s turn and only its writer may ask', async () => {
+  const context = bound();
+  const { gate, turn, shown } = context;
+  assert.equal(gate.linkCopy('stored', 'child'), false, 'no turn, no copy');
+  turn();
+  assert.equal(gate.linkCopy('stored', 'stored'), false, 'the bot\'s own session is never a copy');
+  assert.equal(gate.linkCopy('stored', ''), false);
+  assert.equal(gate.linkCopy('unknown', 'child'), false);
+  assert.equal(gate.linkCopy('stored', 'child'), true);
+  assert.equal(gate.linkCopy('live', 'child'), false, 'a known session is not linked again');
+  assert.deepEqual(gate.copyOf('child'), { scope: 'c1:bot', writer: false });
+  assert.equal(gate.copyOf('stored'), null);
+  const blocked = gate.decide({ sessionId: 'child', category: 'delete', summary: 'rm a.txt', fingerprint: 'rm-a' });
+  assert.equal(blocked.allow, false);
+  assert.match(blocked.message, /BLOCKED, nothing ran: rm a\.txt\. A copy does not do this/);
+  assert.equal(await gate.authorizeBrowser({ sessionId: 'child', summary: 'click Send' }), false);
+  assert.equal(shown.length, 0, 'nothing is put to the user for a copy that is not the writer');
+
+  assert.equal(gate.linkCopy('stored', 'writer', { writer: true }), true);
+  const asked = gate.decide({ sessionId: 'writer', category: 'delete', summary: 'rm a.txt', fingerprint: 'rm-a' });
+  const answer = await asking(context, asked.message, ({ id }) => gate.answer({ id, requester: 'a@example.com', approved: true }));
+  assert.equal(answer.approved, true);
+  assert.equal(gate.decide({ sessionId: 'child', summary: 'rm a.txt', fingerprint: 'rm-a' }).allow, false, 'the yes is not another copy\'s');
+  assert.equal(gate.decide({ sessionId: 'writer', summary: 'rm a.txt', fingerprint: 'rm-a' }).allow, true);
+
+  gate.unlinkCopy('child');
+  assert.equal(gate.copyOf('child'), null);
+  assert.match(gate.decide({ sessionId: 'child', summary: 'rm a.txt', fingerprint: 'rm-a' }).message, /Nobody can approve this here/);
+  gate.unlinkCopy('stored');
+  assert.equal(context.call().allow, false, 'unlinking never drops the bot\'s own session');
+  assert.match(context.call().message, /request_id/);
+  turn();
+  assert.equal(gate.copyOf('writer'), null, 'the bot\'s next turn drops its copies');
+});
+
+test('a copy that is not the writer is read-only with ask-before-do off', () => {
+  const { gate, turn } = bound({ enabled: false });
+  turn();
+  gate.linkCopy('stored', 'child');
+  gate.linkCopy('stored', 'writer', { writer: true });
+  assert.equal(gate.decide({ sessionId: 'child', summary: 'rm a.txt', fingerprint: 'rm-a' }).allow, false);
+  assert.equal(gate.decide({ sessionId: 'writer', summary: 'rm a.txt', fingerprint: 'rm-a' }).allow, true);
+});
+
 test('each turn reads the setting where promptInstructions puts it', async () => {
   const { readFile } = await import('node:fs/promises');
   const server = await readFile(new URL('./server.js', import.meta.url), 'utf8');
@@ -465,4 +509,127 @@ print(json.dumps({
   });
   assert.equal(approvalCard(result.batchDeleteSummary, 'verbose', '').line, 'Delete a sheet in Google Sheets');
   assert.equal(approvalCard('mcp__google__google_docs_append {"documentId":"d1"}', 'concise', '', true).line, 'Add to a document in Google Docs, and keep editing it in this reply');
+});
+
+test('a yes to one of the person\'s folders covers it for the rest of that chat, and nothing else', async () => {
+  const context = bound();
+  const { gate, turn, shown } = context;
+  turn();
+  const downloads = 'd'.repeat(64), desktop = 'e'.repeat(64);
+  const look = (fingerprint, folderKey) => gate.decide({ sessionId: 'stored', category: 'files',
+    summary: 'Use your files in ~/Downloads (for the rest of this chat)', fingerprint, folderKey });
+  const first = look('ls-downloads', downloads);
+  assert.equal(first.allow, false);
+  const answer = await asking(context, first.message, (request) => gate.answer({ id: request.id, requester: 'a@example.com', approved: true }));
+  assert.equal(answer.approved, true);
+  assert.equal(shown[0].summary, 'Use your files in ~/Downloads (for the rest of this chat)');
+  assert.equal(look('cat-downloads-a', downloads).allow, true, 'another file in the same folder');
+  assert.equal(look('ls-desktop', desktop).allow, false, 'another folder asks');
+  turn();
+  assert.equal(look('cat-downloads-b', downloads).allow, true, 'a later reply in the same chat');
+  assert.equal(gate.decide({ sessionId: 'stored', category: 'delete', summary: 'rm ~/Downloads/a', fingerprint: 'rm-downloads' }).allow, false,
+    'deleting there still asks');
+});
+
+test('a folder yes in one chat does not open it in another chat', async () => {
+  const context = bound();
+  const { gate, turn } = context;
+  turn();
+  const downloads = 'd'.repeat(64);
+  const first = gate.decide({ sessionId: 'stored', summary: 'Use your files in ~/Downloads (for the rest of this chat)', fingerprint: 'ls', folderKey: downloads });
+  await asking(context, first.message, (request) => gate.answer({ id: request.id, requester: 'a@example.com', approved: true }));
+  gate.bindTurn({ sessionId: 'other' }, { scope: 'c2:bot', conversationId: 'c2', enabled: true, requester: 'a@example.com', present: async () => async () => {} });
+  assert.equal(gate.decide({ sessionId: 'other', summary: 'Use your files in ~/Downloads (for the rest of this chat)', fingerprint: 'ls2', folderKey: downloads }).allow, false);
+});
+
+test('the card for a folder of the person\'s own files reads as written', () => {
+  assert.equal(approvalCard('Use your files in ~/Downloads (for the rest of this chat)').line,
+    'Use your files in ~/Downloads (for the rest of this chat)');
+});
+
+test('the plugin asks before Mia opens the person\'s own folders, not Mia\'s own', async () => {
+  const script = `
+import importlib.util, json, os, sys
+os.environ.update({"HOME": "/home/ana", "HERMES_HOME": "/home/ana/.miaos/hermes", "MIAOS_WORKSPACE_DIR": "/home/ana/Documents/mia"})
+spec = importlib.util.spec_from_file_location("gate", sys.argv[1] + "/__init__.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+calls = json.loads(sys.argv[2])
+print(json.dumps([m.classify(c[0], c[1]) for c in calls]))
+`;
+  const calls = [
+    ['terminal', { command: 'ls ~/Downloads' }],
+    ['read_file', { path: '/home/ana/Desktop/notes.txt' }],
+    ['write_file', { path: 'C:\\Users\\ana\\Documents\\r.txt', content: 'x' }],
+    ['execute_code', { code: 'open("/home/ana/Downloads/a.pdf").read()' }],
+    ['read_file', { path: '/home/ana/Documents/mia/plan.md' }],
+    ['read_file', { path: 'plan.md' }],
+    ['terminal', { command: 'cat /home/ana/.miaos/hermes/skills/a/SKILL.md' }],
+    ['terminal', { command: 'ls ~/.config' }],
+    ['terminal', { command: 'rm ~/Downloads/a.pdf' }],
+    ['terminal', { command: 'ls -la "/c/Users/ana/Downloads" | head' }],
+    ['terminal', { command: 'ls /mnt/c/Users/ana/Desktop' }],
+    ['terminal', { command: 'dir %USERPROFILE%\\Documents' }],
+    ['terminal', { command: 'ls /c/Users/ana/AppData/Roaming/Mia/runtime' }],
+  ];
+  const { stdout } = await promisify(execFile)('python3', ['-c', script, pluginDir, JSON.stringify(calls)]);
+  const found = JSON.parse(stdout);
+  assert.deepEqual(found.slice(0, 4).map((item) => item[1]), [
+    'Use your files in ~/Downloads (for the rest of this chat)',
+    'Use your files in ~/Desktop (for the rest of this chat)',
+    'Use your files in ~/Documents (for the rest of this chat)',
+    'Use your files in ~/Downloads (for the rest of this chat)',
+  ]);
+  assert.deepEqual(found.slice(4, 8), [null, null, null, null], "Mia's own folders and app settings do not ask");
+  assert.equal(found[8][0], 'delete', 'deleting stays its own question');
+  assert.deepEqual(found.slice(9, 12).map((item) => item[1]), [
+    'Use your files in ~/Downloads (for the rest of this chat)',
+    'Use your files in ~/Desktop (for the rest of this chat)',
+    'Use your files in ~/Documents (for the rest of this chat)',
+  ], 'Git Bash, WSL and cmd spellings of a Windows home ask too');
+  assert.equal(found[12], null, "Windows' AppData is app settings");
+});
+
+test('folder approval follows the normalized destination and rejects home escapes', async () => {
+  const script = `
+import importlib.util, json, os, sys
+os.environ.update({"HOME": "/home/ana", "MIAOS_USER_HOME": "/home/ana"})
+spec = importlib.util.spec_from_file_location("gate", sys.argv[1] + "/__init__.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+calls = json.loads(sys.argv[2])
+print(json.dumps([m.classify("read_file", {"path": p}) for p in calls]))
+`;
+  const paths = ['~/Documents/../Desktop/private.txt', '/home/ana/Documents/../../other/private.txt',
+    'C:\\Users\\ana\\Documents\\..\\Desktop\\private.txt', 'C:\\Users\\ana\\Documents\\..\\..\\..\\other.txt'];
+  const { stdout } = await promisify(execFile)('python3', ['-c', script, pluginDir, JSON.stringify(paths)]);
+  assert.deepEqual(JSON.parse(stdout), [
+    ['files', 'Use your files in ~/Desktop (for the rest of this chat)'],
+    ['outside_home', "A path escapes the person's home folder."],
+    ['files', 'Use your files in ~/Desktop (for the rest of this chat)'],
+    ['outside_home', "A path escapes the person's home folder."],
+  ]);
+});
+
+test('a delete card names the files it deletes, and lists every one past three', async () => {
+  const one = approvalCard('Run code: os.remove(p)', 'concise', '', false, ['/home/ana/Downloads/notes.txt']);
+  assert.equal(one.line, 'Delete notes.txt');
+  assert.equal(one.items, undefined);
+  const many = approvalCard('rm a b c d e', 'concise', '', false,
+    ['/c/Users/ana/Downloads/a.txt', 'C:\\Users\\ana\\Downloads\\b.txt', 'c.txt', 'd.txt', 'ghp_abcdefghijklmnopqrstuvwxyz0123456789ab', 'c.txt']);
+  assert.equal(many.line, 'Delete a.txt, b.txt and 2 more');
+  assert.deepEqual(many.items, ['~/Downloads/a.txt', '~\\Downloads\\b.txt', 'c.txt', 'd.txt']);
+  assert.equal(approvalCard('Run code: x', 'concise').line, 'Run code that can change or delete files');
+  const script = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("gate", sys.argv[1] + "/__init__.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+print(json.dumps({
+  "terminal": m._affected_items("terminal", {"command": "ls && rm -f ~/Downloads/a.txt '/c/Users/ana/Downloads/b c.pdf'"}, "delete"),
+  "code": m._affected_items("execute_code", {"code": "import os\\nfor f in ['a.txt', 'r.pdf']:\\n    os.remove(f)\\nprint('Deleted %s' % f)"}, "delete"),
+  "send": m._affected_items("terminal", {"command": "curl -d x https://a.test"}, "send"),
+  "joined": m._affected_items("execute_code", {"code": "d = os.path.join(os.path.expanduser('~/Downloads'), 'x')\\nfor n in ['a.txt']:\\n    os.remove(os.path.join(d, n))\\nprint(os.listdir(d) if os.path.isdir(d) else 'n/a')"}, "delete"),
+  "folder": m._affected_items("execute_code", {"code": "shutil.rmtree('~/old')\\nos.remove('~/b.txt')"}, "delete"),
+}))
+`;
+  const { stdout } = await promisify(execFile)('python3', ['-c', script, pluginDir]);
+  assert.deepEqual(JSON.parse(stdout), { terminal: ['~/Downloads/a.txt', '/c/Users/ana/Downloads/b c.pdf'], code: ['a.txt', 'r.pdf'], send: [], joined: ['a.txt'], folder: ['~/old', '~/b.txt'] });
 });

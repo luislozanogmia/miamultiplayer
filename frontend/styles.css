@@ -285,6 +285,7 @@
   .mia-router-banner{top:64px;}
   .styled-onboarding-choice-error{display:block;margin-top:2px;color:var(--danger);font-weight:500;}
   .styled-onboarding-choice-error[hidden]{display:none;}
+  .styled-sheet-close[hidden]{display:none;}
 
   /* ============ LOGIN WALL: split layout (README, Login.dc.html) ============ */
   .login-wall{
@@ -1021,11 +1022,14 @@
   /* Bubble rows: agent turns render a left mark + bg#eeeeee bubble, human
      turns are unmarked and right-aligned on bg#070707/text#fcfcfc — the
      mark column collapses to 0 for a human row via .chat-msg-row.is-you. */
-  .chat-msg-row{position:relative;display:flex;min-width:0;max-width:100%;gap:8px;padding:3px 4px;box-sizing:border-box;border-radius:10px;transition:background .1s ease;}
+  .chat-msg-row{position:relative;display:flex;flex-flow:row nowrap;min-width:0;max-width:100%;gap:8px;padding:3px 4px;box-sizing:border-box;border-radius:10px;transition:background .1s ease;}
   .chat-msg-row:hover{background:var(--sand-fill-ghost-hover);}
   .chat-msg-row.grouped{padding-top:1px;}
   .chat-msg-row.pending{opacity:.6;}
   .chat-msg-row.is-you{flex-direction:row-reverse;}
+  /* A wide table must never push the avatar column off its row or the body past the pane. */
+  .chat-msg-row>.chat-msg-body{min-width:0;max-width:100%;overflow-wrap:anywhere;}
+  .chat-msg-row>.chat-msg-body p,.chat-msg-row>.chat-msg-body li{overflow-wrap:anywhere;}
   .chat-msg-row.is-you:hover{background:transparent;}
 
   /* Message actions share one fixed context menu positioned at the cursor. */
@@ -1062,7 +1066,7 @@
      flat --sand-supplementary5 (#ff309b-family) tile with initials —
      see agentAvatarHtml() in app.js. Human turns render no mark at all
      (bubble-user's own dark fill already reads as "you"). */
-  .chat-msg-mark{flex:0 0 auto;width:32px;height:32px;border-radius:9px;background:#EFECE7;color:#5C564D;display:flex;align-items:center;justify-content:center;font-family:var(--styled-sans);font-weight:600;font-size:11px;overflow:hidden;}
+  .chat-msg-mark{flex:0 0 32px;min-width:32px;width:32px;height:32px;border-radius:9px;background:#EFECE7;color:#5C564D;display:flex;align-items:center;justify-content:center;font-family:var(--styled-sans);font-weight:600;font-size:11px;overflow:hidden;}
   .chat-msg-mark.agent{background:var(--sand-supplementary5);color:#fff;}
   .chat-msg-mark img{width:100%;height:100%;object-fit:cover;}
   .mote-avatar-img[role="button"]{cursor:pointer;outline-offset:2px;pointer-events:auto;}
@@ -1100,7 +1104,7 @@
      74ch/520px prose width wraps into a tall, narrow stack (HN/GitHub pulse
      tables). Without the table the bubble keeps the readable
      cap. overflow-x:auto on .chat-md-table still guards truly wide tables. */
-  .chat-msg-text:has(.chat-md-table){display:block;width:100%;max-width:min(100%,1100px);}
+  .chat-msg-text:has(.chat-md-table){display:block;width:100%;min-width:0;max-width:min(100%,1100px);box-sizing:border-box;}
   .chat-msg-row.grouped .chat-msg-text{border-radius:18px;}
   .chat-msg-row.is-you .chat-msg-text{background:var(--sand-fill-bubble-user);color:var(--sand-text-on-primary);border-radius:18px 6px 18px 18px;}
   .chat-msg-media{margin:6px 0 0;max-width:min(100%,520px);}
@@ -1497,13 +1501,6 @@
   .chat-section-icon-btn:hover,.chat-section-icon-btn.active{background:var(--sand-fill-secondary);color:var(--sand-text-primary);}
   /* Upcoming rows sit on the same grid as a bot row: a dashed 40px mark in
      the avatar column, then a title and one muted line. */
-  .sidebar-upcoming-row{appearance:none;display:flex;align-items:center;gap:10px;width:100%;height:54px;margin:2px 0 0;padding:7px 8px;box-sizing:border-box;border:0;background:none;color:var(--sand-text-secondary);font-family:var(--styled-sans);text-align:left;cursor:default;}
-  .sidebar-upcoming-mark{flex:0 0 auto;display:flex;align-items:center;justify-content:center;width:40px;height:40px;box-sizing:border-box;border:1px dashed var(--sand-border-default);border-radius:10px;}
-  .sidebar-upcoming-row svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;}
-  .sidebar-upcoming-row .row-text{display:flex;flex-direction:column;min-width:0;}
-  .sidebar-upcoming-row .row-label{font-size:14px;line-height:18px;font-weight:var(--sand-font-weight-medium);}
-  .sidebar-upcoming-row .row-preview{font-size:13px;line-height:17px;color:var(--sand-text-tertiary);}
-  .chat-recents-group.is-collapsed .sidebar-upcoming-row{display:none;}
   .workspace-title{min-width:0;padding:5px 7px;}
   .workspace-title .mia-company-name{display:block;overflow:hidden;text-overflow:ellipsis;}
   .chat-sidebar-resize{display:none;position:absolute;z-index:20;top:0;right:-6px;bottom:0;width:10px;cursor:col-resize;touch-action:none;}
@@ -2766,6 +2763,7 @@
   body.styled-skin .cip-setting-row:focus-visible{outline:2px solid var(--sand-border-focus);outline-offset:1px;}
   body.styled-skin .cip-setting-label{flex:none;color:var(--sand-text-secondary);}
   body.styled-skin .cip-setting-value{flex:1;min-width:0;display:flex;justify-content:flex-end;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;}
+  body.styled-skin .cip-setting-danger .cip-setting-label{color:var(--sand-text-danger);}
   body.styled-skin .cip-setting-swatch{width:12px;height:12px;border-radius:50%;}
   body.styled-skin .cip-setting-chevron{flex:none;width:12px;height:12px;fill:none;stroke:var(--sand-text-tertiary);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;}
   body.styled-skin .cip-pane-spacer{flex:1;}
@@ -3593,7 +3591,9 @@
      receives the same geometry below. */
   body.styled-skin.browser-collab-mode .chat-msg-row.is-direct{padding-right:5%;}
   body.styled-skin.browser-collab-mode .chat-msg-row.is-direct.is-you{padding-left:5%;padding-right:0;}
-  body.styled-skin.browser-collab-mode .chat-msg-row.is-direct .chat-msg-body{flex:1 1 auto;max-width:100%;}
+  body.styled-skin.browser-collab-mode .chat-msg-row.is-direct .chat-msg-body{flex:1 1 0;min-width:0;max-width:100%;}
+  body.styled-skin.browser-collab-mode .chat-msg-row.is-direct:has(.chat-md-table) .chat-msg-body{flex:1 1 0;min-width:0;max-width:100%;}
+  body.styled-skin.browser-collab-mode .chat-msg-row.is-direct:has(.chat-md-table):not(.is-you){padding-right:5%;}
   body.styled-skin.browser-collab-mode .chat-msg-row.is-direct .chat-msg-text{max-width:100%;}
   body.styled-skin.browser-collab-mode .chat-thread-panel .chat-msg-row.is-direct{padding-right:5%;}
   body.styled-skin.browser-collab-mode .chat-thread-panel .chat-msg-row.is-direct.is-you{padding-left:5%;padding-right:0;}
@@ -3724,7 +3724,9 @@
   body.styled-skin .automation-proposal-card .agent-setup-field textarea,
   body.styled-skin .automation-proposal-card .agent-setup-field select{padding:5px 8px;border-radius:8px;font-size:13px;line-height:1.35;}
   body.styled-skin .automation-proposal-card .agent-setup-field textarea{min-height:0;max-height:118px;resize:none;field-sizing:content;}
-  body.styled-skin .automation-proposal-card .agent-setup-schedule-row{grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:6px;}
+  body.styled-skin .automation-proposal-card .agent-setup-schedule-row{grid-template-columns:repeat(auto-fit,minmax(124px,1fr));gap:6px;}
+  /* A time zone name (America/Monterrey) needs a whole row to be read. */
+  body.styled-skin .automation-proposal-card .agent-setup-schedule-row>[data-field="timezone"]{grid-column:1/-1;}
   body.styled-skin .automation-proposal-card .agent-setup-schedule-row>*{height:30px;padding:0 8px;border-radius:8px;font-size:13px;}
   body.styled-skin .automation-proposal-card .agent-setup-field>.automation-proposal-was{font-size:11px;line-height:1.3;font-weight:400;text-transform:none;letter-spacing:0;color:var(--sand-text-secondary);}
   body.styled-skin .automation-proposal-card .agent-setup-field.is-changed>span:first-child i{font-weight:400;}
@@ -4399,13 +4401,6 @@ body:has(.app-prompt-overlay.open, .drawer-overlay.open, .styled-scrim.open) .mi
 .twf-approval-status{margin-top:6px;font-size:12px;color:var(--sand-text-tertiary);}
 .twf-feedback{margin-top:6px;font-size:12px;color:var(--sand-text-secondary);}
 .twf-feedback:empty{display:none;}
-
-/* Personal agents list: one row per agent, rename/delete on hover or focus. */
-.private-agent-row{position:relative;}
-.private-agent-actions{position:absolute;top:4px;right:6px;display:none;gap:4px;}
-.private-agent-row:hover .private-agent-actions,.private-agent-row:focus-within .private-agent-actions{display:flex;}
-.private-agents-list:empty{display:none;}
-.chat-recents-group.is-collapsed .private-agents-list{display:none;}
 
 .mia-app-card{margin-top:8px;padding:12px 14px;border:1px solid var(--line,rgba(0,0,0,.12));border-radius:12px;max-width:520px}
 .mia-app-card-title{font-weight:600}

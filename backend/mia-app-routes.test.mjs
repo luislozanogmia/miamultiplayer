@@ -67,11 +67,12 @@ async function harness(t) {
     loadSettings: () => state.settings, saveSettings: value => { state.settings = value; },
     tools: createMiaAppTools({
       browserWork: () => null, botAutomationActions, botRuns: () => [{ automationId: 'a1', reports: [{ status: 'failed' }] }],
-      automationDestination: () => ({ conversationId: 'c-bot', companyId: 'co' }), workspaceDir: () => dataDir, botModel: async () => 'deepseek/flash',
+      automationDestination: () => ({ conversationId: 'c-bot', companyId: 'co' }), workspaceDir: () => dataDir, botModel: async (_owner, picked) => (picked ? picked.model : 'deepseek/flash'),
     }),
     activity: createActivityLog(dataDir),
     resolveTurn(session) {
       if (session === 'mia-session') return { companyId: 'co', conversationId: 'c-mia', workspace: 'multiplayer_test' };
+      if (session === 'picked-session') return { companyId: 'co', conversationId: 'c-mia', workspace: 'multiplayer_test', chatModel: { provider: 'openrouter', model: 'qwen/qwen3-coder' } };
       if (session === 'bot-session') return { companyId: 'co', conversationId: 'c-bot', botId: 'b1', workspace: 'multiplayer_test' };
       return null;
     },
@@ -388,4 +389,16 @@ test('the key route tells Mia only after the key is in every profile, passing th
   const source = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
   const route = source.slice(source.indexOf("app.post('/api/mcp-apps/:id/key'"), source.indexOf("app.delete('/api/mcp-apps/:id'"));
   assert.match(route, /setProfileKey[\s\S]*mcpAppKeyFiles\(\)\.every\(\(file\) => mcpApps\.hasProfileKey\(file, mcpApps\.keyEnvName\(found\.id\)\)\)\) \{\s*miaAppAnswers\.keySaved\(String\(req\.userEmail \|\| ''\)\.toLowerCase\(\), found\.id\);/);
+});
+
+test('a bot Mia makes runs on the model picked in that chat, and the card says which', async t => {
+  const { call, post, state } = await harness(t);
+  const asked = await call('bot_create_propose', { name: 'Notes', instructions: 'Keep notes.' }, { turn: 'picked-session' });
+  assert.ok(state.cards.get(asked.data.result.event_id).details.includes('Model: qwen/qwen3-coder'));
+  await post(`/api/mia-app/proposals/${asked.data.result.event_id}`, { decision: 'accept' });
+  assert.equal(state.createdBots.at(-1).model, 'qwen/qwen3-coder');
+  const plain = await call('bot_create_propose', { name: 'Plain', instructions: 'Keep notes.' });
+  assert.equal(state.cards.get(plain.data.result.event_id).details.some(line => line.startsWith('Model:')), false);
+  await post(`/api/mia-app/proposals/${plain.data.result.event_id}`, { decision: 'accept' });
+  assert.equal(state.createdBots.at(-1).model, 'deepseek/flash');
 });

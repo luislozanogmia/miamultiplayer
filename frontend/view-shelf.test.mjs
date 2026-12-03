@@ -103,3 +103,14 @@ test('list dots and numbers follow the bubble text, so they show on your own dar
   assert.match(css, /\.chat-msg-text \.chat-md-list li::marker\{color:color-mix\(in srgb,currentColor 60%,transparent\);\}/);
   assert.doesNotMatch(css, /\.chat-md-list li::marker\{color:var\(--sand-text-secondary\)/);
 });
+
+test("Mia's chat lists the files in her own folder from the api() response body", async () => {
+  const app = await readFile(new URL('./app.js', import.meta.url), 'utf8');
+  const start = app.indexOf('function loadMiaFolderFiles(');
+  const body = app.slice(start, app.indexOf('\n  }\n', start));
+  // api() resolves to {status, data}: the list is in res.data.files.
+  assert.match(body, /api\('\/api\/mia-files'\)\.then\(function\(res\)\{/);
+  assert.match(body, /res\.data && Array\.isArray\(res\.data\.files\)/);
+  assert.match(app, /if\(!miaChatOpen\(\)\) return rows;\n    loadMiaFolderFiles\(\);/);
+  assert.match(app, /url: '\/api\/mia-files\/download\?name=' \+ encodeURIComponent\(file\.name\)/);
+});

@@ -622,6 +622,8 @@ function resultHtml(){
 function askHtml(a){
   if(a.status!=='pending')return '<div class="panel ask"><span class="lbl">'+(a.status==='approved'?'Approved':a.status==='declined'?'Not approved':'No longer open')+'</span>'+(a.line?'<p>'+esc(a.line)+'</p>':'')+'</div>';
   return '<div class="panel ask open"><span class="lbl">'+(a.by?esc(a.by)+' needs you':'Needs you')+'</span><b>Do you approve?</b>'+(a.line?'<p>'+esc(a.line)+'</p>':'')+(a.summary?'<pre>'+esc(a.summary)+'</pre>':'')+
+    // Every file a delete names, when the line shows only some.
+    (a.items&&a.items.length?'<details class="ask-items"><summary>Details</summary><pre>'+esc(a.items.join('\n'))+'</pre></details>':'')+
     '<div class="acts"><button class="btn primary" data-ask="'+esc(a.id)+'" data-ok="1">Yes</button><button class="btn" data-ask="'+esc(a.id)+'" data-ok="0">No</button></div></div>';
 }
 // A new bot Mia drafted. The draft and the creation are the app's (the card in Mia's chat there);
@@ -1080,7 +1082,7 @@ function onEvent(ev){
   if(meta.askBeforeDo&&meta.askBeforeDo.id){
     var q=meta.askBeforeDo,old=R.asks.filter(function(a){return a.id===q.id;})[0];
     if(old){if(old.status==='pending')old.status=q.status;}
-    else{R.asks.push({id:q.id,line:str(q.line,300),summary:str(q.summary,600),status:q.status||'pending'});if(q.status==='pending')speak(tandem?'I need your OK: '+str(q.line,160)+'. Say yes or no.':'I need your OK before I go on.');}
+    else{R.asks.push({id:q.id,line:str(q.line,300),summary:str(q.summary,600),items:Array.isArray(q.items)?q.items.filter(function(i){return typeof i==='string';}).slice(0,200):[],status:q.status||'pending'});if(q.status==='pending')speak(tandem?'I need your OK: '+str(q.line,160)+'. Say yes or no.':'I need your OK before I go on.');}
     redraw();return;
   }
   if((ev.senderType!=='agent'&&ev.senderType!=='bot')||ev.deletedAt||meta.progress===true||meta.diagnostic===true||!R.sent)return;
@@ -1250,11 +1252,16 @@ function closeBots(){Object.keys(botSocks).forEach(function(k){try{if(botSocks[k
 function openChat(fresh){
   if(conv)return Promise.resolve(conv);
   var company=team(),more=fresh?{fresh:true}:{};
-  function plain(){return call('/api/conversations/ai-mode',more);}
-  // A company that cannot be confirmed right now still gets AI mode, working as in Solo.
-  if(!opening)opening=(company?window.MiaHubChat.sessionToken().then(function(token){return call('/api/conversations/ai-mode',Object.assign({teamWorkspace:company},more),token);})
-    .then(function(r){return r.status===403?plain():r;},plain)
-    :plain()).then(function(r){
+  async function requestChat(){
+    if(!company)return call('/api/conversations/ai-mode',more);
+    try{
+      var token=await window.MiaHubChat.sessionToken();
+      var result=await call('/api/conversations/ai-mode',Object.assign({teamWorkspace:company},more),token);
+      if(result.status<400)return result;
+    }catch(e){ /* Company sign-in or transport unavailable. */ }
+    throw new Error('company');
+  }
+  if(!opening)opening=requestChat().then(function(r){
     var id=r.data.conversation&&r.data.conversation.id;
     if(!id)throw new Error(r.status===401?'signin':'closed');
     conv=id;seq=0;seqKnown=false;
@@ -1271,7 +1278,7 @@ function openChat(fresh){
       if(open)draw();
       return id;
     });
-  },function(e){opening=null;throw e;});
+  }).catch(function(e){opening=null;throw e;});
   return opening;
 }
 function restore(events){
@@ -1315,7 +1322,7 @@ function shelve(r){
 }
 function fail(my,e){
   if(my!==R)return;
-  R.running=false;R.note=e&&e.message==='signin'?'Sign in to Mia first, then say it again.':'That did not go through. Say it again.';settle();draw();
+  R.running=false;R.note=e&&e.message==='company'?'Mia could not verify access to this company. Check your sign-in and try again.':e&&e.message==='signin'?'Sign in to Mia first, then say it again.':'That did not go through. Say it again.';settle();draw();
 }
 // The person's words go to Mia as a direction. Said while she is working, they steer the same run.
 // The pen: the person draws on the stage, and each mark tells Mia the words it was drawn on.
