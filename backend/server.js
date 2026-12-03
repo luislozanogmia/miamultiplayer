@@ -189,7 +189,7 @@ const {
   OUTPUT_LIMIT_NOTICE,
   createNativeDispatchTokenBudgetTracker,
 } = require('./native-dispatch-runtime');
-const { miaosWorkspacePromptContext, PAGE_ICON_RULE, workspaceDir: miaosWorkspaceDir } = require('./miaos-workspace');
+const { miaosWorkspacePromptContext, PAGE_ICON_RULE, workspaceDir: miaosWorkspaceDir, listMiaFiles, miaFilePath } = require('./miaos-workspace');
 const {
   DEFAULT_WORKSPACE_ID,
   departmentsMetaKey,
@@ -1930,6 +1930,23 @@ app.post('/api/speech/transcribe', requireAuth, express.raw({ type: 'audio/wav',
   } catch (error) {
     res.status(error.status || 500).json({ error: error.code || 'transcribe_failed', message: error.message });
   }
+});
+
+// Mia's own folder (<Mia folder>/Mia): what she saved there shows in her
+// chat's Files. None in search-only releases, which have no file tools.
+function miaFilesAvailable() {
+  return !EFFECTIVE_RELEASE_PROFILE.agentSearchOnly && !!String(process.env.MIAOS_WORKSPACE_DIR || '').trim();
+}
+app.get('/api/mia-files', requireAuth, (req, res) => {
+  res.json({ files: miaFilesAvailable() ? listMiaFiles() : [] });
+});
+app.get('/api/mia-files/download', requireAuth, (req, res) => {
+  const file = miaFilesAvailable() ? miaFilePath(req.query.name) : '';
+  if (!file) return res.status(404).json({ error: 'File not found' });
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.download(file, path.basename(file), { dotfiles: 'deny' }, (error) => {
+    if (error && !res.headersSent) res.status(404).json({ error: 'File not found' });
+  });
 });
 
 // One-time bot files tidy-up, asked once with the person's OK. Mia reviews

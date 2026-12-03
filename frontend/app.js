@@ -20649,10 +20649,35 @@
   function chatFileRows(){
     if(!window.MiaViewShelf) return [];
     var state = chatWs.activeRoomId ? chatRoomState(chatWs.activeRoomId) : null;
-    return window.MiaViewShelf.chatFiles(state ? state.messages : [], function(m){
+    var rows = window.MiaViewShelf.chatFiles(state ? state.messages : [], function(m){
       var media = m.media && m.media.url ? m.media : null;
       return m.hubMessage ? hubAttachmentsFor(m) : Array.isArray(m.attachments) && m.attachments.length ? m.attachments : (media ? [media] : []);
     }, chatFileFrom);
+    if(!miaChatOpen()) return rows;
+    loadMiaFolderFiles();
+    return rows.concat(miaFolderFiles.rows).sort(function(a, b){ return b.ts - a.ts; });
+  }
+  // Mia's own folder (<Mia folder>/Mia): the files she saved there show in
+  // her chat's Files beside the ones shared in the chat. Fetched again when
+  // the list is older than a few seconds, then the section redraws.
+  var MIA_FOLDER_FILES_FRESH_MS = 5000;
+  var miaFolderFiles = {rows: [], loadedAt: 0, loading: false};
+  function miaChatOpen(){ return chatWs.activeKind === 'agent' && isMiaOrchestrator(chatWs.activeLabel); }
+  function miaFolderFileRow(file){
+    var tile = window.MiaViewShelf.fileKind(file.name, '');
+    return {kind: 'file', id: 'mia-folder:' + file.name, name: file.name, from: 'Mia\'s folder', ts: Number(file.modifiedAt) || 0,
+      tile: tile.kind, tileLabel: tile.label, url: '/api/mia-files/download?name=' + encodeURIComponent(file.name), previewUrl: '', canPreview: false};
+  }
+  function loadMiaFolderFiles(){
+    if(miaFolderFiles.loading || Date.now() - miaFolderFiles.loadedAt < MIA_FOLDER_FILES_FRESH_MS) return;
+    miaFolderFiles.loading = true;
+    api('/api/mia-files').then(function(data){
+      miaFolderFiles.rows = (data && Array.isArray(data.files) ? data.files : []).map(miaFolderFileRow);
+    }).catch(function(){}).then(function(){
+      miaFolderFiles.loading = false;
+      miaFolderFiles.loadedAt = Date.now();
+      syncDetailsFiles();
+    });
   }
   function shelfWhen(ms){ return window.MiaArtifactsPage ? window.MiaArtifactsPage.when(ms) : ''; }
   // Team files (shared 100 GB store): team conversations only, never Solo.
@@ -20679,7 +20704,7 @@
     return '<section class="cip-section" id="cipFiles"><div class="cip-routines-head"><span class="cip-routines-title">Files</span>' +
       (rows.length ? '<span class="cip-section-count">' + rows.length + '</span>' : '') + '</div>' +
       (more && chatInfo.filesExpanded ? '<input type="search" class="cip-files-search" id="cipFilesSearch" placeholder="Search files" aria-label="Search files" autocomplete="off" spellcheck="false">' : '') +
-      (rows.length ? '<div class="cip-files-list" id="cipFilesList"></div>' : '<div class="cip-section-empty">Files shared in this chat appear here.</div>') +
+      (rows.length ? '<div class="cip-files-list" id="cipFilesList"></div>' : '<div class="cip-section-empty">' + (miaChatOpen() ? 'Files shared in this chat and files Mia saves in her folder appear here.' : 'Files shared in this chat appear here.') + '</div>') +
       (more ? '<button type="button" class="cip-section-link" id="cipFilesAll">' + (chatInfo.filesExpanded ? 'Show less' : 'See all') + '</button>' : '') +
       (teamFiles ? '<button type="button" class="cip-section-link" id="cipTeamFiles">Company files</button>' : '') + '</section>';
   }
