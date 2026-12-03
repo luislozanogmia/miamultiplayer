@@ -1,5 +1,5 @@
 name: mia-copies
-version: "0.1.0"
+version: "0.1.1"
 description: "Mia: a bot splits one request across a few copies of itself. Mia's backend decides who may make copies and how many, and keeps each copy's summary in the bot's chat."
 author: "Mia"
 license: MIT

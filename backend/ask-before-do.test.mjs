@@ -589,6 +589,26 @@ print(json.dumps([m.classify(c[0], c[1]) for c in calls]))
   assert.equal(found[12], null, "Windows' AppData is app settings");
 });
 
+test('folder approval follows the normalized destination and rejects home escapes', async () => {
+  const script = `
+import importlib.util, json, os, sys
+os.environ.update({"HOME": "/home/ana", "MIAOS_USER_HOME": "/home/ana"})
+spec = importlib.util.spec_from_file_location("gate", sys.argv[1] + "/__init__.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+calls = json.loads(sys.argv[2])
+print(json.dumps([m.classify("read_file", {"path": p}) for p in calls]))
+`;
+  const paths = ['~/Documents/../Desktop/private.txt', '/home/ana/Documents/../../other/private.txt',
+    'C:\\Users\\ana\\Documents\\..\\Desktop\\private.txt', 'C:\\Users\\ana\\Documents\\..\\..\\..\\other.txt'];
+  const { stdout } = await promisify(execFile)('python3', ['-c', script, pluginDir, JSON.stringify(paths)]);
+  assert.deepEqual(JSON.parse(stdout), [
+    ['files', 'Use your files in ~/Desktop (for the rest of this chat)'],
+    ['outside_home', "A path escapes the person's home folder."],
+    ['files', 'Use your files in ~/Desktop (for the rest of this chat)'],
+    ['outside_home', "A path escapes the person's home folder."],
+  ]);
+});
+
 test('a delete card names the files it deletes, and lists every one past three', async () => {
   const one = approvalCard('Run code: os.remove(p)', 'concise', '', false, ['/home/ana/Downloads/notes.txt']);
   assert.equal(one.line, 'Delete notes.txt');

@@ -145,7 +145,8 @@ function createBotCopies() {
     runs.set(run.id, run);
     tell(turn, run.copies.length === 1 ? 'Working with 1 copy' : `Working with ${run.copies.length} copies`);
     return { ok: true, runId: run.id, context: contextFor(turn), copies: run.copies.map((copy) => ({
-      index: copy.index, label: copy.label, task: copy.task, goal: goalFor(run, copy), correlationId: `${run.id}-${copy.letter}` })) };
+      index: copy.index, label: copy.label, task: copy.task, writer: copy.writer,
+      goal: goalFor(run, copy), correlationId: `${run.id}-${copy.letter}` })) };
   }
 
   function copyIn(body) {

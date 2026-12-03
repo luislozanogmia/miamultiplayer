@@ -37,7 +37,17 @@ _ctx: Any = None
 _lock = threading.Lock()
 _launching = threading.local()
 _runs: Dict[str, Dict[str, Any]] = {}
-_copy_sessions: set = set()
+_copy_sessions: Dict[str, Dict[str, bool]] = {}
+
+# A non-writer may inspect and report. Unknown tools fail closed: an update to
+# Hermes must not silently give a research copy a new way to change state.
+READ_ONLY_TOOLS = {
+    "read_file", "search_files", "web_search", "web_extract", "x_search",
+    "vision_analyze", "video_analyze", "tool_describe", "tool_search",
+    "skills_list", "skill_view", "session_search", "todo_list",
+    "browser_navigate", "browser_snapshot", "browser_scroll", "browser_back", "browser_console",
+    "browser_get_images", "browser_vision", "read_terminal", "copies_read",
+}
 
 UNAVAILABLE = "Copies are not available right now. Do the work yourself, one part at a time."
 
@@ -99,16 +109,27 @@ def _on_subagent_start(child_session_id: Any = None, child_subagent_id: Any = No
     if not session:
         return
     with _lock:
-        _copy_sessions.add(session)
+        _copy_sessions[session] = {"writer": copy.get("writer") is True, "linked": False}
     linked = _post("/copies/linked", {"runId": copy["runId"], "index": copy["index"], "childSessionId": session,
                                       "childSubagentId": str(child_subagent_id or "")})
     copy["linked"] = bool(linked and linked.get("ok"))
+    with _lock:
+        if session in _copy_sessions:
+            _copy_sessions[session]["linked"] = copy["linked"]
 
 
 def _on_pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "",
                       task_id: str = "", **_: Any) -> Optional[Dict[str, str]]:
-    """One writer for the bot's memory file: the bot itself, never a copy."""
-    if tool_name not in ("write_file", "patch") or str(session_id or task_id or "") not in _copy_sessions:
+    """Enforce the copy's writer bit before any tool can change state."""
+    with _lock:
+        copy = _copy_sessions.get(str(session_id or task_id or ""))
+    if copy is None:
+        return None
+    if not copy["linked"]:
+        return {"action": "block", "message": "This copy was not registered with Mia."}
+    if not copy["writer"] and tool_name not in READ_ONLY_TOOLS:
+        return {"action": "block", "message": "This copy can only read, research and summarize. Ask the bot to use its writer copy for changes."}
+    if tool_name not in ("write_file", "patch"):
         return None
     path = str((args or {}).get("path") or "") if isinstance(args, dict) else ""
     if path.replace("\\", "/").rstrip("/").endswith("shared/memory.md"):
@@ -194,7 +215,8 @@ def _fork_task(args: Dict[str, Any], **kwargs: Any) -> str:
     from agent.subagent_lifecycle import SubagentLaunchRequest
     run: Dict[str, Any] = {"id": str(started["runId"]), "session": session, "copies": []}
     for planned in started.get("copies") or []:
-        copy: Dict[str, Any] = {"runId": run["id"], "index": planned["index"], "name": planned["label"], "task": planned["task"]}
+        copy: Dict[str, Any] = {"runId": run["id"], "index": planned["index"], "name": planned["label"],
+                                "task": planned["task"], "writer": planned.get("writer") is True}
         run["copies"].append(copy)
         _launching.copy = copy
         try:

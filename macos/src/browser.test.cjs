@@ -1579,9 +1579,14 @@ test("hidden screenshot forces assigned page frames and rejects navigation witho
   const focus = h.views.map(view => view.webContents.focusCalls || 0);
   const result = await h.controller.execute(binding, { method: "screenshot", params: {} });
   assert.equal(result.tab_id, worker.tab_id); assert.equal(result.data_url, "data:image/png;base64," + Buffer.from("worker-pixels").toString("base64"));
-  assert.equal(calls[0].attach, "1.3"); assert.equal(calls[1].method, "Page.captureScreenshot");
-  assert.equal(calls[1].params.fromSurface, true); assert.equal(calls[1].params.captureBeyondViewport, false);
-  assert.equal(calls[2].detach, true); assert.equal(attached, false); assert.equal(h.controller.state().activeId, 2);
+  assert.equal(calls[0].attach, "1.3");
+  const capture = calls.find(call => call.method === "Page.captureScreenshot");
+  assert.ok(capture); assert.equal(capture.params.fromSurface, true); assert.equal(capture.params.captureBeyondViewport, false);
+  if (process.platform === "linux") {
+    assert.ok(calls.some(call => call.method === "Emulation.setDeviceMetricsOverride"));
+    assert.ok(calls.some(call => call.method === "Emulation.clearDeviceMetricsOverride"));
+  }
+  assert.equal(calls.at(-1).detach, true); assert.equal(attached, false); assert.equal(h.controller.state().activeId, 2);
   assert.deepEqual(h.views.map(view => view.webContents.focusCalls || 0), focus);
   wc.debugger.sendCommand = async () => { wc.emit("did-start-navigation", {}, "https://example.com/changed", false, true); return { data: Buffer.from("stale").toString("base64") }; };
   await assert.rejects(h.controller.execute(binding, { method: "screenshot", params: {} }), { code: "TAB_NAVIGATED" });
@@ -1605,7 +1610,8 @@ test("overlapping hidden captures serialize their debugger attachments and retur
   await h.controller.protocol("tab_open", { actor_session: "s-mia", url: "https://example.com/human", wait: "none" });
   const wc = h.views[0].webContents; let attached = false; let frame = 0; let release; let started;
   const firstStarted = new Promise(resolve => { started = resolve; });
-  wc.debugger = { isAttached: () => attached, attach: () => { assert.equal(attached, false); attached = true; }, detach: () => { attached = false; }, sendCommand: async () => {
+  wc.debugger = { isAttached: () => attached, attach: () => { assert.equal(attached, false); attached = true; }, detach: () => { attached = false; }, sendCommand: async (method) => {
+    if (method !== "Page.captureScreenshot") return {};
     const current = ++frame;
     if (current === 1) { started(); await new Promise(resolve => { release = resolve; }); }
     return { data: Buffer.from("frame-" + current).toString("base64") };
@@ -2065,7 +2071,10 @@ test("queued bot screenshots keep their controller until all captures settle", a
   let attached = false;
   page.debugger = {
     isAttached: () => attached, attach: () => { attached = true; }, detach: () => { attached = false; },
-    sendCommand: async () => { captures++; await gate; return { data: Buffer.from("png").toString("base64") }; },
+    sendCommand: async (method) => {
+      if (method !== "Page.captureScreenshot") return {};
+      captures++; await gate; return { data: Buffer.from("png").toString("base64") };
+    },
   };
   const front = h.command("state").activeId;
   const first = h.controller.protocol("screenshot", { actor_session: "s-a" });

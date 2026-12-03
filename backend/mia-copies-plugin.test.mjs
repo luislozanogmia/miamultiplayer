@@ -96,8 +96,9 @@ function run({ steps, backend = {}, children = [] }) {
 }
 
 const bot = { parent: { session: 'live' } };
-const planned = (count) => ({ ok: true, runId: 'run_aaaaaaaaaaaa', context: 'The briefing', copies: ['B', 'C', 'D'].slice(0, count).map((letter, index) => ({
-  index, label: `Scout · copy ${letter}`, task: `Part ${letter}`, goal: `Goal ${letter}`, correlationId: `run_aaaaaaaaaaaa-${letter}` })) });
+const planned = (count, writer = false) => ({ ok: true, runId: 'run_aaaaaaaaaaaa', context: 'The briefing', copies: ['B', 'C', 'D'].slice(0, count).map((letter, index) => ({
+  index, label: `Scout · copy ${letter}`, task: `Part ${letter}`, writer: writer && index === 0,
+  goal: `Goal ${letter}`, correlationId: `run_aaaaaaaaaaaa-${letter}` })) });
 const linked = { ok: true };
 const tasks = { tasks: [{ task: 'Part B' }, { task: 'Part C' }] };
 const fork = { tool: 'fork_task', args: tasks };
@@ -237,7 +238,7 @@ test('only the bot writes its memory file: a copy\'s write to it is blocked', ()
       write('child-b', '/home/user/mia/bots/scout/shared/memory.md'), write('child-b', 'shared/memory.md', 'patch'),
       write('child-b', 'C:\\Users\\user\\mia\\bots\\scout\\shared\\memory.md'), write('child-b', 'shared/notes.md'),
       write('live', 'shared/memory.md'), { hook: 'pre_tool_call', kwargs: { tool_name: 'read_file', args: { path: 'shared/memory.md' }, session_id: 'child-b' } }],
-    backend: { '/copies/start': planned(1), '/copies/linked': linked, '/copies/done': 'number' },
+    backend: { '/copies/start': planned(1, true), '/copies/linked': linked, '/copies/done': 'number' },
     children: [{ session: 'child-b', states: ['SUCCEEDED'], summary: 'Done.' }],
   });
   const [, first, patch, windows, notes, theBot, reading] = out.results;
@@ -246,6 +247,24 @@ test('only the bot writes its memory file: a copy\'s write to it is blocked', ()
     assert.match(blocked.message, /Copies do not write the memory file/);
   }
   assert.deepEqual([notes, theBot, reading], [null, null, null]);
+});
+
+test('a planned writer reaches normal approvals while the other launched copy cannot change state', () => {
+  const call = (session, tool, args = {}) => ({ hook: 'pre_tool_call', kwargs: { tool_name: tool, args, session_id: session } });
+  const out = run({
+    steps: [bot, fork,
+      call('child-b', 'write_file', { path: 'draft.md' }),
+      call('child-c', 'read_file', { path: 'notes.md' }),
+      call('child-c', 'write_file', { path: 'notes.md' }),
+      call('child-c', 'terminal', { command: 'echo changed > notes.md' }),
+      call('child-c', 'mcp_google_drive_create_file', {}),
+      call('child-c', 'browser_click', { ref: 'save' })],
+    backend: { '/copies/start': planned(2, true), '/copies/linked': linked, '/copies/done': 'number' },
+    children: [{ session: 'child-b', states: ['SUCCEEDED'], summary: 'Writer.' },
+      { session: 'child-c', states: ['SUCCEEDED'], summary: 'Reader.' }],
+  });
+  assert.deepEqual(out.results.slice(1, 3), [null, null]);
+  for (const decision of out.results.slice(3)) assert.equal(decision.action, 'block');
 });
 
 test('copies_read asks Mia for one summary or one part of the conversation, as the session that called it', () => {

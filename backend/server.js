@@ -1937,10 +1937,16 @@ app.post('/api/speech/transcribe', requireAuth, express.raw({ type: 'audio/wav',
 function miaFilesAvailable() {
   return !EFFECTIVE_RELEASE_PROFILE.agentSearchOnly && !!String(process.env.MIAOS_WORKSPACE_DIR || '').trim();
 }
-app.get('/api/mia-files', requireAuth, (req, res) => {
+function requireMiaFilesOwner(req, res, next) {
+  if (!sameOwner({ owner: DEFAULT_OWNER }, req.userEmail) || workspaceIdFromRequest(req) !== 'solo') {
+    return res.status(404).json({ error: 'not_found' });
+  }
+  next();
+}
+app.get('/api/mia-files', requireAuth, requireMiaFilesOwner, (req, res) => {
   res.json({ files: miaFilesAvailable() ? listMiaFiles() : [] });
 });
-app.get('/api/mia-files/download', requireAuth, (req, res) => {
+app.get('/api/mia-files/download', requireAuth, requireMiaFilesOwner, (req, res) => {
   const file = miaFilesAvailable() ? miaFilePath(req.query.name) : '';
   if (!file) return res.status(404).json({ error: 'File not found' });
   res.setHeader('X-Content-Type-Options', 'nosniff');

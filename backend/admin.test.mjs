@@ -204,6 +204,32 @@ async function loginAsBootAdmin(server) {
   return cookie;
 }
 
+test('Mia file list and download belong only to the installation owner in Solo', async (t) => {
+  const workspaceDir = await mkdtemp(path.join(os.tmpdir(), 'mia-files-owner-'));
+  t.after(() => rm(workspaceDir, { recursive: true, force: true }));
+  const member = { email: 'member@example.com', password: 'member-test-password' };
+  const server = await startServer({ seedRows: [member], extraEnv: { MIAOS_WORKSPACE_DIR: workspaceDir } });
+  t.after(() => stopServer(server));
+  fs.mkdirSync(path.join(workspaceDir, 'Mia'), { recursive: true });
+  fs.writeFileSync(path.join(workspaceDir, 'Mia', 'owner.txt'), 'owner only');
+  const ownerCookie = await loginAsBootAdmin(server);
+  const other = await login(server.origin, member.email, member.password);
+  assert.equal(other.response.status, 200);
+  const get = (route, cookie, workspace) => fetch(server.origin + route, {
+    headers: { Cookie: cookie, 'x-miaos-workspace': workspace },
+  });
+  for (const route of ['/api/mia-files', '/api/mia-files/download?name=owner.txt']) {
+    assert.equal((await get(route, other.cookie, 'solo')).status, 404, 'another account cannot read owner files');
+    assert.equal((await get(route, ownerCookie, 'multiplayer_test')).status, 404, 'company context cannot read Solo files');
+  }
+  const list = await get('/api/mia-files', ownerCookie, 'solo');
+  assert.equal(list.status, 200);
+  assert.ok((await list.json()).files.some((file) => file.name === 'owner.txt'));
+  const download = await get('/api/mia-files/download?name=owner.txt', ownerCookie, 'solo');
+  assert.equal(download.status, 200);
+  assert.equal(await download.text(), 'owner only');
+});
+
 test('large valid skill definitions cross only the exact Hub proxy version route', async (t) => {
   let forwardedBytes = 0;
   const hub = http.createServer(async (request, response) => {

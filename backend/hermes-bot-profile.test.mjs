@@ -27,6 +27,7 @@ const {
   GOOGLE_WORKSPACE_MCP_SERVER,
   GOOGLE_WORKSPACE_MCP_TOOLS,
   googleWorkspaceToolsConfigured,
+  provisionBundledPlugin,
   provisionHermesRuntimeProfiles,
   setHermesProfileModel,
 } = require('./hermes-bot-profile');
@@ -126,6 +127,26 @@ test('Hermes may reserialize a Mia-owned apps profile without making it unsafe t
     assert.throws(() => provisionHermesRuntimeProfiles({ profilesRoot, workspaceDir }),
       /refusing to replace unexpected Hermes profile provenance/);
     assert.equal(fs.readFileSync(outside, 'utf8'), markerContent);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('changed bundled security plugins replace their earlier installed code', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mia-security-plugin-upgrade-'));
+  try {
+    for (const [name, previous] of [['mia-copies', '0.1.0'], ['mia-ask-before-do', '0.2.11']]) {
+      const installed = path.join(root, 'plugins', name);
+      fs.mkdirSync(installed, { recursive: true });
+      fs.writeFileSync(path.join(installed, 'MIAOS_PLUGIN_PROVENANCE.json'),
+        JSON.stringify({ plugin: name, source: 'miamultiplayer backend/hermes-plugins', version: previous }));
+      fs.writeFileSync(path.join(installed, '__init__.py'), '# old code');
+      provisionBundledPlugin(root, name);
+      const bundled = path.join(path.dirname(new URL(import.meta.url).pathname), 'hermes-plugins', name);
+      assert.equal(fs.readFileSync(path.join(installed, '__init__.py'), 'utf8'),
+        fs.readFileSync(path.join(bundled, '__init__.py'), 'utf8'));
+      assert.notEqual(JSON.parse(fs.readFileSync(path.join(installed, 'MIAOS_PLUGIN_PROVENANCE.json'), 'utf8')).version, previous);
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -15,6 +15,8 @@ catches mistakes, it is not a sandbox against a model hiding a command.
 import hashlib
 import json
 import os
+import ntpath
+import posixpath
 import glob
 import re
 import shlex
@@ -238,7 +240,7 @@ def _home_dir() -> str:
 
 
 def _personal_folder(match: "re.Match") -> str:
-    """The first folder below the home in a path, or "" for Mia's own folders."""
+    """The normalized folder below home, or a sentinel for an escape."""
     head, tail = match.group(1), match.group(2) or ""
     if head in HOME_WORDS:
         home = _home_dir()
@@ -246,22 +248,38 @@ def _personal_folder(match: "re.Match") -> str:
         drive = re.match(r"(?:/mnt|/cygdrive)?/([A-Za-z])(/Users/.*)$", head)
         home = drive.group(1).upper() + ":" + drive.group(2) if drive else head
     parts = [part for part in re.split(r"[\\/]+", tail) if part and part != "."]
-    if not parts or parts[0] == "..":
+    if not parts:
         return ""
-    full = os.path.normcase(os.path.normpath(os.path.join(home, *parts)))
+    windows = bool(re.match(r"^[A-Za-z]:[\\/]", home))
+    pathmod = ntpath if windows else posixpath
+    normalized_home = pathmod.normpath(home)
+    full = pathmod.normpath(pathmod.join(home, *parts))
+    try:
+        if pathmod.normcase(pathmod.commonpath([normalized_home, full])) != pathmod.normcase(normalized_home):
+            return "!outside-home"
+    except ValueError:
+        return "!outside-home"
+    relative = pathmod.relpath(full, normalized_home)
+    first = relative.split(pathmod.sep, 1)[0]
+    if first == ".":
+        return ""
     for root in _mia_roots():
-        if full == root or full.startswith(root.rstrip("\\/") + os.sep):
+        normalized_root = pathmod.normcase(pathmod.normpath(root))
+        folded_full = pathmod.normcase(full)
+        if folded_full == normalized_root or folded_full.startswith(normalized_root.rstrip("\\/") + pathmod.sep):
             return ""
     # Hidden folders (.config, .cache, ...) and Windows' AppData are app
     # settings, not the person's documents.
-    if parts[0].startswith(".") or parts[0].lower() == "appdata":
+    if first.startswith(".") or first.lower() == "appdata":
         return ""
-    return "~/" + parts[0]
+    return "~/" + first
 
 
 def _personal_files(text: str) -> Optional[Tuple[str, str]]:
     for match in HOME_PATH.finditer(text or ""):
         folder = _personal_folder(match)
+        if folder == "!outside-home":
+            return ("outside_home", "A path escapes the person's home folder.")
         if folder:
             return ("files", FILES_PREFIX + folder + FILES_SUFFIX)
     return None
@@ -411,6 +429,8 @@ def _on_pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "
     found = classify(tool_name, args, session)
     if not found:
         return None
+    if found[0] == "outside_home":
+        return {"action": "block", "message": found[1]}
     decision = _post("/decide", {
         "sessionId": session, "category": found[0], "summary": found[1],
         "fingerprint": _fingerprint(tool_name, args), "repeatKey": _repeat_key(tool_name, args),
