@@ -20671,8 +20671,9 @@
   function loadMiaFolderFiles(){
     if(miaFolderFiles.loading || Date.now() - miaFolderFiles.loadedAt < MIA_FOLDER_FILES_FRESH_MS) return;
     miaFolderFiles.loading = true;
-    api('/api/mia-files').then(function(data){
-      miaFolderFiles.rows = (data && Array.isArray(data.files) ? data.files : []).map(miaFolderFileRow);
+    api('/api/mia-files').then(function(res){
+      var files = res && res.data && Array.isArray(res.data.files) ? res.data.files : [];
+      miaFolderFiles.rows = files.map(miaFolderFileRow);
     }).catch(function(){}).then(function(){
       miaFolderFiles.loading = false;
       miaFolderFiles.loadedAt = Date.now();
