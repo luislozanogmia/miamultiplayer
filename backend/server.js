@@ -5352,7 +5352,7 @@ app.post('/api/settings/harness/auth/complete', requireGlobalSettingsAdmin, (req
   const auth = harnessAuthByUser.get(owner);
   if (!auth || auth.provider !== provider || auth.state !== 'waiting' || auth.settled
     || !auth.child || !auth.child.stdin || !auth.child.stdin.writable) {
-    return res.status(409).json({ error: 'No Claude sign-in is waiting for a code.' });
+    return res.status(409).json({ code: 'no_active_flow', error: 'No Claude sign-in is waiting for a code. Choose Start again to begin a new sign-in.' });
   }
   if (auth.completionSubmitted) {
     return res.status(409).json({ error: 'That Claude sign-in is already completing.' });
@@ -5362,11 +5362,16 @@ app.post('/api/settings/harness/auth/complete', requireGlobalSettingsAdmin, (req
   let expectedState = '';
   try { expectedState = new URL(auth.verificationUrl).searchParams.get('state') || ''; } catch (_) {}
   const separator = code.indexOf('#');
-  if (!expectedState || separator < 1 || separator !== code.lastIndexOf('#')
-    || code.slice(separator + 1) !== expectedState
+  if (separator < 1 || separator !== code.lastIndexOf('#') || separator === code.length - 1) {
+    return res.status(409).json({ code: 'incomplete_code', error: 'Paste the complete code from Claude, including the # and the text after it.' });
+  }
+  if (!expectedState) {
+    return res.status(409).json({ code: 'no_active_flow', error: 'This Claude sign-in cannot accept a code. Choose Start again to get a new sign-in link.' });
+  }
+  if (code.slice(separator + 1) !== expectedState
     || (Object.prototype.hasOwnProperty.call(req.body || {}, 'state')
       && req.body.state !== expectedState)) {
-    return res.status(409).json({ error: 'This Claude sign-in has expired. Copy the complete code and try again.' });
+    return res.status(409).json({ code: 'state_mismatch', error: 'This code belongs to a different Claude sign-in attempt. Use the code from the current link, or choose Start again.' });
   }
   auth.completionSubmitted = true;
   auth.state = 'completing';

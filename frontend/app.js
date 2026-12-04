@@ -2009,13 +2009,44 @@
       renderHarnessAuth(null);
       return Promise.resolve();
     }
-    return api('/api/settings/harness/auth/cancel', {method:'POST', body:{provider:activeProvider}}).then(function(){
+    var generation = harnessAuthGeneration;
+    return api('/api/settings/harness/auth/cancel', {method:'POST', body:{provider:activeProvider}}).then(function(res){
+      if(!harnessAuthFlowIsCurrent(generation, activeProvider)) return false;
+      if(res.status !== 200) throw new Error('Could not cancel sign-in. Try again.');
       renderHarnessAuth(null);
       renderHarnessConnectionActions();
       renderHarnessOnboarding();
+      return true;
     }).catch(function(){
+      if(!harnessAuthFlowIsCurrent(generation, activeProvider)) return false;
       var error = el('#harnessOnboardingError');
       if(error) error.textContent = 'Could not cancel sign-in. Try again.';
+      return false;
+    });
+  }
+
+  function restartClaudeHarnessAuth(){
+    var provider = harnessOnboardingState.provider;
+    var restart = el('#harnessAuthRestart');
+    if(provider !== 'claude-subscription-directsdk-experimental' || !restart || restart.disabled || restart.hidden) return;
+    restart.disabled = true;
+    // Invalidate all pending polls/completions before clearing their visible state.
+    var cancellation = cancelHarnessAuthFlow(provider);
+    var generation = harnessAuthGeneration;
+    renderHarnessAuth(null);
+    var error = el('#harnessOnboardingError');
+    if(error) error.textContent = '';
+    return cancellation.then(function(cancelled){
+      if(!harnessAuthFlowIsCurrent(generation, provider)) return;
+      restart.disabled = false;
+      if(!cancelled){
+        renderHarnessAuth({provider:provider, state:'error', error:'Could not cancel sign-in. Try again.'});
+        return;
+      }
+      // Reuse the normal connect path and its provider-auth redirect;
+      // an old connected status must not skip this explicitly requested login.
+      harnessAuthAwaitingSave = true;
+      connectHarnessAuth();
     });
   }
 
@@ -2047,6 +2078,7 @@
     var completionInput = el('#harnessAuthCompletionCode');
     var completionSubmit = el('#harnessAuthCompletionSubmit');
     var cancel = el('#harnessAuthCancel');
+    var restart = el('#harnessAuthRestart');
     if(!panel) return;
     var auth = value && typeof value === 'object' ? value : {};
     if(auth.state === 'connected' && auth.provider){
@@ -2059,7 +2091,13 @@
       ['claude-subscription-directsdk-experimental', 'openai-codex', 'xai-oauth'].indexOf(harnessOnboardingState.provider) !== -1 &&
       (!auth.provider || auth.provider === harnessOnboardingState.provider);
     panel.hidden = !active;
+    if(restart){
+      restart.hidden = !active || auth.provider !== 'claude-subscription-directsdk-experimental' || ['waiting', 'error'].indexOf(auth.state) === -1;
+      if(active) restart.disabled = false;
+    }
     if(!active){
+      harnessAuthLinks = {url:'', code:''};
+      if(link){ link.hidden = true; link.removeAttribute('href'); }
       if(completion) completion.hidden = true;
       if(completionInput){ completionInput.value = ''; completionInput.disabled = false; }
       if(cancel) cancel.hidden = true;
@@ -2614,6 +2652,9 @@
     });
   }
   el('#harnessOnboardingContinue').addEventListener('click', function(){
+    connectHarnessAuth();
+  });
+  function connectHarnessAuth(){
     var button = el('#harnessOnboardingContinue');
     var error = el('#harnessOnboardingError');
     var authProvider = harnessOnboardingState.provider;
@@ -2724,7 +2765,7 @@
       renderHarnessConnectionActions();
       renderHarnessOnboarding();
     });
-  });
+  }
   el('#harnessAuthCompletion').addEventListener('submit', function(event){
     event.preventDefault();
     var input = el('#harnessAuthCompletionCode');
@@ -2739,8 +2780,8 @@
       provider:'claude-subscription-directsdk-experimental', code:code
     }}).then(function(res){
       if(!harnessAuthFlowIsCurrent(completionGeneration, completionProvider)) return;
-      if(input) input.value = '';
       if(res.status !== 202) throw new Error((res.data && res.data.error) || 'Could not submit Claude sign-in');
+      if(input) input.value = '';
       renderHarnessAuth(res.data && res.data.auth);
       pollHarnessAuth();
     }).catch(function(err){
@@ -2761,6 +2802,9 @@
   });
   el('#harnessAuthCancel').addEventListener('click', function(){
     void cancelHarnessAuthFlow(harnessOnboardingState.provider);
+  });
+  el('#harnessAuthRestart').addEventListener('click', function(){
+    void restartClaudeHarnessAuth();
   });
   el('#harnessOnboardingClose').addEventListener('click', function(){
     closeHarnessOnboarding();
