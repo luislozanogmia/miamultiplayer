@@ -1995,6 +1995,76 @@ exit 8
   }
 });
 
+test('Claude short authorization links bind completion to the live attempt and leave OAuth validation to the CLI', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'miaos-claude-short-link-'));
+  const claude = path.join(root, 'claude');
+  const loggedIn = path.join(root, 'logged-in');
+  fs.writeFileSync(claude, `#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  if [ -f "${loggedIn}" ]; then printf '%s\\n' '{"loggedIn":true}'; else printf '%s\\n' '{"loggedIn":false}'; fi
+  exit 0
+fi
+if [ "$1 $2 $3" = "auth login --claudeai" ]; then
+  printf '%s\\n' 'https://claude.ai/oauth/authorize?public-fixture-opaque-authorization-request'
+  IFS= read -r code
+  if [ "$code" = "public-fixture-code#public-fixture-state" ]; then : > "${loggedIn}"; exit 0; fi
+  exit 9
+fi
+exit 8
+`, { mode: 0o700 });
+  seedUsers(path.join(root, 'mia.db'), [{ ...BOOT_ADMIN, role: 'member' }]);
+  const server = await startServer({ existingRoot: root, extraEnv: {
+    HERMES_PYTHON: 'python3', CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND: claude,
+    CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR: path.join(root, 'config'),
+  } });
+  try {
+    const cookie = await loginAsBootAdmin(server);
+    const headers = { cookie, 'content-type': 'application/json' };
+    const provider = 'claude-subscription-directsdk-experimental';
+    const post = (route, body) => fetch(`${server.origin}/api/settings/harness/auth/${route}`, {
+      method: 'POST', headers, body: JSON.stringify({ provider, ...body }),
+    });
+    const begin = async () => {
+      const response = await post('start', { reauthenticate: true });
+      assert.equal(response.status, 200);
+      const auth = (await response.json()).auth;
+      assert.equal(auth.state, 'waiting');
+      assert.ok(auth.attemptId);
+      assert.equal(new URL(auth.verificationUrl).searchParams.has('state'), false);
+      return auth;
+    };
+    const stateAfter = async (target) => {
+      let auth;
+      for (let i = 0; i < 100; i += 1) {
+        auth = (await (await fetch(`${server.origin}/api/settings/harness/auth`, { headers: { cookie } })).json()).auth;
+        if (auth.state === target) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.equal(auth.state, target);
+    };
+    const first = await begin();
+    const code = 'public-fixture-code#public-fixture-state';
+    for (const attemptId of [undefined, 'unrelated-attempt']) {
+      const response = await post('complete', { code, attemptId });
+      assert.equal(response.status, 409);
+      assert.equal((await response.json()).code, 'state_mismatch');
+    }
+    assert.equal((await post('cancel', {})).status, 200);
+    const second = await begin();
+    assert.notEqual(second.attemptId, first.attemptId);
+    assert.equal((await post('complete', { code, attemptId: first.attemptId })).status, 409);
+    const rejected = await post('complete', { code: 'public-fixture-code#wrong-state', attemptId: second.attemptId });
+    assert.equal(rejected.status, 202, 'only the matching live CLI receives the code');
+    await stateAfter('error');
+    assert.equal(fs.existsSync(loggedIn), false, 'CLI rejection cannot become connected');
+    const third = await begin();
+    const accepted = await post('complete', { code, attemptId: third.attemptId });
+    assert.equal(accepted.status, 202);
+    await stateAfter('connected');
+    assert.doesNotMatch(server.logs.join(''), /public-fixture-code|public-fixture-state/);
+  } finally { await stopServer(server); }
+});
+
 test('backend shutdown terminates an in-progress Claude login child', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'miaos-claude-shutdown-'));
   const claude = path.join(root, 'claude');

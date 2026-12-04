@@ -3983,9 +3983,8 @@ body.browser-collab-mode .ch-icon-btn.conversation-action-btn svg,body.automatio
 /* The left pane folds out of the chat layout too. */
 body:not(.browser-collab-mode).left-pane-closed .chat-layout{grid-template-columns:minmax(0,1fr)!important;}
 body:not(.browser-collab-mode).left-pane-closed .chat-layout > .chat-sidebar{display:none!important;}
-/* Temporary hover drawer overlays content; only the pin button resizes it. */
-body:not(.browser-collab-mode).left-pane-closed.sidebar-hover-drawer .chat-layout > .chat-sidebar,
-body.browser-collab-mode.sidebar-hover-drawer .chat-sidebar{display:flex!important;visibility:visible!important;position:fixed!important;top:0;bottom:0;left:var(--workspace-rail-width);width:var(--sand-sidebar-width);z-index:130;transform:translateX(0)!important;box-shadow:8px 0 24px #0002;}
+/* Hover uses these same open/closed layouts as the pane button, not a
+   second offset overlay; browser bounds therefore follow the native view. */
 html.mac-inset-titlebar body:not(.browser-collab-mode).left-pane-closed #chatTabsRow{padding-left:76px;}
 /* With no tab row the address bar is the top row, so it clears the window buttons. */
 html.mac-inset-titlebar body:not(.browser-collab-mode).left-pane-closed #chatTabsRow[hidden]+.local-browser-toolbar{padding-left:76px;}

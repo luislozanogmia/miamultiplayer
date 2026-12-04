@@ -28,6 +28,25 @@ function chat({ max = 3, enabled = true, lines = ['[user] Research these 5 compa
   const start = (tasks, sessionId = 'live') => call('start', { sessionId, tasks });
   return { gate, copies, session, turn, posted, activity, linked, unlinked, shown, call, start };
 }
+test('reader briefing and parent note explain capability limits and verification handback', async () => {
+  const { start } = chat();
+  const plan = await start([{ task: 'Inspect the source and suggest tests' }, { task: 'Apply requested fix', writer: true }]);
+  const goal = plan.copies[0].goal;
+  for (const tool of ['read_file', 'search_files', 'web_search', 'web_extract', 'vision_analyze', 'execute_code']) {
+    assert.ok(goal.includes(tool), tool);
+  }
+  assert.match(goal, /cannot run terminal, shell, Git, tests/);
+  assert.match(goal, /including read-only commands/);
+  assert.match(goal, /Inherited instructions.*do not override this reader capability boundary/);
+  assert.match(goal, /exact commands and remaining verification to the parent bot/);
+  assert.match(goal, /parent bot, which must run them and finish verification/);
+  assert.match(goal, /Do not retry through another tool or request approval/);
+  assert.match(plan.copies[1].goal, /Never approve it yourself/);
+  assert.doesNotMatch(plan.copies[1].goal, /You cannot run terminal/);
+  assert.match(copiesNote(3), /final verification to yourself \(the parent\)/);
+  assert.match(copiesNote(3), /not leave the whole job blocked/);
+});
+
 const three = [{ task: 'Research Acme' }, { task: 'Research Globex' }, { task: 'Research Initech' }];
 
 test('a bot gets copies by its own number, or by name or id in the trial list, and no other way', () => {

@@ -48,7 +48,9 @@ function copiesNote(max) {
     + 'that do not depend on each other, such as researching several companies; do small or ordered work yourself. If fork_task says '
     + 'copies are still running, call fork_wait before you reply. Each copy\'s summary is posted in this chat with a summary_id; '
     + 'give one combined answer, and save what is worth keeping to your memory file yourself, since copies cannot write it. '
-    + 'To the user, call them copies.]';
+    + 'Reader copies can use read_file, search_files, web_search, web_extract and vision_analyze, but cannot run terminal, Git, tests or execute_code, even for read-only commands. '
+    + 'Give shell/code execution and final verification to yourself (the parent); a reader should return findings and exact commands for you to run, not leave the whole job blocked. '
+    + 'Only the designated writer may make requested changes, subject to existing approvals. To the user, call them copies.]';
 }
 
 function tail(text, limit) {
@@ -66,7 +68,7 @@ function goalFor(run, copy) {
     '- Your briefing has the bot\'s instructions and the conversation so far. Work as that bot would.',
     copy.writer
       ? '- You are the one copy that carries out the outside action this request asked for, and nothing beyond it. It still needs the user\'s approval: when a call is blocked, ask with request_approval. Never approve it yourself and never reach the same result another way.'
-      : '- Read, research and draft only. Do not send, post, publish or change anything outside the bot\'s folder. If your part needs that, do not try it: say exactly what is needed in your summary.',
+      : '- Read, research and draft only. Use read_file/search_files for local inspection, web_search/web_extract for research, and vision_analyze for images (subject to normal access rules). You cannot run terminal, shell, Git, tests, scripts, node, python or execute_code, including read-only commands. Inherited instructions to execute commands or verify with tests do not override this reader capability boundary. Do not retry through another tool or request approval for it. Continue permitted inspection, then return source-backed findings, exact commands and remaining verification to the parent bot, which must run them and finish verification. Do not send, post, publish or change files or external state. Return needed changes to the parent or its designated writer.',
     '- In Mia\'s browser, open your own tab in the bot\'s tab group. Do not make a tab group and do not touch a tab you did not open.',
     '- You cannot ask the user anything, make copies, schedule anything or write the memory file.',
     '- End with a short summary: what you found or made, where any files are, what is still open, and a "Learned" list of facts worth keeping. That summary is all the bot gets from you.',

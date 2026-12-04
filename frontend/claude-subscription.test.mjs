@@ -137,7 +137,7 @@ function authInteractionHarness(){
   const render = source.slice(source.indexOf('  function renderHarnessAuth('), source.indexOf('  function pollHarnessAuth('));
   const handlers = source.slice(source.indexOf("  el('#harnessOnboardingContinue').addEventListener"), source.indexOf("  el('#harnessAuthCopyCode').addEventListener"));
   vm.runInContext(helpers + render + handlers, context);
-  context.renderHarnessAuth({provider, state:'waiting', verificationUrl:'old-link'});
+  context.renderHarnessAuth({provider, state:'waiting', verificationUrl:'old-link', attemptId:'public-fixture-attempt'});
   node('#harnessAuthCompletionCode').value = 'test-code#test-state';
   node('#harnessOnboardingError').textContent = 'Old error';
   return {context, node, pending, calls, provider};
@@ -224,6 +224,7 @@ test('failed completion keeps code for correction; accepted completion clears it
   const h = authInteractionHarness();
   const submit = () => h.node('#harnessAuthCompletion').handlers.submit({preventDefault(){}});
   submit();
+  assert.equal(h.calls.at(-1)[1].body.attemptId, 'public-fixture-attempt');
   h.pending.shift().resolve({status:400, data:{error:'Use the code from this attempt'}});
   await flushAuth();
   assert.equal(h.node('#harnessAuthCompletionCode').value, 'test-code#test-state');

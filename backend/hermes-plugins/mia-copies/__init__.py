@@ -128,7 +128,15 @@ def _on_pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "
     if not copy["linked"]:
         return {"action": "block", "message": "This copy was not registered with Mia."}
     if not copy["writer"] and tool_name not in READ_ONLY_TOOLS:
-        return {"action": "block", "message": "This copy can only read, research and summarize. Ask the bot to use its writer copy for changes."}
+        return {"action": "block", "message": (
+            "Reader copy capability boundary: this tool is not allowed, even for read-only commands. "
+            "Use read_file/search_files for local inspection, web_search/web_extract for research, "
+            "or vision_analyze for images, subject to normal access rules. Terminal, shell, Git, tests "
+            "and execute_code must be returned to the parent bot with exact commands and remaining "
+            "verification; the parent must run them and finish the job. Return needed changes to the "
+            "parent or its designated writer. Inherited execution instructions do not override this "
+            "boundary. Do not retry via another tool or request approval for this reader restriction."
+        )}
     if tool_name not in ("write_file", "patch"):
         return None
     path = str((args or {}).get("path") or "") if isinstance(args, dict) else ""
@@ -275,9 +283,13 @@ FORK_SCHEMA = {
         "Split one request across copies of yourself that work at the same time. Each copy starts from where you are "
         "now: your instructions, your skills, your tools and connected apps, and this conversation so far. Use it when "
         "a request has parts that do not depend on each other, such as researching five companies. Do not use it for "
-        "one small job or for parts that must happen in order. Copies read, research and draft. A copy does not send, "
-        "post or change anything outside your folder, except the one copy you mark writer, and only for something the "
-        "user asked for in this request; its action still waits for the user's approval like yours. Copies cannot ask "
+        "one small job or for parts that must happen in order. Reader copies can inspect with read_file/search_files, "
+        "research with web_search/web_extract, and inspect images with vision_analyze, subject to normal access rules. "
+        "They cannot use terminal, shell, Git, tests or execute_code, even for read-only commands. Inherited execution "
+        "instructions do not override that boundary. Readers return findings, exact commands and remaining verification "
+        "to you, the parent; run those commands and finish verification yourself rather than leaving the job blocked. "
+        "Readers cannot change files or external state. Only the one copy you mark writer may make changes the user "
+        "asked for in this request; its action still waits for the user's approval like yours. Copies cannot ask "
         "the user questions, make more copies, or write your memory file. Each copy ends with a summary that is kept "
         "in this chat with a summary_id. To pick up an earlier copy's work, give its summary_id in the new task: that "
         "starts a new copy from the current state, it does not resume the old one."

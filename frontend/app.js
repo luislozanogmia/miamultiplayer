@@ -2121,7 +2121,7 @@
     }
     // A sign-in page must not cover the code: when Mia is the default browser,
     // the plain link would open right over this panel.
-    harnessAuthLinks = {url: auth.verificationUrl || '', code: auth.userCode || ''};
+    harnessAuthLinks = {url: auth.verificationUrl || '', code: auth.userCode || '', attemptId: auth.attemptId || null};
     var copyLink = el('#harnessAuthCopyLink'), openInMia = el('#harnessAuthOpenInMia');
     if(copyLink) copyLink.hidden = !auth.verificationUrl;
     if(openInMia) openInMia.hidden = !(auth.verificationUrl && harnessAuthMiaIsDefault && window.miaNativeBrowser);
@@ -2777,7 +2777,7 @@
     var completionGeneration = harnessAuthGeneration;
     var completionProvider = harnessOnboardingState.provider;
     api('/api/settings/harness/auth/complete', {method:'POST', body:{
-      provider:'claude-subscription-directsdk-experimental', code:code
+      provider:'claude-subscription-directsdk-experimental', code:code, attemptId:harnessAuthLinks.attemptId
     }}).then(function(res){
       if(!harnessAuthFlowIsCurrent(completionGeneration, completionProvider)) return;
       if(res.status !== 202) throw new Error((res.data && res.data.error) || 'Could not submit Claude sign-in');
@@ -11479,7 +11479,8 @@
     [sidebar, el('#automationsSidebarBtn')].filter(Boolean).forEach(function(toggle){
       toggle.addEventListener('click', function(){
         var collab = document.body.classList.contains('browser-collab-mode');
-        var open = collab ? !document.body.classList.contains('browser-sidebar-open') : !browserSidebarWanted();
+        // A click during a hover preview pins that same pane open.
+        var open = sidebarHoverOpen || (collab ? !document.body.classList.contains('browser-sidebar-open') : !browserSidebarWanted());
         try { localStorage.setItem(BROWSER_SIDEBAR_CLOSED_KEY, open ? '0' : '1'); } catch(_sidebarStorageError) {}
         if(collab) setBrowserSidebarOpen(open);
         applyLeftPane();
@@ -20224,8 +20225,9 @@
     if(document.body.classList.contains('mia-session-mode') && document.body.classList.contains('browser-collab-mode')) return false;
     try { return localStorage.getItem('mia.browserSidebarClosed') !== '1'; } catch(_sidebarStorageError) { return true; }
   }
-  function setBrowserSidebarOpen(open){
-    document.body.classList.remove('sidebar-hover-drawer');
+  var sidebarHoverOpen = false;
+  function setBrowserSidebarOpen(open, transient){
+    if(!transient) sidebarHoverOpen = false;
     document.body.classList.toggle('browser-sidebar-open', open);
     els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(toggle){
       toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
@@ -20235,8 +20237,9 @@
   }
   // Outside the browser and Automations, the sidebar is a column of the
   // chat layout; closing it there leaves the conversation the whole width.
-  function applyLeftPane(){
-    var closed = !browserSidebarWanted();
+  function applyLeftPane(transient){
+    if(!transient) sidebarHoverOpen = false;
+    var closed = !(sidebarHoverOpen || browserSidebarWanted());
     document.body.classList.toggle('left-pane-closed', closed);
     if(document.body.classList.contains('browser-collab-mode')) return;
     els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(toggle){
@@ -20268,14 +20271,21 @@
     if(!sidebar) return;
     function cancel(){ clearTimeout(timer); }
     function close(){
-      document.body.classList.remove('sidebar-hover-drawer');
+      if(!sidebarHoverOpen) return;
+      sidebarHoverOpen = false;
+      if(document.body.classList.contains('browser-collab-mode')) setBrowserSidebarOpen(browserSidebarWanted(), true);
+      applyLeftPane(true);
     }
     function enter(event){
       if(event.pointerType && event.pointerType !== 'mouse') return;
       cancel();
       var collab = document.body.classList.contains('browser-collab-mode');
       if(collab ? document.body.classList.contains('browser-sidebar-open') : !document.body.classList.contains('left-pane-closed')) return;
-      document.body.classList.add('sidebar-hover-drawer');
+      sidebarHoverOpen = true;
+      // Use exactly the click-open layout, including the rail at x=0 and
+      // the narrowed browser surface (native webviews cannot be overlaid).
+      if(collab) setBrowserSidebarOpen(true, true);
+      applyLeftPane(true);
     }
     function leave(){ cancel(); timer = setTimeout(close, 220); }
     els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(toggle){
@@ -20303,11 +20313,7 @@
   })();
   function closeBrowserSidebarDrawer(){
     if(!document.body.classList.contains('browser-sidebar-open')) return;
-    document.body.classList.remove('browser-sidebar-open');
-    els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(sidebar){
-      sidebar.setAttribute('aria-expanded', 'false');
-      sidebar.setAttribute('aria-label', 'Open your bots');
-    });
+    setBrowserSidebarOpen(false);
   }
   function runToolsAction(action){
     // Views (Automations, Artifacts, Browser) are the same in Solo and a

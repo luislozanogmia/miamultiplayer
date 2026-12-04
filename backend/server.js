@@ -4243,6 +4243,7 @@ function publicHermesAuthState(entry) {
     verificationUrl: entry.verificationUrl || null,
     userCode: entry.userCode || null,
     startedAt: entry.startedAt || null,
+    attemptId: entry.provider === CLAUDE_SUBSCRIPTION_PROVIDER ? entry.attemptId || null : null,
     error: entry.state === 'error'
       ? `Could not complete ${HERMES_AUTH_PROVIDER_LABELS[entry.provider] || 'provider'} sign-in. Try again.`
       : null,
@@ -4435,6 +4436,9 @@ function startClaudeSubscriptionAuth(email) {
     timeout: null,
   };
   harnessAuthByUser.set(owner, entry);
+  // Short authorization links in newer Claude CLIs do not expose OAuth state.
+  // Bind UI submissions to this exact live CLI; that CLI owns PKCE/state checks.
+  entry.attemptId = crypto.randomUUID();
 
   const finish = (state, { terminate = false } = {}) => {
     if (entry.settled) return;
@@ -5360,16 +5364,31 @@ app.post('/api/settings/harness/auth/complete', requireGlobalSettingsAdmin, (req
   // Claude Code's pasted value is code#state. Bind both the manual paste and
   // desktop callback to this still-running CLI flow before writing to stdin.
   let expectedState = '';
-  try { expectedState = new URL(auth.verificationUrl).searchParams.get('state') || ''; } catch (_) {}
+  let opaqueAuthorization = false;
+  try {
+    const verification = new URL(auth.verificationUrl);
+    expectedState = verification.searchParams.get('state') || '';
+    opaqueAuthorization = verification.protocol === 'https:'
+      && ['claude.ai', 'claude.com'].includes(verification.hostname)
+      && ['/oauth/authorize', '/cai/oauth/authorize'].includes(verification.pathname)
+      && /^\?[A-Za-z0-9_-]{20,512}$/.test(verification.search);
+  } catch (_) {}
+  const attemptId = (req.body || {}).attemptId;
+  if ((attemptId !== undefined && attemptId !== auth.attemptId)
+    || (!expectedState && (!opaqueAuthorization || !auth.attemptId || attemptId !== auth.attemptId))) {
+    return res.status(409).json({ code: 'state_mismatch', error: 'This code form belongs to a different Claude sign-in attempt. Choose Start again to get a current sign-in link.' });
+  }
   const separator = code.indexOf('#');
   if (separator < 1 || separator !== code.lastIndexOf('#') || separator === code.length - 1) {
     return res.status(409).json({ code: 'incomplete_code', error: 'Paste the complete code from Claude, including the # and the text after it.' });
   }
-  if (!expectedState) {
+  if (!expectedState && !opaqueAuthorization) {
     return res.status(409).json({ code: 'no_active_flow', error: 'This Claude sign-in cannot accept a code. Choose Start again to get a new sign-in link.' });
   }
-  if (code.slice(separator + 1) !== expectedState
-    || (Object.prototype.hasOwnProperty.call(req.body || {}, 'state')
+  // Older URLs expose state, so check it here too. Short links intentionally
+  // hide it: only the bound CLI can validate their completion and PKCE verifier.
+  if ((expectedState && code.slice(separator + 1) !== expectedState)
+    || (expectedState && Object.prototype.hasOwnProperty.call(req.body || {}, 'state')
       && req.body.state !== expectedState)) {
     return res.status(409).json({ code: 'state_mismatch', error: 'This code belongs to a different Claude sign-in attempt. Use the code from the current link, or choose Start again.' });
   }
