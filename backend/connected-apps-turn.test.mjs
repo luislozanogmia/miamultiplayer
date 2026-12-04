@@ -53,19 +53,25 @@ test('Mia and bots select current capability profiles independently of wording a
   const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
   const begin = source.indexOf('  const googleProfileAuthorized =');
   const end = source.indexOf('  const googleWorkspaceWriteAuthorized', begin);
+  const { botProfileFor } = require('./hermes-bot-profile');
   for (const message of ['Triage my inbox', 'Do it', 'Read those messages', 'Clasifica mis correos']) {
     for (const enabled of [true, false]) {
+      // The owner's MCP apps come only with the owner's own turn (botMcpAppsFor).
+      for (const ownsApps of [true, false]) {
       const context = { message, connectionInventory: { googleToolsEnabled: enabled, revision: enabled ? 'new-grant' : 'disconnected' },
         googleWorkspaceConnected: enabled, googleToolRequested: false,
         googleAccountOwnerBinding: { connectorFor: () => enabled ? {} : null }, senderLabel: base.ownerEmail,
-        workspaceConnection: { connectionRevision: 'new-grant' },
-        MIAOS_AGENT_GOOGLE_HERMES_PROFILE: 'google-agent', MIAOS_AGENT_HERMES_PROFILE: 'ordinary-agent',
-        MIAOS_BOT_GOOGLE_HERMES_PROFILE: 'google-bot', MIAOS_BOT_HERMES_PROFILE: 'ordinary-bot' };
+        workspaceConnection: { connectionRevision: 'new-grant' }, isGatewayAgent: false, agent: { id: 'bot' },
+        botMcpAppsFor: () => ownsApps ? { available: true, apps: [{ name: 'Attio', ready: true }] } : { available: false, apps: [] },
+        botProfileFor,
+        MIAOS_AGENT_GOOGLE_HERMES_PROFILE: 'google-agent', MIAOS_AGENT_HERMES_PROFILE: 'ordinary-agent' };
       vm.runInNewContext(source.slice(begin, end) + '\nthis.result = { googleProfileAuthorized, googleGatewayProfile, googleGatewaySessionKey, googleBotProfile };', context);
       assert.equal(!!context.result.googleProfileAuthorized, enabled, message);
-      assert.equal(context.result.googleBotProfile, enabled ? 'google-bot' : 'ordinary-bot');
+      assert.equal(context.result.googleBotProfile, botProfileFor({ google: enabled, apps: ownsApps }));
+      assert.equal(/apps/.test(context.result.googleBotProfile), ownsApps);
       assert.equal(context.result.googleGatewayProfile, enabled ? 'google-agent' : 'ordinary-agent');
       assert.match(context.result.googleGatewaySessionKey, enabled ? /new-grant/ : /disconnected/);
+      }
     }
   }
 });
@@ -130,7 +136,7 @@ test('busy Mia refreshes each follow-up and queues changed connections instead o
   const messages = [], completed = [];
   const ctx = {
     crypto, GATEWAY_AGENT_ID: 'gateway', MID_RUN_MESSAGE_RULE: 'Answer it now.', nativeSlashCommand: () => false,
-    nativeEventText: event => event.text, cancelNativeDispatchForInactiveUser: () => false,
+    nativeEventText: event => event.text, nativeMidRunFilesNote: async () => '', cancelNativeDispatchForInactiveUser: () => false,
     googleWorkspaceAgentContextForOwner: async owner => { checks++; assert.equal(owner, base.ownerEmail); return { status: {} }; },
     connectedAppsForTurn: () => ({ revision, note: 'Current connections ' + revision }),
     steerHermesGatewaySession: async (id, message) => { messages.push({ id, message }); return { status: 'queued' }; },
@@ -142,7 +148,7 @@ test('busy Mia refreshes each follow-up and queues changed connections instead o
     },
   };
   vm.createContext(ctx); vm.runInContext(fn, ctx);
-  const dispatch = { id: 'followup', companyId: 'company', conversationId: 'chat', eventId: 'event' };
+  const dispatch = { id: 'followup', targetType: 'gateway', companyId: 'company', conversationId: 'chat', eventId: 'event' };
   const active = { sessionId: 'live', capabilityRevision: revision };
   assert.equal(await ctx.trySteerNativeConversationDispatch(dispatch, active), true);
   assert.equal(checks, 1);
@@ -160,16 +166,18 @@ test('a message sent while a bot works in its own chat reaches the running turn 
   const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
   const schedule = source.slice(source.indexOf('function scheduleNativeConversationDispatch('), source.indexOf('const nativeConversationDispatch = {'));
   assert.match(schedule, /const activeGateway = nativeActiveGatewaySessions\.get\(key\) \|\| null;/, 'not only Mia');
-  assert.match(source, /activeBotRecord = \{ dispatchId: dispatch\.id, sessionId: session\.sessionId, capabilityRevision: connectionInventory\.revision, agentId: agent\.id \};/);
+  assert.match(source, /activeBotRecord = \{ dispatchId: dispatch\.id, sessionId: session\.sessionId, capabilityRevision: connectionInventory\.revision, agentId: agent\.id, agentName: agent\.name \};/);
 
   const start = source.indexOf('function postMidRunAnswer(');
-  const posted = [];
+  const posted = [], settled = [];
   const ctx = {
     redactHermesChatDetail: (text) => String(text || ''),
     stripAgentActionBlocks: (text) => text,
     cleanBotReplyText: (_name, text) => ({ text: String(text).trim() }),
     nativeReplyParentEventId: () => null,
     createNativeDispatchReplyEvent: (dispatch, _trigger, input) => { posted.push({ dispatchId: dispatch.id, ...input }); },
+    nativeDispatchWasStopped: () => false,
+    settleNativeFollowUp: (pending, outcome) => { settled.push([pending.dispatch.id, outcome.answered]); },
   };
   vm.createContext(ctx);
   vm.runInContext(source.slice(start, source.indexOf('\n}\n', start) + 3), ctx);
@@ -186,6 +194,103 @@ test('a message sent while a bot works in its own chat reaches the running turn 
   assert.equal(posted[0].dispatchId, 'question', 'its own dispatch, so the run keeps its working row');
   assert.equal(posted[0].type, 'bot_message');
   assert.equal(posted[0].content.text, 'I can compare reach by topic.');
+  assert.deepEqual(settled, [['question', true]], 'the answered message stops showing as working');
+});
+
+// The follow-up helpers of server.js, run against a small stand-in store.
+function followUpHarness() {
+  const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const start = source.indexOf('function postNativeFollowUpWorking(');
+  const end = source.indexOf('async function trySteerNativeConversationDispatch(', start);
+  const log = { posted: [], removed: [], completed: [] };
+  const ctx = {
+    Map, Set, Promise, setTimeout, clearTimeout, String,
+    stopped: false,
+    humanTaskStatus: () => 'Working',
+    nativeReplyParentEventId: () => null,
+    createNativeDispatchReplyEvent: (dispatch, _trigger, input) => { log.posted.push({ dispatchId: dispatch.id, ...input }); },
+    removeNativeDispatchEvent: (dispatch, key) => { log.removed.push(key); },
+    nativeConversationRepository: { completeDispatch: ({ id, claimToken }) => { log.completed.push([id, claimToken]); } },
+  };
+  ctx.nativeDispatchWasStopped = () => ctx.stopped;
+  vm.createContext(ctx);
+  vm.runInContext(`${source.slice(start, end)}
+this.working = postNativeFollowUpWorking; this.settle = settleNativeFollowUp; this.runEnd = settleNativeFollowUpAtRunEnd;`, ctx);
+  return { ctx, log };
+}
+
+test('a message sent mid-run shows its own working line and stays open until answered', async () => {
+  const { ctx, log } = followUpHarness();
+  const pending = { dispatch: { id: 'follow', companyId: 'c', targetType: 'bot' }, trigger: { id: 'e' }, claimToken: 'token' };
+  ctx.working(pending, 'Compiler');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(log.posted[0].clientIdempotencyKey, 'native-dispatch-progress-follow');
+  assert.equal(log.posted[0].metadata.status, 'working');
+  assert.equal(log.posted[0].metadata.dispatchId, 'follow');
+  assert.deepEqual(log.completed, [], 'still open: nothing has answered it');
+
+  ctx.settle(pending, { answered: true });
+  ctx.settle(pending, { answered: false });
+  assert.deepEqual(log.completed, [['follow', 'token']], 'closed once');
+  assert.deepEqual(log.removed, [], 'its reply replaces the working line');
+});
+
+// Hermes drops what the run was doing and answers the new message, so the
+// run's own reply is the answer: the message's working line must not outlive it.
+test('a run that ends closes a mid-run message with it, and a stop stands', async () => {
+  const { ctx, log } = followUpHarness();
+  const pending = { dispatch: { id: 'follow', companyId: 'c', targetType: 'bot' }, trigger: { id: 'e' }, claimToken: 'token' };
+  const active = { sessionId: 'run', midRunMessage: pending };
+  ctx.runEnd(active);
+  assert.equal(active.midRunMessage, null);
+  assert.deepEqual(log.removed, ['native-dispatch-progress-follow'], 'no working line is left behind');
+  assert.deepEqual(log.completed, [['follow', 'token']], 'its turn closes with the run');
+  ctx.runEnd(active);
+  assert.deepEqual(log.completed.length, 1, 'closed once');
+
+  // Stopped by the person: the working line goes, and the stop stands.
+  const stopped = harnessStopped();
+  assert.deepEqual(stopped.removed, ['native-dispatch-progress-late']);
+  assert.deepEqual(stopped.completed, []);
+});
+function harnessStopped() {
+  const { ctx, log } = followUpHarness();
+  ctx.stopped = true;
+  ctx.runEnd({ sessionId: 'run', midRunMessage: { dispatch: { id: 'late', companyId: 'c', targetType: 'bot' }, trigger: {}, claimToken: 't' } });
+  return log;
+}
+
+test('a person\'s mid-run message stays claimed instead of being closed at once', async () => {
+  const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const start = source.indexOf('async function trySteerNativeConversationDispatch(');
+  const fn = source.slice(start, source.indexOf('\n}\n', start) + 3);
+  const completed = [], working = [];
+  const ctx = {
+    crypto, GATEWAY_AGENT_ID: 'gateway', MID_RUN_MESSAGE_RULE: 'Answer it now.', MID_RUN_APP_NOTE_RULE: 'No reply needed.',
+    nativeSlashCommand: () => false, nativeEventText: event => event.text, nativeMidRunFilesNote: async () => '', cancelNativeDispatchForInactiveUser: () => false,
+    googleWorkspaceAgentContextForOwner: async () => ({ status: {} }),
+    connectedAppsForTurn: () => ({ revision: 'r', note: 'Current connections' }),
+    steerHermesGatewaySession: async () => ({ status: 'queued' }),
+    postNativeFollowUpWorking: (pending, name) => { working.push([pending.dispatch.id, name]); },
+    nativeConversationRepository: {
+      getEvent: () => ({ senderType: 'user', senderId: base.ownerEmail, type: 'message', text: 'and the totals?' }),
+      getConversation: () => ({ id: 'chat', companyId: 'company', type: 'agent' }),
+      claimDispatch: () => ({ idempotent: false, dispatch: {} }),
+      completeDispatch: ({ id }) => { completed.push(id); },
+    },
+  };
+  vm.createContext(ctx); vm.runInContext(fn, ctx);
+  const active = { sessionId: 'live', capabilityRevision: 'r', agentName: 'Compiler' };
+  const dispatch = (id) => ({ id, targetType: 'bot', companyId: 'company', conversationId: 'chat', eventId: 'e' });
+  assert.equal(await ctx.trySteerNativeConversationDispatch(dispatch('first'), active), true);
+  assert.equal(active.midRunMessage.dispatch.id, 'first');
+  assert.ok(active.midRunMessage.claimToken);
+  assert.deepEqual(working, [['first', 'Compiler']]);
+  assert.deepEqual(completed, [], 'open until it has its reply');
+
+  assert.equal(await ctx.trySteerNativeConversationDispatch(dispatch('second'), active), true);
+  assert.equal(active.midRunMessage.dispatch.id, 'first', 'one answer covers both');
+  assert.deepEqual(completed, ['second']);
 });
 
 test('a tool started before a mid-run answer is asked once to yield', async () => {
@@ -264,4 +369,87 @@ test('a message sent while the first turn is still starting waits, then reaches 
 
   await ctx.schedule({ id: 'idle' });
   assert.deepEqual(queued, ['orphan', 'idle'], 'an idle chat runs the message right away');
+});
+
+test("an app's note joins a busy Mia's turn as the app's words, with no reply asked for", async () => {
+  const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const start = source.indexOf('async function trySteerNativeConversationDispatch(');
+  const fn = source.slice(start, source.indexOf('\n}\n', start) + 3);
+  const messages = [];
+  const note = 'Note from the Mia app, not typed by the person: they accepted your card.';
+  const ctx = {
+    crypto, GATEWAY_AGENT_ID: 'gateway', MID_RUN_MESSAGE_RULE: 'Answer it now.', MID_RUN_APP_NOTE_RULE: 'No reply needed.',
+    nativeSlashCommand: () => false, nativeEventText: event => event.text, nativeMidRunFilesNote: async () => '', cancelNativeDispatchForInactiveUser: () => false,
+    googleWorkspaceAgentContextForOwner: async () => ({ status: {} }),
+    connectedAppsForTurn: () => ({ revision: 'r', note: 'Current connections' }),
+    steerHermesGatewaySession: async (id, message) => { messages.push(message); return { status: 'queued' }; },
+    nativeConversationRepository: {
+      getEvent: () => ({ senderType: 'user', senderId: base.ownerEmail, type: 'system', text: note }),
+      getConversation: () => ({ id: 'chat', companyId: 'company', type: 'agent' }),
+      claimDispatch: () => ({ idempotent: false, dispatch: {} }),
+      completeDispatch: () => {},
+    },
+  };
+  vm.createContext(ctx); vm.runInContext(fn, ctx);
+  const active = { sessionId: 'live', capabilityRevision: 'r' };
+  assert.equal(await ctx.trySteerNativeConversationDispatch({ id: 'd', targetType: 'gateway', companyId: 'company', conversationId: 'chat', eventId: 'e' }, active), true);
+  assert.equal(messages[0], `Current connections\n\n${note}\n\nNo reply needed.`);
+  assert.doesNotMatch(messages[0], /User:|Answer it now/);
+  assert.equal(active.midRunMessage, undefined, 'no separate answer is waited for');
+  assert.match(source, /const MID_RUN_APP_NOTE_RULE = 'The Mia app sent this note while you are working; the person did not type it\./);
+});
+
+test("an app's system line reads in Mia's transcript without the person's name", () => {
+  const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const start = source.indexOf('function nativePromptLine(');
+  const fn = source.slice(start, source.indexOf('\n}\n', start) + 3);
+  const ctx = {
+    turnFiles: { attachedLabel: () => '' }, nativeEventAttachments: () => [], nativeEventText: event => event.text,
+    senderDisplayName: () => 'Owner', db: {}, conn: null,
+  };
+  vm.createContext(ctx); vm.runInContext(fn, ctx);
+  assert.equal(ctx.nativePromptLine({ senderType: 'user', type: 'system', text: 'Note from the Mia app: done.' }), 'Note from the Mia app: done.');
+  assert.equal(ctx.nativePromptLine({ senderType: 'user', type: 'message', text: 'hello' }), 'Owner: hello');
+});
+
+test('a picture sent mid-run reaches the running turn by path, with word to open it', async () => {
+  const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const slice = (name) => { const at = source.indexOf(name); return source.slice(at, source.indexOf('\n}\n', at) + 3); };
+  const rule = source.match(/const MID_RUN_IMAGE_RULE = '[^']+';/)[0];
+  const steered = [], staged = [];
+  const shot = { id: 'att_1', filename: 'Screenshot 1.png', mimeType: 'image/png' };
+  let event = { senderType: 'user', senderId: base.ownerEmail, type: 'message', text: '', attachments: [shot] };
+  const ctx = {
+    crypto, GATEWAY_AGENT_ID: 'gateway', MID_RUN_MESSAGE_RULE: 'Answer it now.', MID_RUN_APP_NOTE_RULE: 'No reply needed.',
+    nativeSlashCommand: () => false, nativeEventText: (e) => e.text, cancelNativeDispatchForInactiveUser: () => false,
+    nativeEventAttachments: (e) => e.attachments || [],
+    turnFiles: { attachedLabel: (names) => names.length ? `(attached: ${names.join(', ')})` : '' },
+    nativeTurnFiles: async (_dispatch, trigger) => {
+      staged.push(trigger.attachments.length);
+      return { note: 'This message came with these files:\n- Screenshot_1.png (image/png): /data/for-bots/att_1/Screenshot_1.png', imagePaths: ['/data/for-bots/att_1/Screenshot_1.png'] };
+    },
+    googleWorkspaceAgentContextForOwner: async () => ({ status: {} }),
+    connectedAppsForTurn: () => ({ revision: 'r', note: 'Current connections' }),
+    steerHermesGatewaySession: async (_id, text) => { steered.push(text); return { status: 'queued' }; },
+    postNativeFollowUpWorking: () => {},
+    nativeConversationRepository: {
+      getEvent: () => event,
+      getConversation: () => ({ id: 'chat', companyId: 'company', type: 'agent' }),
+      claimDispatch: () => ({ idempotent: false, dispatch: {} }),
+      completeDispatch: () => {},
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${rule}\n${slice('async function nativeMidRunFilesNote(')}\n${slice('async function trySteerNativeConversationDispatch(')}`, ctx);
+  const dispatch = { id: 'shot', targetType: 'bot', companyId: 'company', conversationId: 'chat', eventId: 'e' };
+
+  assert.equal(await ctx.trySteerNativeConversationDispatch(dispatch, { sessionId: 'live', capabilityRevision: 'r' }), true, 'a picture alone is steered, not held to the end');
+  assert.match(steered[0], /User: \(attached: Screenshot 1\.png\)/);
+  assert.match(steered[0], /\/data\/for-bots\/att_1\/Screenshot_1\.png/);
+  assert.match(steered[0], /open each image above with vision_analyze/);
+
+  event = { senderType: 'user', senderId: base.ownerEmail, type: 'message', text: 'no files here' };
+  assert.equal(await ctx.trySteerNativeConversationDispatch({ ...dispatch, id: 'words' }, { sessionId: 'live', capabilityRevision: 'r' }), true);
+  assert.doesNotMatch(steered[1], /vision_analyze|for-bots/, 'words alone stay words');
+  assert.deepEqual(staged, [1], 'files are staged only when a message has them');
 });

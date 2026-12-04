@@ -28,11 +28,10 @@ test('the header holds the views; managing bots sits on the Bots section', async
 
 test('each creation and utility action has one control, all routed through runToolsAction', async () => {
   const [html, source] = await Promise.all([readFile(htmlUrl, 'utf8'), readFile(appUrl, 'utf8')]);
-  for (const action of ['new-chat', 'new-bot', 'new-agent', 'bot-store', 'automations', 'artifacts', 'connected-apps', 'web-browser']) {
+  for (const action of ['new-chat', 'new-bot', 'bot-store', 'automations', 'artifacts', 'connected-apps', 'web-browser']) {
     assert.equal((html.match(new RegExp(`data-tools-action="${action}"`, 'g')) || []).length, 1, `${action} appears once`);
   }
-  assert.match(html, /data-tools-action="new-agent"><span/, 'New agent is an enabled control');
-  assert.match(source, /function runToolsAction\(action\)\{[\s\S]*action === 'new-chat'\) openDmCompose\(\)[\s\S]*action === 'new-bot'\) startAgentSetupChat\(\)[\s\S]*action === 'new-agent'\)\{ if\(window\.miaPrivateAgents\) window\.miaPrivateAgents\.create\(\); \}[\s\S]*action === 'new-channel'\) openNewChannelFlow\(\)[\s\S]*action === 'connected-apps'\) openPluginPane\(\)/);
+  assert.match(source, /function runToolsAction\(action\)\{[\s\S]*action === 'new-chat'\) openDmCompose\(\)[\s\S]*action === 'new-bot'\) startAgentSetupChat\(\)[\s\S]*action === 'new-channel'\) openNewChannelFlow\(\)[\s\S]*action === 'connected-apps'\) openPluginPane\(\)/);
   assert.match(source, /\['New direct message', openChatDmAddPopover\], \['New channel', openNewChannelFlow\]/, 'outside teams New channel is on the conversations +');
   assert.match(source, /function openHarnessAgentSetup\(\)[\s\S]*loadHarnessSettings\(false\)[\s\S]*openHarnessOnboarding\(settings\)/);
 });
@@ -40,7 +39,7 @@ test('each creation and utility action has one control, all routed through runTo
 test('every action control uses one canonical Lucide icon system', async () => {
   const html = await readFile(htmlUrl, 'utf8');
   const controls = [...html.matchAll(/<button[^>]*data-tools-action="[^"]+"[\s\S]*?<\/button>/g)].map((m) => m[0]).filter((b) => !b.includes('chat-dm-add-btn'));
-  assert.equal(controls.length, 9, 'rail, view, New chat and New agent controls');
+  assert.equal(controls.length, 8, 'rail, view and New chat controls');
   for (const control of controls) {
     assert.match(control, /data-icon-set="lucide"/);
     assert.doesNotMatch(control, /<img|data-mia-mark|stroke-width=/, 'legacy and one-off icon treatments are removed');
@@ -125,11 +124,11 @@ test('embedded browser hides its idle footer and preserves meaningful PR46 statu
   assert.match(nativeBrowser, /function syncNativeTheme\(\) \{[\s\S]*render\(state\);[\s\S]*dark: developerModeEnabled\(\)/);
 });
 
-test('chat web links open in the embedded Mia browser', async () => {
+test('chat web links open in a new tab of the embedded Mia browser', async () => {
   const source = await readFile(appUrl, 'utf8');
   assert.match(source, /<a href="' \+ esc\(url\) \+ '" data-chat-web-link>/);
   assert.doesNotMatch(source, /<a href="' \+ esc\(url\) \+ '" target="_blank"/);
-  assert.match(source, /function openInsideMia\(event\)[\s\S]*event\.preventDefault\(\)[\s\S]*var href = link\.href;[\s\S]*openWebBrowserTool\(\)[\s\S]*localBrowserNavigate\(href\)/);
+  assert.match(source, /function openInsideMia\(event\)[\s\S]*event\.preventDefault\(\)[\s\S]*var href = link\.href;[\s\S]*openWebBrowserTool\(\)[\s\S]*localBrowserOpenInNewTab\(href\)/);
   assert.match(source, /el\('#chatThread'\)[\s\S]*addEventListener\('click', openInsideMia\)/);
   assert.match(source, /el\('#ctpBody'\)[\s\S]*addEventListener\('click', openInsideMia\)/);
 });
@@ -154,7 +153,8 @@ test('automation panel renders durable bot schedules separately from running wor
   assert.match(source, /function automationScheduleText\(automation\)[\s\S]*automation\.frequency === 'interval'[\s\S]*Every /);
   assert.match(source, /function automationBotsForPanel\(isMia, agent\)[\s\S]*entries\.push\(\{bot:bot, automation:automation\}\)/);
   assert.match(source, /automationRuns:\s*\[\],\s*\/\/ active Hermes cron sessions only/);
-  assert.match(source, /function loadActiveAutomationRuns\(\)[\s\S]*api\('\/api\/automations\/active'\)/);
+  assert.match(source, /function loadActiveAutomationRuns\(\)[\s\S]*api\('\/api\/automations\/active\?workspace=' \+ encodeURIComponent\(localChatWorkspaceKey\(\)\) \+ team\)/);
+  assert.match(source, /var team = hubWorkspace\(\) \? '&team=' \+ encodeURIComponent\(activeWorkspaceKey\) : '';/, 'a company screen asks for that company\'s automations');
   assert.match(source, /function loadActiveAutomationRuns\(\)[\s\S]*if\(changed\)\{[\s\S]*renderChatSidebar\(\)/);
   assert.match(source, /function activeAutomationRunsForPanel\(isMia, agent\)[\s\S]*chatWs\.automationRuns/);
   const paneStart = source.indexOf('function renderChatInfoPane(){');
@@ -346,9 +346,9 @@ test('normal assistant info moves Automations up while browser collaboration int
 test('active automation API is sourced from Hermes cron sessions and workspace scoped', async () => {
   const server = await readFile(serverUrl, 'utf8');
   assert.match(server, /app\.get\('\/api\/automations\/active', requireAuth/);
-  assert.match(server, /cronSync\.listActiveBotCronRuns\(conn\)/);
-  assert.match(server, /botVisibleInWorkspace\(run\.bot, req\)/);
-  assert.match(server, /const conversation = nativeBotConversation\(run\.bot\)/);
+  assert.match(server, /cronSync\.listActiveBotCronRuns\(conn, \{ includePaused: true \}\)/);
+  assert.match(server, /automationVisibleHere\(run\.bot, run\.automation, req\)/, 'a run shows only in the workspace its automation belongs to');
+  assert.match(server, /const conversation = automationChatNow\(run\.bot, run\.automation\)/, 'a run points at the chat its automation posts to');
   assert.match(server, /conversationId: conversation \? conversation\.id : null/);
   assert.match(server, /reconcileNativeBotConversations\(\)[\s\S]*\.then\(\(\) => cronSync\.reconcileBotCrons\(conn, \{[\s\S]*globalInstructionsForBot/);
 });
@@ -361,7 +361,7 @@ test('draft bots remain visible and inactive without scheduling work', async () 
   ]);
   assert.match(source, /var BENCH_COLUMNS = \[[\s\S]*key:'draft'/);
   assert.match(source, /stateMap = \{draft:'draft'/);
-  assert.match(source, /return status !== 'paused'/);
+  assert.match(source, /if\(status === 'paused' \|\| seen\[agent\.id\]\) return false;/, 'only paused bots (and repeats) leave the list');
   assert.match(source, /Draft — finish setup to activate/);
   assert.match(server, /\['draft', 'running', 'watch'\]\.indexOf\(body\.status\)/);
   assert.match(server, /if \(record\.status === 'paused'\)\s*\{/);
@@ -591,7 +591,7 @@ test('no keyword rule starts bot creation; every message reaches Mia', async () 
 
 test('Mia\'s chat clarifies, drafts, and creates a bot with the shared review card', async () => {
   const source = await readFile(appUrl, 'utf8');
-  assert.match(source, /function syncMiaBotSetupRequest\(roomId, state\)[\s\S]*requestMiaBotDraft\(roomId, state\.botDraft\)/);
+  assert.match(source, /function syncMiaBotSetupRequest\(roomId, state\)[\s\S]*openMiaBotDraft\(roomId, message\.nativeEvent\)[\s\S]*requestMiaBotDraft\(roomId, flow\)/);
   assert.match(source, /flow\.phase = 'created';\s*answerMiaBotSetupRequest\(roomId, flow, 'accepted'/);
   assert.match(source, /Review the draft\. Edit any field, then accept it\./);
   assert.match(source, /confirmLabel: 'Accept',[\s\S]*hideLater: true/);
@@ -938,6 +938,7 @@ test('Drive chips and attachment cards open in the embedded Mia browser on deskt
   assert.match(source, /class="chat-drive-file" href="' \+ esc\(file\.url\) \+ '" target="_blank" rel="noopener noreferrer" data-chat-open-in-mia>/);
   assert.match(source, /a\[data-chat-web-link\], a\[data-chat-open-in-mia\]/);
   assert.match(source, /hasAttribute\('data-chat-open-in-mia'\) && !window\.miaNativeBrowser\) return;/);
+  assert.match(source, /var href = link\.href;\s*openWebBrowserTool\(\);\s*localBrowserOpenInNewTab\(href\);/);
   // Attachment cards: thumbnail, name and Preview share one attribute; Download stays.
   const cardStart = source.indexOf('function chatArtifactCardHtml(');
   const cardEnd = source.indexOf('function openAttachmentInMiaBrowser(', cardStart);
@@ -945,12 +946,16 @@ test('Drive chips and attachment cards open in the embedded Mia browser on deskt
   assert.match(card, /chat-msg-media"' \+ openAttrs/);
   assert.match(card, /chat-artifact-name"' \+ openAttrs/);
   assert.match(card, /class="chat-artifact-download" href="' \+ mediaUrl/);
-  // The shell authorizes the URL first, then the normal browser path navigates.
+  // The shell authorizes the URL first, then it opens in a tab of its own,
+  // never in the tab in front, which may be a bot's working tab.
   const openStart = source.indexOf('function openAttachmentInMiaBrowser(');
   const openEnd = source.indexOf('function wireChatArtifactPreviews(', openStart);
   const open = source.slice(openStart, openEnd);
   assert.match(open, /miaDesktop\.browser\.prepareAttachment\(url\)/);
-  assert.match(open, /openWebBrowserTool\(\);\s*localBrowserNavigate\(result\.url\)/);
+  assert.match(open, /openWebBrowserTool\(\);\s*localBrowserOpenInNewTab\(result\.url\)/);
+  assert.doesNotMatch(open, /localBrowserNavigate\(/);
+  const helper = source.slice(source.indexOf('function localBrowserOpenInNewTab('), source.indexOf('function closeLocalBrowser('));
+  assert.match(helper, /window\.miaNativeBrowser\.openTab\(target\)/);
   assert.doesNotMatch(open, /window\.open|location\.href|file:/);
   const wire = source.slice(openEnd, source.indexOf('// opts.inThread:', openEnd));
   assert.match(wire, /prepareAttachment === 'function' && window\.miaNativeBrowser\)\{\s*openAttachmentInMiaBrowser\(url\)/);
@@ -979,6 +984,10 @@ test('the address bar hands local files to the browser instead of refusing them'
   assert.equal(normalize('file:///Users/me/Documents/mia/calculator.html', 'google'), 'file:///Users/me/Documents/mia/calculator.html');
   assert.equal(normalize('/Users/me/Documents/mia/dummy.pdf', 'google'), '/Users/me/Documents/mia/dummy.pdf');
   assert.equal(normalize('example.com', 'google'), 'https://example.com/');
+  // An app's address is left for the browser to find; anything else with a colon is still judged as before.
+  assert.equal(normalize('app:Sales Dashboard', 'google'), 'app:Sales Dashboard');
+  assert.equal(normalize('app:sales-dashboard', 'google'), 'app:sales-dashboard');
+  assert.throws(() => normalize('app://sales', 'google'), /Only web addresses/);
   assert.throws(() => normalize('javascript://x', 'google'), /Only web addresses/);
 });
 

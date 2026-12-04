@@ -6,7 +6,11 @@
 // A yes unlocks the call the gate saw, whatever the model says about it, and
 // only the signed-in requester can answer, so the model cannot talk its way
 // past this. The one line on the card is the model's own words. Scheduled runs
-// have nobody to ask; they follow the prompt rule and the owner's automation.
+// have nobody to ask, so there a blocked action is skipped and reported as a
+// "needs you" step, and the run carries on without waiting. A scheduled run
+// follows its owner's setting: with ask-before-do off it is not gated at all,
+// and with it on the run asks on a card in the bot's own chat and waits there
+// like a chat turn; only a run with no such chat falls back to "needs you".
 
 const http = require('node:http');
 const crypto = require('node:crypto');
@@ -22,6 +26,19 @@ function blockedMessage(summary, requestId) {
     + 'Do not ask in text first and do not reach the same result another way.';
 }
 
+function scheduledRunMessage(summary) {
+  return `BLOCKED by ask-before-do, nothing ran: ${summary}. Nobody is watching this scheduled run, so nothing can be approved and nothing waits. `
+    + 'Do not try it another way. Call report_step with state "needs_you" and exactly what you wanted to do, '
+    + 'then carry on with the steps that do not depend on it, and list it in your final report.';
+}
+
+// A copy of a bot (see bot-copy-turns.js) only reads, researches and drafts, with
+// ask-before-do on or off. The one copy its bot marked writer asks like the bot.
+function copyMessage(summary) {
+  return `BLOCKED, nothing ran: ${summary}. A copy does not do this. Do not try it another way. `
+    + 'Carry on with the rest of your part and say in your summary exactly what is still needed, so the bot can do it.';
+}
+
 function noUserMessage(summary) {
   return `BLOCKED by ask-before-do, nothing ran: ${summary}. Nobody can approve this here. Report it as waiting for the user.`;
 }
@@ -33,6 +50,8 @@ function actionLine(summary) {
   const raw = String(summary || 'this action');
   const browser = /^(?:Click |Close browser tab |Run page script |Browser )/.test(raw);
   if (!browser) {
+    const folder = /^Use your files in ~\/[^\s/\\]{1,80} \(for the rest of this chat\)$/.exec(raw)?.[0];
+    if (folder) return folder;
     const category = /^(Send a message|Run code|Run a script|Run saved browser steps|Click)/.exec(raw)?.[1];
     if (category === 'Run code') return 'Run code that can change or delete files';
     if (category) return category;
@@ -54,7 +73,7 @@ function plainName(value) {
   if (['.', './'].includes(text)) return 'this folder';
   if (['~', '~/', '$HOME'].includes(text)) return 'your home folder';
   if (!text || SECRETISH.test(text) || text.length > 80) return '';
-  return text.replace(/\/+$/, '').split('/').pop() || text;
+  return text.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || text;
 }
 function listOf(names) {
   const named = names.map(plainName).filter(Boolean);
@@ -62,6 +81,18 @@ function listOf(names) {
   if (named.length === 1) return named[0];
   if (named.length <= 3) return `${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}`;
   return `${named.slice(0, 2).join(', ')} and ${named.length - 2} more`;
+}
+// The files a delete names, as the card's Details list shows them: the home
+// folder as ~, nothing that looks like a key, at most MAX_ITEMS.
+const MAX_ITEMS = 200;
+function shownItems(items) {
+  const shown = [];
+  for (const item of Array.isArray(items) ? items.slice(0, MAX_ITEMS) : []) {
+    const text = String(item || '').replace(/^['"]|['"]$/g, '').trim()
+      .replace(/^(?:\/home\/[^/\s]+|\/Users\/[^/\s]+|(?:\/mnt|\/cygdrive)?\/[A-Za-z]\/Users\/[^/\s]+|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s]+)(?=$|[\\/])/i, '~');
+    if (text && text.length <= 300 && !SECRETISH.test(text) && !shown.includes(text)) shown.push(text);
+  }
+  return shown;
 }
 function hostOf(text) {
   const url = /https?:\/\/[^\s'"]+/i.exec(text);
@@ -158,17 +189,23 @@ function describeSegment(segment) {
   return tool ? `Run the command ${plainName(tool) || 'shown'}` : 'Do this action';
 }
 
-function approvalCard(summary, chatOutput, whatHappens, repeatable = false) {
-  const line = actionLine(summary) + (repeatable ? ', and keep editing it in this reply' : '');
+// items: the files a delete names. The line names them, and past three the
+// card's Details button lists every one.
+function approvalCard(summary, chatOutput, whatHappens, repeatable = false, items = []) {
+  const shown = shownItems(items);
+  const named = shown.length ? listOf(shown) : '';
+  const base = actionLine(summary);
+  const line = (named && !/^Move /.test(base) ? `Delete ${named}` : base) + (repeatable ? ', and keep editing it in this reply' : '');
   const text = `Do you approve?\n\n${line}`;
-  if (chatOutput !== 'verbose') return { text, line };
+  const list = shown.length > 3 ? { items: shown } : {};
+  if (chatOutput !== 'verbose') return { text, line, ...list };
   // The raw gate summary can contain command arguments, connector data, or a
   // credential-bearing URL. It is authority for the exact-call gate, not chat
   // or event metadata. Verbose mode explains the scope without persisting it.
   const detail = repeatable
     ? 'This approval covers that action and further edits to the same document in this reply.'
     : 'This approval covers this action once in this reply.';
-  return { text: `${text}\n\n${detail}`, line, summary: line };
+  return { text: `${text}\n\n${detail}`, line, summary: line, ...list };
 }
 
 const ANSWERS = {
@@ -177,11 +214,39 @@ const ANSWERS = {
   expired: 'The user did not answer, so nothing ran. Tell them what is waiting. They can ask for it again.',
 };
 
-function createGateState({ answerWindowMs = ANSWER_WINDOW_MS } = {}) {
+// scheduledRun(sessionId) -> null when the session is not a live scheduled run,
+// else { scope, enabled, requester, conversationId, present }. present is
+// absent when the run has no chat that can show a card.
+function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = null } = {}) {
   const scopes = new Map();
   const sessions = new Map();
   const requests = new Map();
   const open = new Map();
+  // Folders of the person's own files they let Mia use, per chat. A yes lasts
+  // for that chat until Mia restarts; turning ask-before-do off needs none.
+  const folderGrants = new Map();
+  const MAX_FOLDER_GRANT_CHATS = 500;
+
+  function folderGranted(state, folder) {
+    const granted = folderGrants.get(String(state.conversationId || state.scope || ''));
+    return !!(folder && granted && granted.has(folder));
+  }
+  function grantFolder(state, folder) {
+    if (!folder) return;
+    const chat = String(state.conversationId || state.scope || '');
+    if (!folderGrants.has(chat) && folderGrants.size >= MAX_FOLDER_GRANT_CHATS) folderGrants.delete(folderGrants.keys().next().value);
+    if (!folderGrants.has(chat)) folderGrants.set(chat, new Set());
+    folderGrants.get(chat).add(folder);
+  }
+  const copies = new Map(); // a copy's session -> { scope, writer }
+
+  function forget(id) {
+    sessions.delete(id);
+    copies.delete(id);
+  }
+  function trim() {
+    while (sessions.size > MAX_SESSIONS) forget(sessions.keys().next().value);
+  }
 
   function dropRequests(state) {
     for (const request of state.blocked.values()) requests.delete(request.id);
@@ -194,11 +259,11 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS } = {}) {
     approval.finish(status);
   }
 
-  async function showApproval(state, summary, whatHappens = '', repeatable = false) {
+  async function showApproval(state, summary, whatHappens = '', repeatable = false, items = []) {
     const id = crypto.randomUUID();
     const epoch = state.epoch;
     let record;
-    try { record = await state.present({ id, summary, whatHappens, repeatable, requester: state.requester }); }
+    try { record = await state.present({ id, summary, whatHappens, repeatable, items, requester: state.requester }); }
     catch (_) { return 'declined'; }
     if (state.epoch !== epoch || scopes.get(state.scope) !== state) {
       await record('declined');
@@ -213,9 +278,7 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS } = {}) {
     return status;
   }
 
-  return {
-    // Called once per user turn, before the turn is submitted.
-    bindTurn(session, { scope, conversationId, enabled, requester, present }) {
+  function bind(session, { scope, conversationId, enabled, requester, present }) {
       const state = scopes.get(scope) || { blocked: new Map(), unlocked: new Set(), repeatable: new Set() };
       for (const approval of [...open.values()]) if (approval.scope === scope) settle(approval, 'declined');
       dropRequests(state);
@@ -223,40 +286,97 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS } = {}) {
       state.repeatable = new Set();
       Object.assign(state, { scope, epoch: (state.epoch || 0) + 1, conversationId, enabled: enabled !== false, requester, present });
       scopes.set(scope, state);
-      for (const [id, assigned] of sessions) if (assigned === scope) sessions.delete(id);
+      for (const [id, assigned] of sessions) if (assigned === scope) forget(id);
       for (const id of [session.sessionId, session.storedSessionId]) {
         if (typeof id !== 'string' || !id) continue;
-        sessions.delete(id);
+        forget(id);
         sessions.set(id, scope);
       }
-      while (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
+      trim();
+  }
+
+  // A scheduled run binds once, on its first gated call, and keeps that scope
+  // (and any yes given in it) for the rest of the run. The setting is read on
+  // every call, so turning ask-before-do off mid-run applies at once.
+  // -> { allow: true } | { allow: false, message } | null (not a scheduled run)
+  async function decideScheduled(id, what) {
+    let run = null;
+    try { run = scheduledRun ? await scheduledRun(id) : null; } catch (_) { run = null; }
+    if (!run || !run.scope) return id.startsWith('cron_') ? { allow: false, message: scheduledRunMessage(what) } : null;
+    if (run.enabled === false) return { allow: true };
+    if (typeof run.present !== 'function') return { allow: false, message: scheduledRunMessage(what) };
+    const state = scopes.get(run.scope);
+    if (!state) {
+      bind({ sessionId: id }, run);
+    } else if (sessions.get(id) !== run.scope) {
+      forget(id);
+      sessions.set(id, run.scope);
+      trim();
+    }
+    if (state) state.enabled = true;
+    return null;
+  }
+
+  return {
+    // Called once per user turn, before the turn is submitted.
+    bindTurn: bind,
+    // Ties a copy's session to its bot's turn, so the writer copy's request
+    // shows in the bot's chat. A session the gate already knows is never
+    // turned into a copy, and the next turn of that chat drops the tie.
+    linkCopy(parentSessionId, childSessionId, { writer = false } = {}) {
+      const scope = sessions.get(String(parentSessionId || ''));
+      const child = String(childSessionId || '');
+      if (!scope || !child || sessions.has(child)) return false;
+      sessions.set(child, scope);
+      copies.set(child, { scope, writer: writer === true });
+      trim();
+      return copies.has(child);
     },
+    unlinkCopy(childSessionId) {
+      const child = String(childSessionId || '');
+      if (copies.has(child)) forget(child);
+    },
+    copyOf(sessionId) { return copies.get(String(sessionId || '')) || null; },
     // Browser work has already resolved the real native target. Keep the tool
     // call suspended and consume this answer for this operation only.
     async authorizeBrowser({ sessionId, summary }) {
       const state = scopes.get(sessions.get(String(sessionId || '')));
-      if (!state) return false;
+      const copy = copies.get(String(sessionId || ''));
+      if (!state || (copy && !copy.writer)) return false;
       if (!state.enabled) return true;
       const epoch = state.epoch;
       const status = await showApproval(state, String(summary || 'this browser action'));
       return status === 'approved' && scopes.get(state.scope) === state && state.epoch === epoch;
     },
-    decide({ sessionId, summary, fingerprint, repeatKey }) {
+    // What /decide answers: a scheduled run is looked up and bound first.
+    async decideAny(body) {
+      const id = String((body && body.sessionId) || '');
+      if (id.startsWith('cron_') || !sessions.has(id)) {
+        const scheduled = await decideScheduled(id, String((body && body.summary) || 'this action').slice(0, 1200));
+        if (scheduled) return scheduled;
+      }
+      return this.decide(body);
+    },
+    decide({ sessionId, summary, fingerprint, repeatKey, folderKey, items }) {
       const id = String(sessionId || '');
-      if (id.startsWith('cron_')) return { allow: true };
       const what = String(summary || 'this action').slice(0, 1200);
+      if (id.startsWith('cron_') && !sessions.has(id)) return { allow: false, message: scheduledRunMessage(what) };
       const state = scopes.get(sessions.get(id));
+      const copy = copies.get(id);
+      if (copy && !copy.writer) return { allow: false, message: copyMessage(what) };
       // Delegated work and unknown sessions have no user to answer them.
       if (!state) return { allow: false, message: noUserMessage(what) };
       if (!state.enabled) return { allow: true };
       const key = String(fingerprint || '');
       const repeat = /^[a-f0-9]{64}$/.test(String(repeatKey || '')) ? String(repeatKey) : '';
+      const folder = /^[a-f0-9]{64}$/.test(String(folderKey || '')) ? String(folderKey) : '';
+      if (folderGranted(state, folder)) return { allow: true };
       if (key && state.unlocked.delete(key)) return { allow: true };
       // More edits to an item the person already said yes to, in this same reply.
       if (repeat && state.repeatable.has(repeat)) return { allow: true };
       let request = state.blocked.get(key);
       if (!request) {
-        request = { id: crypto.randomUUID(), key, repeat, summary: what, state };
+        request = { id: crypto.randomUUID(), key, repeat, folder, summary: what, items: Array.isArray(items) ? items.slice(0, MAX_ITEMS).map(String) : [], state };
         state.blocked.set(key, request);
         requests.set(request.id, request);
       }
@@ -270,12 +390,13 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS } = {}) {
       request.answer = (async () => {
         const { state } = request;
         const epoch = state.epoch;
-        const status = await showApproval(state, request.summary, whatHappens, !!request.repeat);
+        const status = await showApproval(state, request.summary, whatHappens, !!request.repeat, request.items);
         requests.delete(request.id);
         if (state.blocked.get(request.key) === request) state.blocked.delete(request.key);
         const approved = status === 'approved' && state.epoch === epoch;
         if (approved) state.unlocked.add(request.key);
         if (approved && request.repeat) state.repeatable.add(request.repeat);
+        if (approved && request.folder) grantFolder(state, request.folder);
         return { approved, message: ANSWERS[approved ? 'approved' : status === 'approved' ? 'declined' : status] };
       })().catch(() => {
         requests.delete(request.id);
@@ -298,14 +419,21 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS } = {}) {
         if (approval.conversationId === conversationId) settle(approval, 'declined');
       }
     },
+    // The same for a run with no conversation of its own on this computer.
+    cancelScope(scope) {
+      for (const approval of [...open.values()]) if (approval.scope === scope) settle(approval, 'declined');
+    },
   };
 }
 
+// options.scheduledRun: see createGateState. options.copies: a createBotCopies()
+// whose routes are served here too, behind the same token.
 async function createAskBeforeDoGate(options) {
   const state = createGateState(options);
   const token = crypto.randomBytes(32).toString('base64url');
   const expected = Buffer.from(`Bearer ${token}`);
-  const routes = { '/decide': state.decide, '/request': state.requestApproval };
+  const routes = { '/decide': (body) => state.decideAny(body), '/request': state.requestApproval,
+    ...(options && options.copies ? options.copies.routes({ linkCopy: state.linkCopy, unlinkCopy: state.unlinkCopy, copyOf: state.copyOf }) : {}) };
   const server = http.createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     const supplied = Buffer.from(String(req.headers.authorization || ''));
@@ -336,8 +464,10 @@ async function createAskBeforeDoGate(options) {
     authorizeBrowser: state.authorizeBrowser,
     answer: state.answer,
     cancelConversation: state.cancelConversation,
+    cancelScope: state.cancelScope,
     async stop() { server.closeAllConnections?.(); await new Promise((resolve) => server.close(resolve)); },
   };
 }
 
-module.exports = { approvalCard, createAskBeforeDoGate, createGateState };
+module.exports = {
+  scheduledRunMessage, approvalCard, createAskBeforeDoGate, createGateState };

@@ -293,6 +293,12 @@ function appSessionRecord(ses, host) {
   return record;
 }
 
+// Points an app's session at the folder it serves. The Apps page and a browser
+// tab of the same app go through here, so both run in one session with one set of data.
+function prepareAppSession(ses, identity, root) {
+  appSessionRecord(ses, identity.host).root = root;
+}
+
 // Where a web link from an app goes: an https page opens in Mia's browser, where
 // the person is signed in. So it takes real use of that app just before: `input`
 // is filled from input the browser process saw, which a page can't fake, and one
@@ -384,18 +390,27 @@ function createAppPanes({ window, session, WebContentsView, openWebLink, onState
     onState({ key: pane.identity.key, status, error });
     apply();
   };
+  // A hidden view can still take the mouse on macOS, so an app that isn't
+  // shown also moves off the window, keeping its size so its page keeps its
+  // layout. Clicks then only reach what is in front. Same rule as browser tabs.
+  const OFFSCREEN_GAP = 10000;
+  const offWindow = (view, size) => view.setBounds({ x: -(size.width + OFFSCREEN_GAP), y: 0, width: size.width, height: size.height });
   function apply() {
     for (const [key, pane] of panes) {
       const show = key === shown && !!bounds && pane.status !== "error";
-      if (show) pane.view.setBounds(bounds);
+      if (show) {
+        pane.size = { width: bounds.width, height: bounds.height };
+        pane.view.setBounds(bounds);
+      }
       pane.view.setVisible(show);
+      if (!show) offWindow(pane.view, pane.size);
     }
   }
   function create(identity, root) {
     const view = new WebContentsView({ webPreferences: appWebPreferences(identity.partition) });
     view.setBackgroundColor("#ffffff");
     const contents = view.webContents;
-    const pane = { identity, view, root, status: "loading", error: "", notedAt: -Infinity };
+    const pane = { identity, view, root, status: "loading", error: "", notedAt: -Infinity, size: { width: 0, height: 0 } };
     configureAppContents(contents, {
       host: identity.host,
       openFromApp: gate,
@@ -414,6 +429,7 @@ function createAppPanes({ window, session, WebContentsView, openWebLink, onState
     contents.on("render-process-gone", () => { if (panes.get(identity.key) === pane) state(pane, "error", "This app stopped working."); });
     window.contentView.addChildView(view);
     view.setVisible(false);
+    offWindow(view, pane.size);
     panes.set(identity.key, pane);
     return pane;
   }
@@ -426,7 +442,7 @@ function createAppPanes({ window, session, WebContentsView, openWebLink, onState
   return {
     // Opens or re-opens an app from a folder. Returns the key its tab goes by.
     open(identity, root) {
-      appSessionRecord(session.fromPartition(identity.partition), identity.host).root = root;
+      prepareAppSession(session.fromPartition(identity.partition), identity, root);
       let pane = panes.get(identity.key);
       const fresh = !pane;
       if (!pane) pane = create(identity, root);
@@ -460,6 +476,6 @@ function createAppPanes({ window, session, WebContentsView, openWebLink, onState
 module.exports = {
   APP_CSP, APP_PARTITION_PREFIX, APP_SCHEME, APP_SCHEME_PRIVILEGES,
   appFileResponse, appIdentity, appResponseHeaders, appWebPreferences, configureAppContents, configureAppSession,
-  createAddressCheck, createAppPanes, createWebLinkGate, isInside, isPrivateAddress, localAppRoot, requestAllowed,
+  createAddressCheck, createAppPanes, createWebLinkGate, isInside, isPrivateAddress, localAppRoot, prepareAppSession, requestAllowed,
   requestSegments, resolveAppFile, teamAppIdentity, teamAppPreviewIdentity, teamAppRoot,
 };

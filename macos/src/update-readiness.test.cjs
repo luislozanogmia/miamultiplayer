@@ -126,3 +126,111 @@ test("large update reports its calculated space requirement", async () => {
   await tick();
   assert.match(notices[0].detail, /6\.0 GB/);
 });
+
+test("the window hears a download's progress, then that it is ready, and can reopen the restart offer", async () => {
+  const updater = new EventEmitter();
+  const states = [], installs = [];
+  let prompts = 0;
+  updater.downloadUpdate = async () => {
+    updater.emit("download-progress", { percent: 41.6 });
+    updater.emit("download-progress", { percent: 180 });
+  };
+  updater.quitAndInstall = (...args) => installs.push(args);
+  const readiness = attachUpdateReadiness({ updater, platform: "win32", directories: ["/app"],
+    statfs: async () => ({ bavail: 100 * 1024 ** 3, bsize: 1 }),
+    notify: async () => ({ response: ++prompts === 1 ? 1 : 0 }), log: () => {}, onState: state => states.push(state) });
+  updater.emit("download-progress", { percent: 5 });
+  updater.emit("update-available", { version: "9.9.9" });
+  await tick(); await tick();
+  updater.emit("update-downloaded", { version: "9.9.9" });
+  await tick();
+  assert.deepEqual(states, [
+    { phase: "downloading", version: "9.9.9", percent: 0 },
+    { phase: "downloading", version: "9.9.9", percent: 42 },
+    { phase: "downloading", version: "9.9.9", percent: 100 },
+    { phase: "ready", version: "9.9.9" },
+  ]);
+  assert.deepEqual(installs, []);
+  await readiness.offerInstall();
+  assert.deepEqual(installs, [[true, true]]);
+});
+
+test("macOS shows preparing between the download and the native ready signal, and a failure clears the cue", async () => {
+  const updater = new EventEmitter(), nativeUpdater = new EventEmitter();
+  const states = [];
+  updater.downloadUpdate = async () => {};
+  updater.quitAndInstall = () => {};
+  attachUpdateReadiness({ updater, nativeUpdater, platform: "darwin", directories: ["/app"],
+    statfs: async () => ({ bavail: 100 * 1024 ** 3, bsize: 1 }),
+    notify: async () => ({ response: 1 }), log: () => {}, onState: state => states.push(state.phase) });
+  updater.emit("update-available", { version: "9.9.9" });
+  await tick(); await tick();
+  updater.emit("update-downloaded", { version: "9.9.9" });
+  nativeUpdater.emit("update-downloaded");
+  await tick();
+  assert.deepEqual(states, ["downloading", "preparing", "ready"]);
+
+  const failing = new EventEmitter(), failed = [];
+  failing.downloadUpdate = async () => { throw new Error("network"); };
+  attachUpdateReadiness({ updater: failing, platform: "win32", directories: ["/app"],
+    statfs: async () => ({ bavail: 100 * 1024 ** 3, bsize: 1 }),
+    notify: async () => ({ response: 0 }), log: () => {}, onState: state => failed.push(state.phase) });
+  failing.emit("update-available", { version: "9.9.9" });
+  await tick(); await tick();
+  assert.deepEqual(failed, ["downloading", "idle"]);
+});
+
+test("a forced update installs as soon as it is ready, without asking", async () => {
+  for (const platform of ["win32", "darwin"]) {
+    const updater = new EventEmitter(), nativeUpdater = new EventEmitter(), calls = [], notices = [];
+    updater.quitAndInstall = (...args) => calls.push(args);
+    updater.downloadUpdate = async () => {};
+    const readiness = attachUpdateReadiness({ updater, nativeUpdater, platform, directories: [],
+      notify: async notice => { notices.push(notice); return { response: 1 }; }, log: () => {} });
+    assert.equal(readiness.forceInstall(), "checking");
+    updater.emit("update-available", { version: "next" });
+    await tick();
+    updater.emit("update-downloaded", { version: "next" });
+    await tick();
+    if (platform === "darwin") {
+      assert.deepEqual(calls, [], "macOS waits for the unpacked update");
+      nativeUpdater.emit("update-downloaded");
+      await tick();
+    }
+    assert.deepEqual(calls, [platform === "win32" ? [true, true] : []]);
+    assert.deepEqual(notices, []);
+  }
+});
+
+test("forcing an update that is already waiting on the restart question installs it once", async () => {
+  const updater = new EventEmitter(), calls = [];
+  let answer;
+  updater.quitAndInstall = (...args) => calls.push(args);
+  const readiness = attachUpdateReadiness({ updater, platform: "win32", directories: [],
+    notify: () => new Promise(resolve => { answer = resolve; }), log: () => {} });
+  updater.emit("update-downloaded", { version: "next" });
+  await tick();
+  assert.deepEqual(calls, []);
+  assert.equal(readiness.forceInstall(), "installing");
+  answer({ response: 0 });
+  await tick();
+  assert.deepEqual(calls, [[true, true]]);
+});
+
+test("a forced update with nothing newer does not carry over to the next update", async () => {
+  const updater = new EventEmitter(), calls = [], notices = [];
+  updater.quitAndInstall = (...args) => calls.push(args);
+  updater.downloadUpdate = async () => {};
+  const readiness = attachUpdateReadiness({ updater, platform: "win32", directories: [],
+    notify: async notice => { notices.push(notice); return { response: 1 }; }, log: () => {} });
+  readiness.forceInstall();
+  updater.emit("update-not-available");
+  updater.emit("update-available", { version: "next" });
+  await tick();
+  assert.equal(readiness.forceInstall(), "waiting");
+  updater.emit("error", new Error("network"));
+  await tick();
+  updater.emit("update-downloaded", { version: "next" });
+  await tick();
+  assert.deepEqual(calls, []);
+});

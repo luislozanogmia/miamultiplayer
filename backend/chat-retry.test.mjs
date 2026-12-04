@@ -52,7 +52,8 @@ test('a turn that reaches its output budget ends with a Continue card, not a dea
   assert.match(html, /class="chat-approval"/, 'same card as an ask-before-do approval');
   assert.match(html, /data-chat-continue="ev1">Continue</);
   assert.doesNotMatch(html, /Press Continue/, 'the button speaks for itself');
-  assert.match(appSource, /sendActiveRoomMessage\(chatContinueMessage\(state\.messages, eventId\), threadRootId, null, roomId\)/);
+  assert.match(appSource, /var continueText = chatContinueMessage\(state\.messages, eventId\);/);
+  assert.match(appSource, /sendNativeConversationEvent\(continueText, threadRootId, null, roomId, \{continueCard: true\}\)/, 'a Mia chat marks it as the Continue card');
   const source = appSource.slice(appSource.indexOf('function chatContinueMessage('), appSource.indexOf('\n  }\n', appSource.indexOf('function chatContinueMessage(')) + 4);
   const message = vm.runInNewContext(`var isHumanSender = s => s === 'me'; var displayBotBody = b => b; var isSupersededNativeProgressMessage = m => !!m.progress;
     ${notice.toString().replace(/^function [^(]*/, 'function chatOutputLimitNotice')}; ${frontendFunction('chatPausedNotice').toString().replace(/^function [^(]*/, 'function chatPausedNotice')}; (${source})`);

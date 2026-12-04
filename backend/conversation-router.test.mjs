@@ -60,6 +60,7 @@ async function startApp({ withAttachments = false, ensureMembers = null, authori
   return {
     db,
     repository,
+    service,
     request,
     async close() {
       server.close();
@@ -466,6 +467,39 @@ test('stop clears every message waiting on the same agent and posts one notice',
   }
 });
 
+test('a run cut off when Mia closed leaves one plain line in the chat', async () => {
+  const app = await startApp();
+  try {
+    let result = await app.request('/conversations', {
+      method: 'POST',
+      body: { type: 'bot', name: 'Helper', metadata: { botId: 'bot-helper' } },
+    });
+    const conversationId = result.payload.conversation.id;
+    result = await app.request(`/conversations/${conversationId}/events`, {
+      method: 'POST',
+      body: { content: { text: 'find prospects' }, clientIdempotencyKey: 'fixture' },
+    });
+    const dispatchId = result.payload.dispatch.dispatches[0].id;
+    app.repository.claimDispatch({ companyId: 'acme', id: dispatchId, claimToken: 'running' });
+    const [held] = app.repository.holdClaimedDispatches({ companyId: 'acme', error: 'stopped when Mia closed' });
+    assert.equal(held.id, dispatchId);
+
+    // Twice, as two launches in a row would: still one line.
+    for (let launch = 0; launch < 2; launch += 1) {
+      app.service.postStopNotice({ companyId: 'acme', conversationId, stoppedDispatch: held, reason: 'app-closed' });
+    }
+    result = await app.request(`/conversations/${conversationId}/events?latest=true&limit=5`);
+    const notices = result.payload.events.filter((event) => event.metadata && event.metadata.status === 'stopped');
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].senderId, 'bot-helper');
+    assert.equal(notices[0].type, 'bot_message');
+    assert.equal(notices[0].content.text, 'Stopped when Mia closed — the bot was mid-response. Send it again to restart it.');
+    assert.doesNotMatch(notices[0].content.text, /not processed|Stopped by you/);
+  } finally {
+    await app.close();
+  }
+});
+
 test('native HTTP stop exposes active work, cancels it durably, and prevents a queued dispatch from running', async () => {
   const app = await startApp({
     ensureMembers: ({ conversation, repository }) => repository.addMember({
@@ -516,7 +550,7 @@ test('native HTTP stop exposes active work, cancels it durably, and prevents a q
     assert.equal(stopNotice.senderId, 'gateway');
     assert.equal(stopNotice.senderType, 'agent');
     assert.equal(stopNotice.type, 'agent_message');
-    assert.match(stopNotice.content.text, /^⏹ Stopped by you — the agent was mid-response\./);
+    assert.match(stopNotice.content.text, /^Stopped by you — the agent was mid-response\./);
     assert.equal(stopNotice.metadata.dispatchId, dispatchId);
 
     // Idempotent: stopping an already-terminal dispatch again must not post
@@ -550,6 +584,17 @@ test('native HTTP stop exposes active work, cancels it durably, and prevents a q
     result = await app.request(`/conversations/${conversationId}/events?latest=true&limit=10`);
     const clickNotice = result.payload.events.find((event) => event.metadata && event.metadata.status === 'stopped' && event.metadata.dispatchId === clickedId);
     assert.equal(clickNotice.content.text, '⏸ Browser is yours. I was on Airbag Technologies: People. Press Continue when you want me back.');
+
+    result = await app.request(`/conversations/${conversationId}/events`, {
+      method: 'POST', body: { content: { text: 'one more page' }, clientIdempotencyKey: 'stop-turn-3' },
+    });
+    const sensitiveId = result.payload.dispatch.dispatches[0].id;
+    await app.request(`/conversations/${conversationId}/dispatches/${sensitiveId}/stop`, {
+      method: 'POST', body: { reason: 'take-over', page: 'https://example.test/reset?code=fake-code-for-test#fragment' },
+    });
+    result = await app.request(`/conversations/${conversationId}/events?latest=true&limit=10`);
+    const safeNotice = result.payload.events.find((event) => event.metadata && event.metadata.dispatchId === sensitiveId);
+    assert.equal(safeNotice.content.text, '⏸ Browser is yours. I was on example.test. Press Continue when you want me back.');
   } finally {
     await app.close();
   }

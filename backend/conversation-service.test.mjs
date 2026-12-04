@@ -306,6 +306,17 @@ test('a bot keeps one main chat in Solo and a separate main chat per team worksp
   assert.equal(fresh.metadata.teamWorkspace, teamA);
   assert.equal(fresh.metadata.conversationMode, 'fresh');
   assert.equal(open({ teamWorkspace: teamA }).id, inA.id);
+  assert.equal(fresh.metadata.source, 'native-ui-new-conversation');
+
+  // A company's My Bots chat keeps its mark in a new conversation, so the
+  // person's own bot still answers there.
+  const myBots = service.createConversation({
+    companyId: 'company-a', principal: owner(), type: 'bot', name: 'OtherBot',
+    metadata: { botId: 'bot-10', teamWorkspace: teamA, source: 'team-bot-chat' },
+  });
+  const freshMyBots = service.createFreshBotConversation({ companyId: 'company-a', conversationId: myBots.id, principal: owner() });
+  assert.equal(freshMyBots.metadata.source, 'team-bot-chat');
+  assert.equal(freshMyBots.metadata.conversationMode, 'fresh');
 
   for (const teamWorkspace of ['hub_short', 'solo', 42]) {
     assert.throws(() => open({ teamWorkspace }), /teamWorkspace must name a company workspace/);
@@ -540,4 +551,76 @@ test('private Mia shared-room replies fail closed for forged or unowned dispatch
   assert.throws(() => service.createInvokedAgentEvent({
     companyId: 'company-a', dispatchId: unowned.id, type: 'agent_message', content: { text: 'blocked' },
   }), /active owner-bound private agent is required/);
+});
+
+test("a system line the app posts as the owner in Mia's chat starts her turn once", (t) => {
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const repository = createConversationRepository(db);
+  const authorization = createConversationAuthorization(repository);
+  const dispatch = createConversationDispatchService({ repository });
+  const service = createConversationService({
+    repository,
+    authorization,
+    dispatch,
+    resolveParticipants: () => [{ id: 'gateway', name: 'Mia', manager: true, principalType: 'agent', private: true }],
+  });
+  const mia = service.createConversation({ companyId: 'company-a', principal: owner(), type: 'agent', name: 'Mia', metadata: { agentId: 'gateway' } });
+  const note = {
+    companyId: 'company-a', conversationId: mia.id, principal: owner(), type: 'system',
+    content: { text: 'Note from the Mia app, not typed by the person: they accepted your card.' },
+    clientIdempotencyKey: 'mia-app-answer-card-1', metadata: { miaAppNote: { line: 'Mia was told.', cards: ['card-1'] } },
+  };
+  const sent = service.createEvent(note);
+  assert.equal(sent.event.type, 'system');
+  assert.equal(sent.dispatch.dispatches.length, 1);
+  assert.equal(sent.dispatch.dispatches[0].targetType, 'gateway');
+  // The same note again (a retry) is the same event and queues nothing new.
+  const again = service.createEvent(note);
+  assert.equal(again.idempotent, true);
+  assert.equal(again.event.id, sent.event.id);
+  assert.equal(again.dispatch.idempotent, true);
+});
+
+test('the AI mode chat is the person\'s own, one per place, kept and listed with their chats', (t) => {
+  const { db, repository, service } = fixture();
+  t.after(() => db.close());
+  const mia = service.createConversation({
+    companyId: 'company-a', principal: owner(), type: 'agent', name: 'Mia', metadata: { agentId: 'gateway' },
+  });
+  const team = 'hub_' + 'a'.repeat(32);
+  const inCompany = service.openAiModeConversation({ companyId: 'company-a', principal: owner(), teamWorkspace: team });
+  assert.equal(inCompany.metadata.teamWorkspace, team, 'opened in a company it belongs to that company');
+  const first = service.openAiModeConversation({ companyId: 'company-a', principal: owner() });
+  const second = service.openAiModeConversation({ companyId: 'company-a', principal: owner() });
+
+  assert.equal(first.type, 'agent');
+  assert.equal(first.name, 'Flow mode');
+  assert.equal(first.metadata.teamWorkspace, undefined, 'opened in Solo it belongs to no company');
+  assert.equal(first.metadata.source, 'ai-mode');
+  assert.equal(first.metadata.agentId, 'gateway');
+  assert.equal(first.metadata.conversationMode, 'fresh', 'it never stands in for the main chat with Mia');
+  assert.notEqual(first.id, mia.id);
+  assert.notEqual(first.id, inCompany.id, 'Solo and a company each have their own');
+  assert.equal(second.id, first.id, 'coming back finds the same chat');
+  assert.equal(service.openAiModeConversation({ companyId: 'company-a', principal: owner(), teamWorkspace: team }).id, inCompany.id);
+  assert.equal(repository.getMember({
+    companyId: 'company-a', conversationId: first.id, principalId: 'gateway', principalType: 'agent',
+  }).role, 'agent');
+  assert.deepEqual(
+    service.listConversations({ companyId: 'company-a', principal: owner() }).map((row) => row.id).sort(),
+    [mia.id, inCompany.id, first.id].sort(),
+    'the AI mode chats show in the person\'s list',
+  );
+  assert.equal(repository.getConversation({ companyId: 'company-a', id: first.id, includeDeleted: true }).deletedAt, null);
+  const next = service.openAiModeConversation({ companyId: 'company-a', principal: owner(), fresh: true, createdAt: '2999-01-01T00:00:00.000Z' });
+  assert.notEqual(next.id, first.id, 'a new chat is another chat');
+  assert.equal(next.name, 'Flow mode');
+  assert.equal(service.openAiModeConversation({ companyId: 'company-a', principal: owner() }).id, next.id, 'coming back opens the newest');
+  assert.equal(repository.getConversation({ companyId: 'company-a', id: first.id }).deletedAt, null, 'the earlier one is kept');
+  assert.equal(service.openAiModeConversation({ companyId: 'company-a', principal: owner(), teamWorkspace: team }).id, inCompany.id, 'a new chat in Solo leaves the company\'s alone');
+  assert.throws(() => service.getConversation({
+    companyId: 'company-a', conversationId: first.id,
+    principal: { companyId: 'company-a', principalId: 'member@example.com', principalType: 'user' },
+  }));
 });

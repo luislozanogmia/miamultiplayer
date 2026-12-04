@@ -75,6 +75,17 @@ function optionalInteger(value, field, { min = 0, max = 1000 } = {}) {
   return parsed;
 }
 
+// A Take over notice is stored in chat. A blank page title may make the
+// browser send its address instead, so never persist a URL's path or tokens.
+function safeStopPageLabel(value) {
+  if (typeof value !== 'string') return undefined;
+  const text = value.replace(/\s+/g, ' ').trim();
+  if (!text) return undefined;
+  return text.replace(/https?:\/\/[^\s<>]+/gi, (address) => {
+    try { return new URL(address).hostname || 'web page'; } catch { return 'web page'; }
+  }).slice(0, 120) || undefined;
+}
+
 function decodeBase64(value) {
   required(value, 'contentBase64');
   if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) fail('INVALID_INPUT', 'contentBase64 must be standard base64');
@@ -141,7 +152,8 @@ function createConversationRouter({ service, attachmentStore = null, resolvePrin
     const body = requestBody(req);
     const metadata = optionalObject(body.metadata, 'metadata');
     if (Object.prototype.hasOwnProperty.call(metadata, 'teamWorkspace')) {
-      if (body.type !== 'bot' || typeof metadata.teamWorkspace !== 'string'
+      // A company's bot chat, or your own Mia chat there: you must be in that company.
+      if ((body.type !== 'bot' && body.type !== 'agent') || typeof metadata.teamWorkspace !== 'string'
           || !/^hub_[a-f0-9]{32}$/.test(metadata.teamWorkspace)
           || typeof authorizeTeamWorkspace !== 'function'
           || !(await authorizeTeamWorkspace(req, metadata.teamWorkspace))) {
@@ -156,6 +168,18 @@ function createConversationRouter({ service, attachmentStore = null, resolvePrin
       metadata,
     });
     res.status(201).json({ conversation });
+  }));
+
+  // Opened in a company, AI mode's chat belongs to that company, like your
+  // own chat with Mia there: you must be in it.
+  router.post('/conversations/ai-mode', handle(async (req, res) => {
+    const { companyId, principal } = context(req);
+    const teamWorkspace = (req.body || {}).teamWorkspace;
+    if (teamWorkspace !== undefined && (typeof teamWorkspace !== 'string' || !/^hub_[a-f0-9]{32}$/.test(teamWorkspace)
+        || typeof authorizeTeamWorkspace !== 'function' || !(await authorizeTeamWorkspace(req, teamWorkspace)))) {
+      fail('FORBIDDEN', 'company membership is required for AI mode in a company');
+    }
+    res.status(201).json({ conversation: service.openAiModeConversation({ companyId, principal, teamWorkspace, fresh: (req.body || {}).fresh === true }) });
   }));
 
   router.get('/conversations/:conversationId', handle((req, res) => {
@@ -275,8 +299,7 @@ function createConversationRouter({ service, attachmentStore = null, resolvePrin
       principal,
       // Take over pauses the agent; its notice names the page it was on.
       reason: requestBody(req).reason === 'take-over' ? 'take-over' : undefined,
-      page: typeof requestBody(req).page === 'string'
-        ? requestBody(req).page.replace(/\s+/g, ' ').trim().slice(0, 120) : undefined,
+      page: safeStopPageLabel(requestBody(req).page),
     });
     res.status(200).json(result);
   }));

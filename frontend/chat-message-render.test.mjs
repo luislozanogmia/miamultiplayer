@@ -53,25 +53,12 @@ test('inactive conversation previews render markdown as plain readable text', as
   assert.equal(markdownPreviewText('2 * 3 stays ordinary text'), '2 * 3 stays ordinary text');
 
   const sidebarStart = source.indexOf('function roomPreview(roomId){');
-  const sidebarEnd = source.indexOf('\n    function sidebarRowText(', sidebarStart);
+  const sidebarEnd = source.indexOf('\n  function sidebarRowText(', sidebarStart);
   assert.match(source.slice(sidebarStart, sidebarEnd), /markdownPreviewText\(text\)/);
 });
 
 test('bold inline-code filenames render without leaking markdown markers', async () => {
-  const source = await readFile(new URL('./app.js', import.meta.url), 'utf8');
-  const helperStart = source.indexOf('function mdInline(');
-  const helperEnd = source.indexOf('\n  // A line counts as a table row', helperStart);
-  assert.ok(helperStart >= 0 && helperEnd > helperStart, 'inline markdown renderer is available');
-  const escape = value => String(value)
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
-  const mdInline = Function(
-    'esc',
-    'linkifyEsc',
-    `${source.slice(helperStart, helperEnd)}\nreturn mdInline;`,
-  )(escape, escape);
+  const {mdInline} = await chatMarkdownHelpers();
 
   assert.equal(
     mdInline('Created and attached **`openai-news-top-3.pdf`**.'),
@@ -259,7 +246,8 @@ test('image-only messages render through the native attachment endpoint', async 
   assert.match(renderer, /attachments\.map\(chatArtifactCardHtml\)/);
   assert.match(source, /function chatArtifactCardHtml\(media\)/);
   assert.match(source, /chat-msg-media/);
-  assert.match(renderer, /\(text \|\| driveDisplay\.files\.length \? '<div class="chat-msg-text/);
+  assert.match(renderer, /var hasBubble = !!\(text \|\| driveDisplay\.files\.length\)/);
+  assert.match(renderer, /\(hasBubble \? '<div class="chat-msg-text/);
 });
 
 test('native artifact cards preserve every attachment, keep originals downloadable, and sandbox previews', async () => {
@@ -285,7 +273,7 @@ test('composer stages one bounded file through the native attachment endpoint', 
   assert.match(source, /function prepareChatAttachment\(file, roomId\)/);
   assert.match(source, /nativeConversationPath\(roomId, '\/attachments'\)/);
   assert.match(source, /contentBase64: dataBase64/);
-  assert.match(source, /content\.attachments = \[preparedAttachment\.attachment\]/);
+  assert.match(source, /content\.attachments = preparedAttachment\.attachments \|\| \[preparedAttachment\.attachment\];/);
   assert.match(source, /file\.size > limit \* 1024 \* 1024/);
 });
 
@@ -339,7 +327,7 @@ async function chatMarkdownHelpers(){
   };
   return Function(
     'esc',
-    `${slice('function linkifyEsc(', '\n  // Lite markdown for chat bubbles')}
+    `${slice('var BARE_URL_RE', '\n  // Lite markdown for chat bubbles')}
      ${slice('function renderMathExpression(', '\n  // A line counts as a table row')}
      ${slice('function chatMessagePreview(', '\n  function isPreReasoningNotice(')}
      return {mdInline, chatMessagePreview};`,
@@ -402,6 +390,49 @@ test('a preview cut mid-span leaves no stray markdown behind', async () => {
   assert.match(mdInline(cut('- **Marvell bets big** ok', 2).slice(2)), /^<strong>Marvell<\/strong>…$/);
 });
 
+test('a preview never cuts a table or a code block in half', async () => {
+  const {chatMessagePreview} = await chatMarkdownHelpers();
+  const mdLite = await chatMdLite();
+  const table = '| Company | Contact | Size | Note |\n|---|---|---|---|\n' +
+    '| Brightfold | Nora Vance | 11-50 | Hiring two ops roles |\n' +
+    '| Tallowick | Ravi Ostrand | 51-200 | Asked for workflow help |\n' +
+    '| Quillmere | Dana Holt | 11-50 | Reports by hand weekly |';
+  const text = 'Here is the shortlist.\n\n' + table + '\n\nMore words follow here.';
+  const words = n => text.split(/\s+/).slice(0, n).join(' ').split(/\s+/).length;
+  for (let n = 4; n < words(200) - 4; n++) {
+    const cut = chatMessagePreview(text, n);
+    const html = mdLite(cut);
+    assert.ok(tagsBalanced(html), html);
+    assert.doesNotMatch(html.replace(/<table[\s\S]*<\/table>/, ''), /\|/, `no raw pipes outside the table at ${n} words: ${cut}`);
+    if (/\| Company/.test(cut)) assert.match(html, /<table[\s\S]*Brightfold[\s\S]*<\/table>/, 'a cut table keeps its first row');
+    assert.match(cut, /…$/);
+  }
+  // A cut mid-row keeps only whole rows, and the "…" stands on its own line.
+  const midRow = chatMessagePreview(text, 32);
+  assert.match(midRow, /\| Brightfold [^\n]*\|\n\n…$|\| Tallowick [^\n]*\|\n\n…$/);
+
+  const code = 'Run this:\n\n```\nnpm install\nnpm run build --watch\nnpm test\n```\n\nThen check the output.';
+  const codeCut = chatMessagePreview(code, 6);
+  assert.equal(codeCut, 'Run this:\n\n```\nnpm install\n```\n\n…');
+  assert.match(mdLite(codeCut), /<pre class="chat-md-code"><code>npm install<\/code><\/pre><p[^>]*>…<\/p>/);
+  assert.equal(chatMessagePreview(code, 3), 'Run this:\n\n…', 'a cut on the opening fence drops the block');
+});
+
+test('Show less sits under the expanded message, where Show more sat', async () => {
+  const app = await readFile(new URL('./app.js', import.meta.url), 'utf8');
+  const html = app.slice(app.indexOf('  function chatExpandableMessageHtml('), app.indexOf('  function syncChatCompactPreviewVisibility('));
+  assert.match(html, /previewHtml \+ '<\/div>' \+ full \+ toggle;/);
+});
+
+test('table cells wrap between words instead of forcing a sideways scroll', async () => {
+  const styles = await readFile(new URL('./styles.css', import.meta.url), 'utf8');
+  const rule = styles.match(/\.chat-md-table th,\.chat-md-table td\{[^}]*\}/);
+  assert.ok(rule, 'table cell rule is available');
+  assert.match(rule[0], /white-space:normal;/);
+  assert.match(rule[0], /overflow-wrap:normal;/, 'a cell never breaks inside a word');
+  assert.match(styles, /\.chat-md-table\{[^}]*overflow-x:auto;/, 'a table that truly cannot fit still scrolls');
+});
+
 test('a chat link wraps between words, so a short label never splits mid-word', async () => {
   const styles = await readFile(new URL('./styles.css', import.meta.url), 'utf8');
   const rule = styles.match(/\.chat-msg-text a\{[^}]*\}/);
@@ -423,6 +454,14 @@ test('the composer only suggests a reply\'s next step once a chat has messages',
   assert.match(sync, /show = show && !!suggested;/, 'an empty suggestion hides the Tab hint');
 });
 
+test('a channel\'s placeholder steps aside while the Tab suggestion shows', async () => {
+  const source = await readFile(new URL('./app.js', import.meta.url), 'utf8');
+  const styles = await readFile(new URL('./styles.css', import.meta.url), 'utf8');
+  const sync = source.slice(source.indexOf('function syncInlineChatSuggestion(){'), source.indexOf('// Detailed output includes'));
+  assert.match(sync, /input\.classList\.toggle\('cc-input-suggesting', show\);/);
+  assert.ok(styles.includes('.cc-input.cc-input-suggesting::placeholder{color:transparent;}'));
+});
+
 test('a direct message keeps the whole line when the chat gets narrow', async () => {
   const styles = await readFile(new URL('./styles.css', import.meta.url), 'utf8');
   const inset = 'clamp(0px,calc((100% - 420px) * .5),28%)';
@@ -439,4 +478,61 @@ test('a narrow window only clips and fades a message that has a Show more', asyn
   const rule = styles.slice(start, styles.indexOf('mask-repeat:no-repeat;', start));
   assert.match(rule, /\.chat-expandable-preview\[data-chat-truncated\],/);
   assert.doesNotMatch(rule, /\.chat-expandable-preview,/, 'a short message has no Show more to reveal clipped text');
+});
+
+async function chatMdLite() {
+  const source = await readFile(new URL('./app.js', import.meta.url), 'utf8');
+  const escape = value => String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+  const start = source.indexOf('var BARE_URL_RE');
+  const end = source.indexOf('\n  // Which human posted', start);
+  assert.ok(start >= 0 && end > start, 'markdown renderer is available');
+  return Function('esc', `${source.slice(start, end)}\nreturn mdLite;`)(escape);
+}
+// Every tag opened is closed in order, and no tag sits inside an attribute.
+function tagsBalanced(html) {
+  if (/="[^"]*<\/?[a-z]/.test(html)) return false;
+  const stack = [];
+  for (const [, close, tag] of html.matchAll(/<(\/?)([a-z0-9]+)[^>]*>/g)) {
+    if (tag === 'br' || tag === 'hr') continue;
+    if (!close) stack.push(tag);
+    else if (stack.pop() !== tag) return false;
+  }
+  return stack.length === 0;
+}
+
+test('a bold web address is one bold link, and the bold closes', async () => {
+  const mdLite = await chatMdLite();
+  const html = mdLite('Also added **https://example.com/in/someone/** under requested-FDEs');
+  assert.match(html, /<strong><a href="https:\/\/example\.com\/in\/someone\/" data-chat-web-link>https:\/\/example\.com\/in\/someone\/<\/a><\/strong>/);
+  assert.ok(tagsBalanced(html), html);
+  assert.match(mdLite('see _https://example.com/a_b_ now'), /<em><a href="https:\/\/example\.com\/a_b"/);
+});
+
+test('chat markdown never leaves a tag open for the messages after it', async () => {
+  const mdLite = await chatMdLite();
+  const parts = ['\n', '- ', '# ', '1. ', '| a |', '```', '<b>', '"', '&', '\\[', '\\]', '**', '*', '_', '`',
+    'https://a.test/x_y', 'https://a.test/c', '(', ')', '$', '$x', '\\(', '\\)', '[l](https://a.test)', ' ', 'w', ' x ', '_{a}', '^{b}', ':', '.'];
+  let seed = 7;
+  const pick = n => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n;
+  for (let i = 0; i < 20000; i++) {
+    let text = '';
+    for (let k = 2 + pick(7); k > 0; k--) text += parts[pick(parts.length)];
+    const html = mdLite(text);
+    assert.ok(tagsBalanced(html), `${JSON.stringify(text)} -> ${html}`);
+  }
+  for (const text of ['https://a.test/c**$x$', '$[l](https://a.test)$', 'https://a.test/c[l](https://a.test)', '**https://a.test/x/**']) {
+    assert.ok(tagsBalanced(mdLite(text)), text);
+  }
+});
+
+test('a view tip waits under a dialog opened while it is showing', async () => {
+  const styles = await readFile(new URL('./styles.css', import.meta.url), 'utf8');
+  const tips = styles.match(/\.mia-tips\{[^}]*z-index:(\d+)/);
+  const dialogs = styles.match(/\.app-prompt-overlay\{[^}]*z-index:(\d+)/);
+  assert.ok(Number(tips[1]) > Number(dialogs[1]), 'tips draw above dialogs, so they must step aside');
+  assert.ok(styles.includes('body:has(.app-prompt-overlay.open, .drawer-overlay.open, .styled-scrim.open) .mia-tips{visibility:hidden;}'));
 });

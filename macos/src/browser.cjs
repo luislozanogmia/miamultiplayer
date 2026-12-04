@@ -1,18 +1,27 @@
 "use strict";
 
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const { checkDownload } = require("./download-check.cjs");
 const { fileURLToPath, pathToFileURL } = require("node:url");
-const { WebContentsView, app, session, ipcMain, Menu, nativeImage, nativeTheme, dialog, shell, systemPreferences } = require("electron");
+const { WebContentsView, BrowserWindow, app, session, ipcMain, Menu, nativeImage, nativeTheme, dialog, shell, systemPreferences, desktopCapturer } = require("electron");
 const { sanitizeUserAgent, installClientHints } = require("./browser-identity.cjs");
+const { createSiteNotifications, siteOrigin } = require("./site-notifications.cjs");
 const { createAttachmentPreviewAccess } = require("./browser-attachment-auth.cjs");
+const { createChromeCookieHandoff, chatGptSignInHost } = require("./chrome-cookie-handoff.cjs");
+const { validClerkNonce } = require("./clerk-nonce.cjs");
+const { safeBrowserPageUrl } = require("../../frontend/safe-page-url.js");
+const { appAddress, isAppAddress, parseAppAddress } = require("./app-address.cjs");
+const { appWebPreferences, configureAppContents, createWebLinkGate, prepareAppSession } = require("./app-sandbox.cjs");
 const { PAGE_HELPERS, cleanAnchor, readScript, scrollScript } = require("./space-anchor.cjs");
 
 const { createActorRuntime } = require("./browser-actors.cjs");
 const { createClosedTabs } = require("./closed-tabs.cjs");
 const { bindActorWithDiagnostics } = require("./browser-actor-diagnostics.cjs");
 const { randomUUID } = require("node:crypto");
+const { resolveFolderOpenTarget, showInFileManager } = require("./folder-open.cjs");
+const { splitMode, splitRects, enterSplit, pickSlot, removeFromSlots, refillSlots } = require("./browser-split.cjs");
 
 const MAX_PROTOCOL_PAGE_TEXT = 100000;
 // Longer fill values are inserted in one go rather than key by key.
@@ -102,7 +111,30 @@ function normalizeTarget(value) {
   return url.toString();
 }
 
-function normalizeLocalFileTarget(value, workspaceRoot) {
+function isClerkFinishPage(value) {
+  try {
+    const url = new URL(value);
+    return url.origin === "https://miamultiplayer.com" && url.pathname === "/auth/done/"
+      && !url.username && !url.password;
+  } catch (_) { return false; }
+}
+
+function isClerkCallbackNavigation(value) {
+  try {
+    const url = new URL(value);
+    const states = url.searchParams.getAll("state");
+    const nonces = url.searchParams.getAll("rotating_token_nonce");
+    return url.protocol === "miamultiplayer:" && url.hostname === "auth" && url.pathname === "/clerk"
+      && !url.username && !url.password && !url.port && !url.hash
+      && states.length === 1 && /^[a-f0-9]{64}$/.test(states[0])
+      && nonces.length <= 1 && (!nonces.length || validClerkNonce(nonces[0]))
+      && [...url.searchParams.keys()].every(key => key === "state" || key === "rotating_token_nonce");
+  } catch (_) { return false; }
+}
+
+// anyRoot lets an existing file outside the workspace through (Mia's own
+// file_open only); every other check still applies.
+function normalizeLocalFileTarget(value, workspaceRoot, { anyRoot = false } = {}) {
   const rootInput = String(workspaceRoot || "").trim();
   if (!rootInput) throw new Error("Mia local workspace is unavailable.");
   let root;
@@ -129,7 +161,7 @@ function normalizeLocalFileTarget(value, workspaceRoot) {
   let resolved;
   try { resolved = fs.realpathSync(candidate); } catch (_) { throw new Error("Local preview file was not found."); }
   const relative = path.relative(root, resolved);
-  if (!relative || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+  if (!anyRoot && (!relative || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))) {
     throw new Error("Local previews are limited to the Mia workspace.");
   }
   return pathToFileURL(resolved).toString();
@@ -156,6 +188,9 @@ function normalizeGroupRecord(item) {
 
 function createBrowser(window, trustedOrigin, log, options = {}) {
   const tabs = new Map();
+  const onClerkAuthCallback = options.onClerkAuthCallback;
+  // Finds the app an `app:name` address names, or throws a sentence to show.
+  const resolveApp = options.resolveApp;
   const shellContents = window.webContents;
   let workProposal = null;
   const workStarts = new Map();
@@ -193,6 +228,11 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   // a download can claim it without the error page flashing first.
   const downloadErrorGraceMs = Number.isFinite(options.downloadErrorGraceMs)
     ? options.downloadErrorGraceMs : 1500;
+  // Sleeping tabs: the tab in front and the ones used most recently stay
+  // loaded; any other tab gives its page back after this long in the back.
+  const AWAKE_TABS = Number.isInteger(options.awakeTabs) && options.awakeTabs > 0 ? options.awakeTabs : 3;
+  const TAB_SLEEP_AFTER_MS = Number.isFinite(options.tabSleepAfterMs) && options.tabSleepAfterMs > 0
+    ? options.tabSleepAfterMs : 5 * 60 * 1000;
   const workspaceRoot = typeof options.workspaceRoot === "string" && options.workspaceRoot.trim()
     ? path.resolve(options.workspaceRoot)
     : "";
@@ -214,8 +254,22 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   let botUseCounter = 0;
   let fullscreenId = null;
   let windowWasFullscreen = false;
+  // One tab can sit in the dock below the chat while the person works in
+  // the others: a video playing on its own, or a bot's page shrunk whole
+  // (laid out as in the browser, so the bot sees the same page). The renderer
+  // reports where the dock is; `area` is the browser's own page area.
+  const docked = { id: null, mode: "page", bounds: null, visible: false, area: null, applied: "" };
+  // Split view: the browser area shows two tabs side by side or four in a
+  // grid. `slots` holds the tab id in each pane (null for an empty one) and
+  // `focus` the pane of the active tab, the one the address bar and bots'
+  // default target follow. Each workspace keeps its own choice while Mia
+  // runs; one with none shows one page.
+  const splitByWorkspace = new Map();
+  let split = { mode: 1, slots: [], focus: 0 };
   let nextId = 1;
   let visible = false;
+  // Hidden only while a menu or dialog covers the page: still showing, so it keeps playing.
+  let coveredForMenu = false;
   let panelOpen = false;
   let bounds = { x: 0, y: 0, width: 0, height: 0 };
   let queued = false;
@@ -229,6 +283,24 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   // sign in once and remain signed in across app restarts. This does not share
   // or import Chrome/Safari cookies; Clear Browser Data and clean slate erase it.
   const profile = session.fromPartition(BROWSER_PARTITION, { cache: true });
+  let handoffTab = null;
+  let handoffWorkspace = null;
+  const chromeHandoff = options.chromeHandoff || createChromeCookieHandoff({
+    userData: app.getPath("userData"), profile,
+    onChange: () => {
+      if (!chromeHandoff.status()) { handoffTab = null; handoffWorkspace = null; }
+      publish();
+    },
+  });
+  function humanChromeSignInTab(tab) {
+    if (!tab || !visible || active() !== tab || !window.isFocused()
+        || tab.view.webContents.isDestroyed() || botDrivingTab(tab)) return false;
+    try {
+      const url = new URL(tab.view.webContents.getURL() || tab.url);
+      return url.protocol === "https:" && !url.username && !url.password && chatGptSignInHost(url.hostname);
+    } catch { return false; }
+  }
+
   const attachmentAccess = createAttachmentPreviewAccess(profile, trustedOrigin);
   // Google's OAuth endpoints (and some other identity providers) reject
   // sessions that reveal an embedded framework — "Sign in with Google"
@@ -324,23 +396,137 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     }
   }
   // Microphone/camera requests from HTTPS pages surface a native Allow/Block
-  // dialog, remembered per origin next to the browser state file. Every other
+  // dialog, remembered per origin next to the browser state file. Not Now
+  // (or Escape) turns down this one request and asks again next time. The
+  // page's right-click menu changes a remembered choice. Every other
   // permission stays denied.
   const permissionsPath = statePath ? `${statePath.replace(/\.json$/, "")}-permissions.json` : "";
   const mediaDecisions = new Map();
   const mediaPrompts = new Map();
+  let savedNotifications = {};
   if (permissionsPath) {
     try {
       const saved = JSON.parse(fs.readFileSync(permissionsPath, "utf8"));
       for (const [origin, allowed] of Object.entries((saved && saved.media) || {})) {
         if (/^https:\/\//.test(origin)) mediaDecisions.set(origin, allowed === true);
       }
+      savedNotifications = (saved && saved.notifications) || {};
     } catch (_) { /* First run or unreadable state: prompt again. */ }
+  }
+  // A site's notifications come to Mia instead of the desktop, going where the
+  // person chose for that site in this workspace; the choice is kept in the
+  // same file.
+  const siteNotifications = createSiteNotifications({
+    saved: savedNotifications,
+    save: () => persistMediaDecisions(),
+    log,
+    workspace: () => workspaceKey,
+    caught: notification => { if (typeof options.onSiteNotification === "function") options.onSiteNotification(notification); },
+    ask: askSiteNotifications,
+    deliver: async (notification, decision) => appRequest("/api/browser/site-notifications/deliver", {
+      method: "POST",
+      body: {
+        workspace: decision.workspace, target: decision.mode, botId: decision.botId || "",
+        origin: notification.origin, title: notification.title, body: notification.body, tag: notification.tag,
+        icon: await siteNotificationIcon(notification.origin),
+      },
+    }).catch((error) => {
+      if (error && /bot_unavailable/.test(String(error.message))) throw Object.assign(new Error("bot unavailable"), { code: "BOT_UNAVAILABLE" });
+      throw error;
+    }),
+  });
+  // The site's own icon for its notification in the chat: an open tab's, or
+  // the one remembered with its history. A big one (WhatsApp's .ico is about
+  // 33 KB) is shrunk to a small PNG instead of being dropped; none only when
+  // it can't be read at all.
+  const NOTICE_ICON_PX = 64;
+  const noticeIconCache = new Map();
+  async function siteNotificationIcon(origin) {
+    const isImage = icon => typeof icon === "string" && /^data:image\//i.test(icon);
+    const fits = icon => isImage(icon) && icon.length <= HISTORY_ICON_MAX_CHARS;
+    const tab = [...tabs.values()].find(candidate => !candidate.app && siteOrigin(candidate.url) === origin && isImage(candidate.favicon));
+    let source = tab ? tab.favicon : "";
+    if (!source) {
+      let host = "";
+      try { host = new URL(origin).hostname.toLowerCase(); } catch (_) { return ""; }
+      source = historyIcons.get(host) || "";
+    }
+    if (!isImage(source)) return "";
+    if (fits(source) && !/^data:image\/(?:x-icon|vnd\.microsoft\.icon)/i.test(source)) return source;
+    const cached = noticeIconCache.get(origin);
+    if (cached && cached.source === source) return cached.icon;
+    const small = await shrinkNoticeIcon(source, tab);
+    const icon = fits(small) ? small : (fits(source) ? source : "");
+    noticeIconCache.set(origin, { source, icon });
+    return icon;
+  }
+  async function shrinkNoticeIcon(source, tab) {
+    try {
+      const image = nativeImage.createFromDataURL(source);
+      if (image && !image.isEmpty()) {
+        return image.resize({ width: NOTICE_ICON_PX, height: NOTICE_ICON_PX, quality: "best" }).toDataURL();
+      }
+    } catch (_) { /* not a format nativeImage reads; try the page's decoder */ }
+    // Chromium reads .ico; its own canvas in the tab's isolated world turns
+    // the icon into a small PNG without touching the site's page script.
+    const contents = tab && tab.view && tab.view.webContents;
+    if (!contents || contents.isDestroyed()) return "";
+    const script = `new Promise(resolve => { const img = new Image(); img.onload = () => { try { const c = document.createElement("canvas"); c.width = c.height = ${NOTICE_ICON_PX}; c.getContext("2d").drawImage(img, 0, 0, ${NOTICE_ICON_PX}, ${NOTICE_ICON_PX}); resolve(c.toDataURL("image/png")); } catch (_) { resolve(""); } }; img.onerror = () => resolve(""); img.src = ${JSON.stringify(source)}; })`;
+    try {
+      const result = await Promise.race([
+        contents.executeJavaScriptInIsolatedWorld(1002, [{ code: script }], false),
+        new Promise(resolve => setTimeout(() => resolve(""), 3000)),
+      ]);
+      return typeof result === "string" ? result : "";
+    } catch (_) { return ""; }
+  }
+  // The question a site's first request (or the page's right-click menu)
+  // brings up. Send to Bot asks which of the person's bots; closing that
+  // list, or having none, is Not Now.
+  async function askSiteNotifications(origin, key) {
+    let host = origin;
+    try { host = new URL(origin).hostname; } catch (_) { /* shown as given */ }
+    const place = key === "solo" ? "Solo" : "this company";
+    const result = await dialog.showMessageBox(window, {
+      type: "question",
+      title: "Notifications",
+      message: `Where should notifications from ${host} go?`,
+      detail: `Send to Mia or Send to Bot posts each one in that chat in ${place}; nobody acts on it by itself. Allow shows them on your desktop. Mia remembers the choice for this site in ${place} only, and you can change it from the page's right-click menu.`,
+      buttons: ["Send to Bot…", "Send to Mia", "Allow", "Block", "Not Now"],
+      defaultId: 1,
+      cancelId: 4,
+    });
+    const response = result && result.response;
+    if (response === 1) return { mode: "mia" };
+    if (response === 2) return { mode: "desktop" };
+    if (response === 3) return { mode: "block" };
+    if (response !== 0) return null;
+    let bots = [];
+    try {
+      const listed = await appRequest(`/api/browser/site-notifications/bots?workspace=${encodeURIComponent(key)}`, { timeoutMs: 5000 });
+      bots = Array.isArray(listed && listed.bots) ? listed.bots.filter(bot => bot && bot.id).slice(0, 12) : [];
+    } catch (error) {
+      log(`browser site notification bot list failed: ${error.message}`);
+    }
+    if (window.isDestroyed() || key !== workspaceKey) return null;
+    if (!bots.length) {
+      await dialog.showMessageBox(window, { type: "info", title: "Notifications", message: "There is no bot to send them to here.", detail: "Nothing was changed. The site will ask again next time.", buttons: ["OK"] });
+      return null;
+    }
+    const pick = await dialog.showMessageBox(window, {
+      type: "question",
+      title: "Notifications",
+      message: `Which bot should get notifications from ${host}?`,
+      buttons: [...bots.map(bot => String(bot.name || bot.id).slice(0, 40)), "Cancel"],
+      cancelId: bots.length,
+    });
+    const bot = bots[pick && pick.response];
+    return bot ? { mode: "bot", botId: String(bot.id), botName: String(bot.name || "") } : null;
   }
   function persistMediaDecisions() {
     if (!permissionsPath) return;
     try {
-      fs.writeFileSync(permissionsPath, JSON.stringify({ media: Object.fromEntries(mediaDecisions) }), { mode: 0o600 });
+      fs.writeFileSync(permissionsPath, JSON.stringify({ media: Object.fromEntries(mediaDecisions), notifications: siteNotifications.toJSON() }), { mode: 0o600 });
     } catch (error) {
       log(`browser permission save failed: ${error.message}`);
     }
@@ -365,21 +551,24 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     try {
       const saved = JSON.parse(fs.readFileSync(historyPath, "utf8"));
       if (saved && Array.isArray(saved.entries)) {
-        historyEntries = saved.entries
-          .filter(item => item && typeof item.url === "string" && /^https?:\/\//i.test(item.url))
+        const previous = saved.entries.slice(0, HISTORY_MAX_ENTRIES);
+        historyEntries = previous
+          .filter(item => item && typeof item.url === "string")
           .slice(0, HISTORY_MAX_ENTRIES)
           .map(item => ({
-            url: item.url,
+            url: safeBrowserPageUrl(item.url),
             title: typeof item.title === "string" ? item.title.slice(0, 500) : "",
             count: Number.isInteger(Number(item.count)) && Number(item.count) > 0 ? Number(item.count) : 1,
             lastVisit: Number.isFinite(Number(item.lastVisit)) ? Number(item.lastVisit) : Date.now(),
-          }));
+          })).filter(item => item.url);
         const hosts = new Set(historyEntries.map(entry => historyHost(entry.url)));
         if (saved.icons && typeof saved.icons === "object") {
           historyIcons = new Map(Object.entries(saved.icons)
             .filter(([host, icon]) => hosts.has(host) && typeof icon === "string"
               && /^data:image\//i.test(icon) && icon.length <= HISTORY_ICON_MAX_CHARS));
         }
+        if (saved.entries.length !== previous.length || historyEntries.length !== previous.length
+          || historyEntries.some((entry, index) => entry.url !== previous[index]?.url)) persistHistory();
       }
     } catch (_) { /* First run or unreadable history: start empty. */ }
   }
@@ -452,7 +641,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
             id: 0,
             filename: item.filename.slice(0, 500),
             path: item.path,
-            url: typeof item.url === "string" && /^https?:\/\//i.test(item.url) ? item.url.slice(0, 2000) : "",
+            url: safeBrowserPageUrl(item.url),
             // A download still running when Mia quit did not finish.
             state: DOWNLOAD_STATES.has(item.state) && item.state !== "progressing" ? item.state : "interrupted",
             received: Number(item.received) || 0,
@@ -464,6 +653,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
             workspace: typeof item.workspace === "string" && /^[a-z0-9_-]{1,80}$/.test(item.workspace) ? item.workspace : "solo",
           }));
         for (const entry of downloadEntries) entry.id = nextDownloadId++;
+        if (saved.entries.some(item => item && item.url && safeBrowserPageUrl(item.url) !== item.url)) persistDownloads();
         setImmediate(() => {
           for (const entry of downloadEntries) {
             if (!disposed && entry.by && entry.state === "completed" && entry.path && !entry.safety) checkDownloadSafety(entry);
@@ -538,7 +728,8 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     persistHistory();
   }
   function recordVisit(url, title) {
-    if (!historyPath || !/^https?:\/\//i.test(String(url || ""))) return;
+    url = safeBrowserPageUrl(url);
+    if (!historyPath || !url) return;
     const now = Date.now();
     const existing = historyEntries.find(entry => entry.url === url);
     if (existing) {
@@ -555,6 +746,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   }
   function updateVisitTitle(url, title) {
     if (!historyPath || !title) return;
+    url = safeBrowserPageUrl(url);
     const existing = historyEntries.find(entry => entry.url === url);
     if (existing && existing.title !== title) {
       existing.title = String(title).slice(0, 500);
@@ -577,14 +769,54 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       .map(({ entry }) => ({ url: entry.url, title: entry.title, count: entry.count, lastVisit: entry.lastVisit,
         icon: historyIcons.get(historyHost(entry.url)) || "" }));
   }
-  async function ensureSystemMediaAccess() {
-    if (process.platform !== "darwin" || !systemPreferences || typeof systemPreferences.askForMediaAccess !== "function") return;
-    try {
-      await systemPreferences.askForMediaAccess("microphone");
-      await systemPreferences.askForMediaAccess("camera");
-    } catch (error) {
-      log(`system media access request failed: ${error.message}`);
+  // macOS asks on its own whether Mia may use the camera and microphone.
+  // Check every time a site is allowed, not only at the first Allow: a
+  // rebuilt or reinstalled Mia starts with no system answer, and without one
+  // the page gets no picture or sound and Mia never shows up in the system's
+  // camera and microphone lists. When the answer is No, say where to change it.
+  let systemMediaNotice = null;
+  async function ensureSystemMediaAccess(kinds) {
+    if (process.platform !== "darwin" || !systemPreferences || typeof systemPreferences.askForMediaAccess !== "function") return true;
+    const missing = [];
+    for (const kind of kinds) {
+      try {
+        if (!(await systemPreferences.askForMediaAccess(kind))) missing.push(kind);
+      } catch (error) {
+        log(`system media access request failed: ${error.message}`);
+        missing.push(kind);
+      }
     }
+    if (missing.length && !systemMediaNotice) {
+      const names = missing.map(kind => kind === "camera" ? "Camera" : "Microphone");
+      systemMediaNotice = dialog.showMessageBox(window, {
+        type: "warning",
+        title: names.join(" and "),
+        message: `Mia isn't allowed to use your ${names.join(" and ").toLowerCase()}`,
+        detail: `Turn on Mia in System Settings > Privacy & Security > ${names[0]}, then reload the page.`,
+        buttons: ["Open System Settings", "OK"],
+        defaultId: 0,
+        cancelId: 1,
+      }).then(result => {
+        const pane = missing[0] === "camera" ? "Privacy_Camera" : "Privacy_Microphone";
+        if (result && result.response === 0 && typeof shell.openExternal === "function") {
+          void shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?${pane}`).catch(() => {});
+        }
+      }).catch(() => {}).finally(() => { systemMediaNotice = null; });
+    }
+    return missing.length === 0;
+  }
+  // The kinds a camera/microphone request asks for, in macOS's names. Both
+  // when the request doesn't say.
+  function requestedMediaKinds(details) {
+    const types = Array.isArray(details && details.mediaTypes) ? details.mediaTypes : [];
+    const kinds = [];
+    if (types.includes("audio")) kinds.push("microphone");
+    if (types.includes("video")) kinds.push("camera");
+    return kinds.length ? kinds : ["microphone", "camera"];
+  }
+  function rememberMediaDecision(origin, allowed) {
+    mediaDecisions.set(origin, allowed);
+    persistMediaDecisions();
   }
   function decideMediaPermission(origin) {
     if (mediaDecisions.has(origin)) return Promise.resolve(mediaDecisions.get(origin));
@@ -593,23 +825,60 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       type: "question",
       title: "Microphone and camera",
       message: `Allow ${origin} to use your microphone and camera?`,
-      detail: "Mia remembers this choice for this site.",
-      buttons: ["Allow", "Block"],
+      detail: "Mia remembers Allow or Block for this site. You can change it later from the page's right-click menu.",
+      buttons: ["Allow", "Block", "Not Now"],
       defaultId: 0,
-      cancelId: 1,
-    }).then(async (result) => {
-      const allowed = result && result.response === 0;
-      mediaDecisions.set(origin, allowed);
-      persistMediaDecisions();
+      cancelId: 2,
+    }).then((result) => {
+      const response = result && result.response;
       mediaPrompts.delete(origin);
-      if (allowed) await ensureSystemMediaAccess();
-      return allowed;
+      if (response === 0 || response === 1) rememberMediaDecision(origin, response === 0);
+      return response === 0;
     }).catch(() => {
       mediaPrompts.delete(origin);
       return false;
     });
     mediaPrompts.set(origin, prompt);
     return prompt;
+  }
+  // The right-click menu item that changes a site's remembered choice. The
+  // page reloads so it asks again (after Allow) or lets go of the camera and
+  // microphone (after Block).
+  function mediaMenuItems(wc) {
+    const origin = mediaRequestOrigin(null, wc);
+    if (!origin || !mediaDecisions.has(origin)) return [];
+    const allowed = mediaDecisions.get(origin);
+    return [{
+      label: allowed ? "Block Camera and Microphone for This Site" : "Allow Camera and Microphone for This Site",
+      click: () => { rememberMediaDecision(origin, !allowed); if (!wc.isDestroyed()) wc.reload(); },
+    }];
+  }
+  // The same for a site's notifications. It is there on every https page, so
+  // a site can be listened to before it asks.
+  function notificationMenuItems(wc) {
+    const url = wc.isDestroyed() ? "" : wc.getURL();
+    if (!siteOrigin(url)) return [];
+    // For now a site's notifications are on in one workspace only.
+    if (siteNotifications.elsewhere(url)) {
+      return [{ label: "This Site's Notifications Are Set in Another Workspace", enabled: false }];
+    }
+    const decision = siteNotifications.decided(url);
+    const reload = () => { if (!wc.isDestroyed()) wc.reload(); };
+    if (decision && decision.mode !== "block") {
+      return [{ label: "Stop This Site's Notifications", click: () => { siteNotifications.set(url, { mode: "block" }); reload(); } }];
+    }
+    return [{
+      label: "Choose Where This Site's Notifications Go…",
+      click: () => {
+        const key = workspaceKey;
+        askSiteNotifications(siteOrigin(url), key).then((answer) => {
+          if (answer && key === workspaceKey && !wc.isDestroyed() && siteOrigin(wc.getURL()) === siteOrigin(url)) {
+            siteNotifications.set(url, answer);
+            reload();
+          }
+        }).catch(error => log(`browser site notification choice failed: ${error.message}`));
+      },
+    }];
   }
   function mediaRequestOrigin(details, contents) {
     const raw = (details && (details.securityOrigin || details.requestingUrl))
@@ -630,7 +899,12 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     if (permission !== "media") return callback(false);
     const origin = mediaRequestOrigin(details, contents);
     if (!origin) return callback(false);
-    decideMediaPermission(origin).then(callback).catch(() => callback(false));
+    // A screen share asks with no camera or microphone in it. The screen
+    // picker below is its prompt, so it doesn't need the camera choice too.
+    if (Array.isArray(details && details.mediaTypes) && details.mediaTypes.length === 0) return callback(true);
+    decideMediaPermission(origin)
+      .then(allowed => allowed && ensureSystemMediaAccess(requestedMediaKinds(details)))
+      .then(allowed => callback(allowed === true), () => callback(false));
   });
   profile.setPermissionCheckHandler((_contents, permission, requestingOrigin) => {
     if (permission === CLIPBOARD_WRITE || permission === "fullscreen") return true;
@@ -649,11 +923,49 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   });
   profile.setDevicePermissionHandler(() => false);
 
-  profile.setDisplayMediaRequestHandler((_request, callback) => {
-    callback({});
+  // Screen sharing. macOS 15 and later show the system's own picker and
+  // never call this. Everywhere else Mia lists the screens and windows in a
+  // native dialog; the choice applies to this one request. Only HTTPS pages
+  // can ask.
+  let displayPrompt = null;
+  async function chooseDisplaySource(request) {
+    let frameUrl = "";
+    try { frameUrl = (request && request.frame && request.frame.url) || ""; } catch (_) { /* The frame is gone. */ }
+    const origin = mediaRequestOrigin({ securityOrigin: (request && request.securityOrigin) || frameUrl }, null);
+    if (!origin || displayPrompt || !desktopCapturer || typeof desktopCapturer.getSources !== "function") return {};
+    const sources = (await desktopCapturer.getSources({ types: ["screen", "window"], thumbnailSize: { width: 0, height: 0 } }))
+      .filter(source => source && typeof source.id === "string");
+    const screens = sources.filter(source => source.id.startsWith("screen:"));
+    const choices = [...screens, ...sources.filter(source => !source.id.startsWith("screen:"))].slice(0, 6);
+    if (!choices.length) return {};
+    const labels = choices.map(source => source.id.startsWith("screen:")
+      ? (screens.length > 1 ? `Screen ${screens.indexOf(source) + 1}` : "Entire Screen")
+      : String(source.name || "Window").slice(0, 60));
+    displayPrompt = dialog.showMessageBox(window, {
+      type: "question",
+      title: "Share your screen",
+      message: `Share your screen with ${origin}?`,
+      detail: "Choose what to share.",
+      buttons: [...labels, "Cancel"],
+      defaultId: 0,
+      cancelId: labels.length,
+    }).finally(() => { displayPrompt = null; });
+    const result = await displayPrompt;
+    const source = result && choices[result.response];
+    if (!source) return {};
+    // Windows can also share the computer's sound; elsewhere it's picture only.
+    return { video: source, ...(request && request.audioRequested && process.platform === "win32" ? { audio: "loopback" } : {}) };
+  }
+  profile.setDisplayMediaRequestHandler((request, callback) => {
+    chooseDisplaySource(request).then(callback, (error) => {
+      log(`screen share request failed: ${error && error.message}`);
+      callback({});
+    });
   }, { useSystemPicker: true });
 
   function normalizeStoredTarget(value) {
+    // An app's address is kept as it is; the app is looked for when the tab loads.
+    if (isAppAddress(value)) return appAddress(parseAppAddress(value));
     if (isLocalFileTarget(value)) return normalizeLocalFileTarget(value, workspaceRoot);
     return normalizeTarget(value);
   }
@@ -661,6 +973,52 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   function normalizeNavigableTarget(value) {
     if (isLocalFileTarget(value)) return normalizeLocalFileTarget(value, workspaceRoot);
     return normalizeTarget(value);
+  }
+
+  // A page's "Open Claude" or "Join in Zoom" hands off to an app on the Mac
+  // through a link of that app's own kind (claude://, zoommtg://). Mia's
+  // browser opens only web pages, so such a link used to do nothing. Now the
+  // person is asked, as Chrome and Safari do, and only on the tab in front
+  // that no bot or Mia is driving; a link no app on the Mac opens, or one
+  // that reaches files, shares or the browser itself, stays blocked.
+  const BLOCKED_APP_LINK_SCHEMES = new Set([
+    "http", "https", "javascript", "file", "data", "blob", "about", "chrome", "chrome-extension",
+    "chrome-untrusted", "devtools", "view-source", "filesystem", "ws", "wss", "ftp", "sftp", "smb",
+    "afp", "nfs", "vnc", "ssh", "telnet", "x-apple.systempreferences", "applescript", "help",
+    "miamultiplayer", "mia", "mia-app", "electron",
+  ]);
+  const appNameForLink = typeof options.appNameForLink === "function" ? options.appNameForLink
+    : value => (app && typeof app.getApplicationNameForProtocol === "function" ? app.getApplicationNameForProtocol(value) : "");
+  function appLinkTarget(value) {
+    try {
+      const url = new URL(String(value || ""));
+      const scheme = url.protocol.replace(/:$/, "").toLowerCase();
+      if (!/^[a-z][a-z0-9+.-]{0,31}$/.test(scheme) || BLOCKED_APP_LINK_SCHEMES.has(scheme)) return null;
+      if (url.username || url.password || url.href.length > 4096) return null;
+      return url.href;
+    } catch (_) { return null; }
+  }
+  function askToOpenAppLink(tab, value) {
+    const target = appLinkTarget(value);
+    if (!target || tab.app || tab.id !== activeId
+      || (tab.actorOperationCount || 0) > 0 || (tab.botWork || 0) > 0 || tab.appLinkPrompt) return false;
+    let name = "";
+    try { name = String(appNameForLink(target) || "").replace(/\.app$/i, "").trim().slice(0, 80); } catch (_) { name = ""; }
+    if (!name) return false;
+    let site = "This page";
+    try { site = new URL(tab.view.webContents.getURL()).host || site; } catch (_) { /* keep the generic name */ }
+    tab.appLinkPrompt = true;
+    Promise.resolve(dialog.showMessageBox(window, {
+      type: "question", buttons: [`Open ${name}`, "Cancel"], defaultId: 0, cancelId: 1,
+      message: `Open ${name}?`, detail: `${site} wants to open ${name} on this Mac.`,
+    })).then(result => {
+      if (result && result.response === 0 && !disposed && tabs.get(tab.id) === tab) {
+        return shell.openExternal(target);
+      }
+      return null;
+    }).catch(error => log(`browser app link failed: ${error && error.message ? error.message : error}`))
+      .finally(() => { tab.appLinkPrompt = false; });
+    return true;
   }
 
   function applyNativeTheme(enabled) {
@@ -717,7 +1075,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       groups: groupList(),
       tabs: [...tabs.values()].slice(0, 50).map(tab => ({
         id: tab.id,
-        url: tab.url,
+        url: /^https?:\/\//i.test(tab.url) ? safeBrowserPageUrl(tab.url) : tab.url,
         title: tab.title,
         media: tab.media || null,
         groupId: tab.groupId || null,
@@ -735,19 +1093,14 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     }
   }
 
-  async function captureMediaState({ pause = false } = {}) {
+  async function captureMediaState() {
     await Promise.all([...tabs.values()].map(async (tab) => {
       const wc = tab.view.webContents;
-      if (wc.isDestroyed()) return;
+      // A sleeping tab has no page; it keeps the position it was saved with.
+      if (wc.isDestroyed() || tab.asleep) return;
       try {
         const media = await wc.executeJavaScript(`(() => {
-          const mediaNodes = [...document.querySelectorAll("audio,video")];
           const video = document.querySelector("video");
-          if (${pause ? "true" : "false"}) {
-            for (const mediaNode of mediaNodes) {
-              try { mediaNode.pause(); } catch (_) {}
-            }
-          }
           if (!video || !Number.isFinite(video.currentTime)) return null;
           return { currentTime: video.currentTime };
         })()`);
@@ -767,54 +1120,6 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       } catch (_) { /* Cross-origin or unloading pages simply keep no media position. */ }
     }));
     persistTabs();
-  }
-
-  function holdMediaPausedWhileHidden(tab) {
-    const wc = tab.view.webContents;
-    if (wc.isDestroyed()) return;
-    if (tab.hiddenMediaPlaybackGuard) {
-      wc.removeListener("media-started-playing", tab.hiddenMediaPlaybackGuard);
-    }
-    const enforceHiddenPause = () => {
-      if (wc.isDestroyed()) return;
-      return wc.executeJavaScript(`(() => {
-        if (!window.__miaosHiddenMediaGestureInstalled) {
-          window.__miaosHiddenMediaGestureInstalled = true;
-          window.__miaosAllowHiddenMediaPlayback = false;
-          const allowPlayback = () => { window.__miaosAllowHiddenMediaPlayback = true; };
-          document.addEventListener("pointerdown", allowPlayback, { capture: true, once: true });
-          document.addEventListener("keydown", allowPlayback, { capture: true, once: true });
-        }
-        if (window.__miaosAllowHiddenMediaPlayback === true) return "allowed";
-        for (const mediaNode of document.querySelectorAll("audio,video")) {
-          try { mediaNode.pause(); } catch (_) {}
-        }
-        return "paused";
-      })()`).then(result => {
-        if (result === "allowed" && tab.hiddenMediaPlaybackGuard && !wc.isDestroyed()) {
-          wc.removeListener("media-started-playing", tab.hiddenMediaPlaybackGuard);
-          tab.hiddenMediaPlaybackGuard = null;
-        }
-        return result;
-      }).catch(() => {});
-    };
-    tab.hiddenMediaPlaybackGuard = enforceHiddenPause;
-    wc.on("media-started-playing", enforceHiddenPause);
-    wc.executeJavaScript(`(() => {
-      window.__miaosHiddenMediaGestureInstalled = true;
-      window.__miaosAllowHiddenMediaPlayback = false;
-      const allowPlayback = () => { window.__miaosAllowHiddenMediaPlayback = true; };
-      document.addEventListener("pointerdown", allowPlayback, { capture: true, once: true });
-      document.addEventListener("keydown", allowPlayback, { capture: true, once: true });
-      for (const mediaNode of document.querySelectorAll("audio,video")) {
-        try { mediaNode.pause(); } catch (_) {}
-      }
-    })()`).catch(() => {});
-  }
-
-  function holdAllMediaPausedWhileHidden() {
-    for (const tab of tabs.values()) holdMediaPausedWhileHidden(tab);
-    void captureMediaState({ pause: true });
   }
 
   function restoreMediaState(tab) {
@@ -882,12 +1187,13 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   // mode when it goes up. A blank tab still replaces the closed one.
   let lastTabCloses = 0;
   let sessionGroupId = null;
-  const state = () => ({ workspace: baseStatePath ? workspaceKey : null, groups: groupList().map(group => ({ ...group, tabIds: groupTabs(group.id).map(tab => tab.id) })), selectedGroupId: tabs.get(activeId)?.groupId || null, actors: actorRuntime.list(), ownership: actorRuntime.list(), workProposal, activeId, lastTabCloses, download: downloadNotices.get(workspaceKey) || "", downloads: downloadList(), tabs: [...tabs.values()].map(tab => ({
+  const state = () => ({ chromeSignInAvailable: chromeHandoff.available(), chromeSignIn: chromeHandoff.status(), workspace: baseStatePath ? workspaceKey : null, groups: groupList().map(group => ({ ...group, tabIds: groupTabs(group.id).map(tab => tab.id) })), selectedGroupId: tabs.get(activeId)?.groupId || null, actors: actorRuntime.list(), ownership: actorRuntime.list(), workProposal, activeId, dock: docked.id === null ? null : { id: docked.id, mode: docked.mode, aspect: dockAspect() }, split: splitState(), lastTabCloses, download: downloadNotices.get(workspaceKey) || "", downloads: downloadList(), tabs: [...tabs.values()].map(tab => ({
     id: tab.id, url: tab.url, title: tab.title, error: tab.error, favicon: tab.favicon || null,
     groupId: tab.groupId || null,
     private: tab.private === true,
     lastActiveAt: tab.lastActiveAt || 0,
     active: tab.id === activeId,
+    asleep: !!tab.asleep,
     loading: tab.view.webContents.isLoading(), timing: tab.timing,
     canGoBack: tab.view.webContents.navigationHistory.canGoBack(),
     canGoForward: tab.view.webContents.navigationHistory.canGoForward(),
@@ -897,6 +1203,8 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   // A tab shows its bot as working while a command runs on it and briefly
   // after, so a burst of quick commands reads as one stretch of work.
   const BOT_WORK_LINGER_MS = 2500;
+  // How far left of the window a hidden tab waits.
+  const OFFSCREEN_GAP = 10000;
   const BOT_COMMAND_LIMIT_MS = options.botCommandLimitMs || 180000;
   reportClearedOperation = (kind, reason) => log(`browser busy cleared: ${kind}, ${reason}`);
   // A download that starts this soon after a bot's command on that tab is
@@ -925,9 +1233,12 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   let heldByRenderer = new Set();
   // Only a bot's own commands count. A page loading says nothing about who
   // asked for it: the tab may be one a bot used earlier and a person now.
+  // A page the person loads themselves ("page load") is theirs, even on a
+  // tab a bot used before; only a load a bot started ("bot page load") is bot work.
   function botDrivingTab(tab) {
-    return (tab.botWork || 0) > 0 || !!pendingBrowserOperations.get(tab.view.webContents)?.size
-      || Date.now() - (tab.botWorkAt || 0) < BOT_WORK_LINGER_MS;
+    if ((tab.botWork || 0) > 0 || Date.now() - (tab.botWorkAt || 0) < BOT_WORK_LINGER_MS) return true;
+    for (const entry of pendingBrowserOperations.get(tab.view.webContents)?.values() || []) if (entry.kind !== "page load") return true;
+    return false;
   }
   function glowWanted(tab) {
     if (!tab.botWorker) return null;
@@ -991,13 +1302,47 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   // covering the window over the tab now in front.
   function activateTab(id) {
     if (fullscreenId !== null && fullscreenId !== id) exitPageFullscreen();
+    // Picking the docked tab brings it back to the browser.
+    if (docked.id === id) undock();
+    // The tab leaving the front starts its time in the back now.
+    if (tabs.has(activeId)) tabs.get(activeId).usedAt = Date.now();
     activeId = id;
-    if (tabs.has(id)) tabs.get(id).lastActiveAt = ++lastActiveCounter;
+    if (tabs.has(id)) { tabs.get(id).lastActiveAt = ++lastActiveCounter; wakeTab(tabs.get(id)); }
     // The tab in front is never hidden inside a collapsed group.
     const group = groups.get(tabs.get(id)?.groupId);
     if (group) group.collapsed = false;
   }
 
+  // The tabs a pane can take by itself: pages not in the dock, used most
+  // recently first. Tabs are fenced per workspace, so all are this one's.
+  function splitCandidates() {
+    return [...tabs.values()].filter(tab => tab.url && tab.id !== docked.id && tab.id !== activeId)
+      .sort((a, b) => (b.lastActiveAt || 0) - (a.lastActiveAt || 0) || b.id - a.id).map(tab => tab.id);
+  }
+  function inPane(id) { return split.mode > 1 && split.slots.includes(id); }
+  // Keeps the panes in step with the tabs: a closed or docked tab leaves its
+  // pane, the active tab always has one (picking a tab not on show puts it in
+  // the first empty pane, else in the focused one), empty panes take the next
+  // tabs used, and every page on show is awake.
+  function settleSplit() {
+    if (split.mode === 1 || restoring) return;
+    split.slots = split.slots.map(id => (tabs.has(id) && id !== docked.id ? id : null));
+    if (tabs.has(activeId) && activeId !== docked.id) Object.assign(split, pickSlot(split.slots, split.focus, activeId));
+    split.slots = refillSlots(split.slots, splitCandidates());
+    for (const id of split.slots) if (id !== null) wakeTab(tabs.get(id));
+  }
+  function setSplitMode(value) {
+    const mode = splitMode(value);
+    split = mode === 1 ? { mode: 1, slots: [], focus: 0 }
+      : { mode, ...enterSplit(mode, tabs.has(activeId) ? activeId : null, splitCandidates()) };
+    splitByWorkspace.set(workspaceKey, split);
+    settleSplit();
+  }
+  function splitState() {
+    if (split.mode === 1) return { mode: 1, slots: [], rects: [] };
+    const slots = split.slots.map(id => (tabs.has(id) && id !== docked.id ? id : null));
+    return { mode: split.mode, slots, focus: Math.max(0, slots.indexOf(activeId)), rects: splitRects(bounds, split.mode) };
+  }
   function exitPageFullscreen() {
     const tab = tabs.get(fullscreenId);
     if (tab && !tab.view.webContents.isDestroyed()) {
@@ -1008,25 +1353,154 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   function layout() {
     if (disposed || window.isDestroyed()) return;
     const [width, height] = window.getContentSize();
+    // A hidden view can still take the mouse on macOS, so a tab that isn't
+    // shown also moves off the window, keeping its size so its page keeps its
+    // layout and can still be captured. Clicks then only reach the tab in front.
+    const hide = (tab, size) => {
+      tab.view.setVisible(false);
+      tab.view.setBounds({ x: -(size.width + OFFSCREEN_GAP), y: 0, width: size.width, height: size.height });
+    };
     const fullscreenTab = tabs.get(fullscreenId);
     if (fullscreenTab) {
       // A page in fullscreen (a video's ⤢ button) covers the whole window.
       for (const tab of tabs.values()) {
-        if (tab === fullscreenTab) tab.view.setBounds({ x: 0, y: 0, width, height });
-        tab.view.setVisible(tab === fullscreenTab);
+        if (tab !== fullscreenTab) { hide(tab, tab.captureBounds || { width: Math.max(1, width), height: Math.max(1, height) }); continue; }
+        tab.view.setBounds({ x: 0, y: 0, width, height });
+        tab.view.setVisible(true);
       }
       return;
     }
     const scale = shellScale();
-    const x = Math.min(width, Math.max(0, Math.round(bounds.x * scale)));
-    const y = Math.min(height, Math.max(0, Math.round(bounds.y * scale)));
-    const area = { x, y, width: Math.max(0, Math.min(width - x, Math.round(bounds.width * scale))),
-      height: Math.max(0, Math.min(height - y, Math.round(bounds.height * scale))) };
-    for (const tab of tabs.values()) {
-      if (area.width > 0 && area.height > 0) tab.captureBounds = area;
-      tab.view.setBounds(area.width > 0 && area.height > 0 ? area : (tab.captureBounds || { x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, height) }));
-      tab.view.setVisible(visible && tab.id === activeId && !!tab.url && !tab.error && area.width > 0 && area.height > 0);
+    const place = box => {
+      const x = Math.min(width, Math.max(0, Math.round(box.x * scale)));
+      const y = Math.min(height, Math.max(0, Math.round(box.y * scale)));
+      return { x, y, width: Math.max(0, Math.min(width - x, Math.round(box.width * scale))),
+        height: Math.max(0, Math.min(height - y, Math.round(box.height * scale))) };
+    };
+    const area = place(bounds);
+    if (area.width > 0 && area.height > 0) docked.area = area;
+    const dockTab = tabs.get(docked.id);
+    if (dockTab) {
+      const box = docked.bounds ? place(docked.bounds) : { x: 0, y: 0, width: 0, height: 0 };
+      const shown = docked.visible && box.width > 0 && box.height > 0 && !!dockTab.url;
+      if (shown) { dockTab.dockBox = box; dockTab.view.setBounds(box); dockTab.view.setVisible(true); void applyDockScale(dockTab, box); }
+      else hide(dockTab, dockTab.dockBox || dockTab.captureBounds || { width: Math.max(1, width), height: Math.max(1, height) });
     }
+    // Split view: each tab in a pane is shown in its own part of the area.
+    settleSplit();
+    const panes = split.mode > 1 ? splitRects(bounds, split.mode) : null;
+    for (const tab of tabs.values()) {
+      if (tab === dockTab) continue;
+      const pane = panes ? split.slots.indexOf(tab.id) : -1;
+      if (pane >= 0) {
+        const rect = panes[pane];
+        const box = place({ x: bounds.x + rect.x, y: bounds.y + rect.y, width: rect.width, height: rect.height });
+        const room = box.width > 0 && box.height > 0;
+        if (room) tab.captureBounds = box;
+        if (visible && !!tab.url && !tab.error && room) {
+          tab.view.setBounds(box);
+          tab.view.setVisible(true);
+        } else hide(tab, room ? box : (tab.captureBounds || { x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, height) }));
+        continue;
+      }
+      if (area.width > 0 && area.height > 0) tab.captureBounds = area;
+      const size = area.width > 0 && area.height > 0 ? area : (tab.captureBounds || { x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, height) });
+      if (visible && tab.id === activeId && !!tab.url && !tab.error && area.width > 0 && area.height > 0) {
+        tab.view.setBounds(size);
+        tab.view.setVisible(true);
+      } else hide(tab, size);
+    }
+  }
+  // Docking: the tab leaves the front for the dock below the chat and the
+  // browser shows the tab that would follow it on close. A playing video is
+  // docked on its own (its player is styled to fill the dock; the page's own
+  // fullscreen would take the whole window); any other page is docked whole,
+  // laid out at the browser's size and drawn smaller.
+  const DOCK_VIDEO_CSS = `[data-mia-pip]{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;transform:none!important;z-index:2147483647!important;background:#000!important}
+[data-mia-pip] :has(video),[data-mia-pip] video{position:absolute!important;inset:0!important;width:100%!important;height:100%!important;min-height:0!important;max-width:none!important;max-height:none!important;margin:0!important;transform:none!important}
+[data-mia-pip] video{object-fit:contain!important}
+html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important}`;
+  const DOCK_VIDEO_SCRIPT = `(() => {
+    const videos = [...document.querySelectorAll('video')].map(video => ({ video, box: video.getBoundingClientRect() }))
+      .filter(item => item.box.width > 80 && item.box.height > 45);
+    if (!videos.length) return false;
+    videos.sort((a, b) => (b.video.paused ? 0 : 1) - (a.video.paused ? 0 : 1) || b.box.width * b.box.height - a.box.width * a.box.height);
+    const { video, box } = videos[0];
+    // The player around the video keeps its own controls.
+    let target = video;
+    for (let up = video.parentElement; up && up !== document.body; up = up.parentElement) {
+      const r = up.getBoundingClientRect();
+      if (r.width > box.width * 1.05 + 4 || r.height > box.height * 1.25 + 4) break;
+      target = up;
+    }
+    document.querySelectorAll('[data-mia-pip]').forEach(node => node.removeAttribute('data-mia-pip'));
+    target.setAttribute('data-mia-pip', '');
+    return true;
+  })()`;
+  function dockAspect() {
+    if (docked.mode === "video") return 9 / 16;
+    const area = docked.area;
+    return area && area.width > 0 && area.height > 0 ? Math.min(1.5, Math.max(0.3, area.height / area.width)) : 0.625;
+  }
+  function dockTab(id) {
+    const tab = tabs.get(id);
+    if (!tab || !tab.url || tab.view.webContents.isDestroyed()) return;
+    if (docked.id === id) return;
+    wakeTab(tab);
+    if (docked.id !== null) undock();
+    if (fullscreenId === id) exitPageFullscreen();
+    docked.id = id; docked.mode = "page"; docked.applied = "";
+    if (activeId === id) {
+      const next = tabAfter(id);
+      activeId = null;
+      if (next !== undefined) activateTab(next);
+      else newTab();
+    }
+    const wc = tab.view.webContents;
+    wc.executeJavaScript(DOCK_VIDEO_SCRIPT, true).then(isVideo => {
+      if (docked.id !== id || disposed) return;
+      if (isVideo) {
+        docked.mode = "video"; clearDockScale(tab);
+        wc.insertCSS(DOCK_VIDEO_CSS).then(key => { if (docked.id === id) tab.dockCss = key; else wc.removeInsertedCSS(key).catch(() => {}); }).catch(() => {});
+      }
+      layout(); publish();
+    }).catch(() => {});
+  }
+  function undock({ closing = false } = {}) {
+    const tab = tabs.get(docked.id);
+    docked.id = null; docked.applied = "";
+    if (!tab || closing) return;
+    clearDockScale(tab);
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) return;
+    if (tab.dockCss) { wc.removeInsertedCSS(tab.dockCss).catch(() => {}); tab.dockCss = null; }
+    wc.executeJavaScript("document.querySelectorAll('[data-mia-pip]').forEach(node => node.removeAttribute('data-mia-pip'))").catch(() => {});
+  }
+  async function applyDockScale(tab, box) {
+    if (docked.mode !== "page" || docked.id !== tab.id) return;
+    const area = docked.area || { width: 1280, height: 800 };
+    const key = `${area.width}x${area.height}@${box.width}`;
+    if (docked.applied === key) return;
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed() || !wc.debugger) return;
+    if (!tab.dockDebugger) {
+      // A capture holding the debugger for a moment: try at the next layout.
+      if (wc.debugger.isAttached()) return;
+      try { wc.debugger.attach("1.3"); tab.dockDebugger = true; } catch (_) { return; }
+    }
+    docked.applied = key;
+    await wc.debugger.sendCommand("Emulation.setDeviceMetricsOverride", {
+      width: area.width, height: area.height, deviceScaleFactor: 0, mobile: false,
+      scale: Math.min(1, box.width / area.width),
+    }).catch(() => { if (docked.applied === key) docked.applied = ""; });
+  }
+  function clearDockScale(tab) {
+    if (!tab.dockDebugger) return;
+    tab.dockDebugger = false;
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed() || !wc.debugger.isAttached()) return;
+    wc.debugger.sendCommand("Emulation.clearDeviceMetricsOverride").catch(() => {})
+      .finally(() => { if (!wc.isDestroyed() && wc.debugger.isAttached() && !tab.dockDebugger) wc.debugger.detach(); });
   }
   function requestLayout() {
     if (disposed || window.isDestroyed()) return;
@@ -1042,12 +1516,16 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   // A focus this soon after the person pressed in a page is theirs.
   const PERSON_FOCUS_MS = 1000;
   const PERSON_LOAD_MS = 10000;
+  // How long a focus waits for the press that caused it before it counts as
+  // the page's own.
+  const PERSON_PRESS_WAIT_MS = 150;
+  function giveFocusBack(target = userFocus || window.webContents) {
+    if (disposed || !target || target.isDestroyed()) return;
+    if (target.isFocused && target.isFocused()) return;
+    target.focus();
+  }
   function restoreUserFocus(target = userFocus || window.webContents) {
-    setImmediate(() => {
-      if (disposed || !target || target.isDestroyed()) return;
-      if (target.isFocused && target.isFocused()) return;
-      target.focus();
-    });
+    setImmediate(() => giveFocusBack(target));
   }
   function focusLocation() {
     window.webContents.focus();
@@ -1105,8 +1583,60 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     if (typeof tab.errorTimer.unref === "function") tab.errorTimer.unref();
   }
 
+  // `app:name`: one of the person's apps as a tab. Its page runs in that app's
+  // own sandbox (its partition and files, none of the browser's sign-ins), so a
+  // tab takes a new view when it goes to an app or back to the web, and its
+  // back and forward list starts again there. Only Mia's own toolbar, a bot's
+  // browser call and a tab Mia restores come here: a web page can't open one.
+  function replaceView(tab) {
+    const old = tab.view, wc = old.webContents;
+    clearPendingLoadError(tab);
+    tab.sequence++; tab.snapshots.clear(); tab.vacuumElements = []; tab.timing = null; tab.waking = false;
+    window.contentView.removeChildView(old);
+    if (!wc.isDestroyed()) wc.close();
+    attachView(tab);
+  }
+  function setTabApp(tab, found) {
+    const before = tab.app ? tab.app.identity.partition : "";
+    tab.app = found || null;
+    if (before !== (found ? found.identity.partition : "")) replaceView(tab);
+  }
+  function findAppForTab(value) {
+    if (typeof resolveApp !== "function") throw new Error("Apps can't be opened in this window.");
+    return resolveApp(parseAppAddress(value));
+  }
+  function openApp(tab, value) {
+    const found = findAppForTab(value);
+    prepareAppSession(session.fromPartition(found.identity.partition), found.identity, found.root);
+    setTabApp(tab, found);
+    const target = found.address;
+    tab.asleep = null;
+    tab.url = target;
+    tab.title = found.name;
+    tab.error = "";
+    clearPendingLoadError(tab);
+    tab.favicon = null;
+    layout();
+    persistTabs();
+    trackBrowserOperation(tab.view.webContents, tab.view.webContents.loadURL(`${found.identity.origin}/`),
+      () => browserWorkSettled(tab), { kind: (tab.botWork || 0) > 0 ? "bot page load" : "page load" }).catch(error => reportLoadError(tab, target, error));
+    publish();
+    return target;
+  }
+  // A bot that asks for an app that isn't here is told which apps are, before a tab is made.
+  function requireAppForProtocol(value) {
+    if (!isAppAddress(value)) return;
+    try { findAppForTab(value); } catch (error) { throw protocolError("APP_NOT_FOUND", error.message); }
+  }
+  // Where a bot's or the person's own address goes: an app, or the web.
+  function openAddress(tab, value) {
+    return isAppAddress(value) ? openApp(tab, value) : navigate(tab, value);
+  }
+
   function navigate(tab, value) {
     const target = normalizeTarget(value);
+    if (tab.app) setTabApp(tab, null);
+    tab.asleep = null;
     tab.url = target;
     tab.error = "";
     clearPendingLoadError(tab);
@@ -1115,20 +1645,24 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     persistTabs();
     // Do not hold the toolbar IPC open until every page resource has loaded.
     trackBrowserOperation(tab.view.webContents, tab.view.webContents.loadURL(target),
-      () => browserWorkSettled(tab), { kind: "page load" }).catch(error => reportLoadError(tab, target, error));
+      () => browserWorkSettled(tab), { kind: (tab.botWork || 0) > 0 ? "bot page load" : "page load" }).catch(error => reportLoadError(tab, target, error));
     publish();
     return target;
   }
 
-  function openLocalFile(tab, value) {
-    const target = normalizeLocalFileTarget(value, workspaceRoot);
+  function openLocalFile(tab, value, { anyRoot = false } = {}) {
+    const target = normalizeLocalFileTarget(value, workspaceRoot, { anyRoot });
+    if (tab.app) setTabApp(tab, null);
+    // Remembered so a sleeping tab Mia opened outside the workspace can wake.
+    tab.anyRootFile = anyRoot;
+    tab.asleep = null;
     tab.url = target;
     tab.error = "";
     clearPendingLoadError(tab);
     layout();
     persistTabs();
     trackBrowserOperation(tab.view.webContents, tab.view.webContents.loadURL(target),
-      () => browserWorkSettled(tab), { kind: "page load" }).catch(error => reportLoadError(tab, target, error));
+      () => browserWorkSettled(tab), { kind: (tab.botWork || 0) > 0 ? "bot page load" : "page load" }).catch(error => reportLoadError(tab, target, error));
     publish();
     return target;
   }
@@ -1176,6 +1710,33 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     if (actor && actor.kind === "bot" && typeof actor.botId === "string"
         && /^[A-Za-z0-9_.:-]{1,120}$/.test(actor.botId)) return actor;
     throw unavailable();
+  }
+  // Shows a folder in the system file manager for Mia or a bot (see
+  // folder-open.cjs). Not a browser action, so it needs no tab and works
+  // whichever workspace is on screen; a bot only in its own run's folders.
+  async function protocolFolderOpen(params) {
+    const unavailable = () => protocolError("BROWSER_ACTOR_UNAVAILABLE",
+      "Mia could not verify this session, so the folder was not shown. Only a live chat with Mia or a bot can show folders.");
+    if (params[actorCapability] === true) throw protocolError("FORBIDDEN_FOR_ACTOR", "Browser workers cannot show folders.");
+    const sessionId = params.actor_session;
+    if (typeof sessionId !== "string" || !sessionId.trim() || sessionId.trim().length > 200
+        || typeof options.resolveActor !== "function") throw unavailable();
+    let actor;
+    try { actor = await options.resolveActor(sessionId.trim()); }
+    catch (_) { throw unavailable(); }
+    let roots;
+    if (actor && actor.kind === "mia" && actor.botId == null) roots = null;
+    else if (actor && actor.kind === "bot" && typeof actor.botId === "string") {
+      roots = Array.isArray(actor.folders) ? actor.folders.filter(folder => typeof folder === "string" && path.isAbsolute(folder)) : [];
+      if (!roots.length) throw protocolError("FOLDER_OPEN_REFUSED", "This bot run has no folder of its own to show.");
+    } else throw unavailable();
+    const requested = params.path === undefined ? params.folder : params.path;
+    let target;
+    try { target = resolveFolderOpenTarget(requested, { roots, home: os.homedir() }); }
+    catch (error) { throw protocolError(error.code || "FOLDER_OPEN_REFUSED", error.message); }
+    const result = await showInFileManager(shell, target);
+    log(`folder shown for ${actor.kind === "bot" ? `bot ${actor.botId}` : "Mia"}: ${result.opened}`);
+    return result;
   }
   // Every tab has exactly one controller. Tabs outside a bot-owned group are
   // Mia's; a bot-owned group assigns all of its tabs to that one bot.
@@ -1245,12 +1806,14 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       const previous = activeId;
       const focusBefore = userFocus;
       borrowingTabId = tab.id;
-      if (tab.id !== activeId) { activateTab(tab.id); layout(); publish(); }
+      // The docked tab is already on screen, so it stays in the dock.
+      const borrow = tab.id !== activeId && tab.id !== docked.id;
+      if (borrow) { activateTab(tab.id); layout(); publish(); }
       try {
         return await action();
       } finally {
         borrowingTabId = null;
-        if (activeId === tab.id && previous !== tab.id && tabs.has(previous)) activateTab(previous);
+        if (borrow && activeId === tab.id && previous !== tab.id && tabs.has(previous)) activateTab(previous);
         layout(); persistTabs(); publish();
         restoreUserFocus(focusBefore);
       }
@@ -1315,11 +1878,50 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   // Same page: same address, ignoring a trailing slash and the #fragment.
   function botTabAtAddress(actor, value) {
     let target;
-    try { target = normalizeTarget(value); } catch (_) { return null; }
+    try { target = isAppAddress(value) ? appAddress(parseAppAddress(value)) : normalizeTarget(value); } catch (_) { return null; }
     const key = address => String(address || "").replace(/#.*$/, "").replace(/\/+$/, "");
     return [...tabs.values()]
       .filter(tab => botOwnsTab(actor, tab) && key(tab.url) === key(target))
       .sort((a, b) => (b.botUsedAt || 0) - (a.botUsedAt || 0))[0] || null;
+  }
+
+  // Mia sees every tab, but changes a page only where the work is hers.
+  // Reading, screenshots and scrolling stay open to her everywhere.
+  const MIA_CHANGES = new Set(["navigate", "click", "fill", "eval", "key", "back", "forward", "reload", "stop"]);
+  const MIA_EDITS = new Set(["click", "fill", "eval", "key"]);
+  const BOT_ON_PAGE_MS = 10 * 60 * 1000;
+  const miaTaskTabs = new Map(); // session -> ids of tabs the person confirmed for it
+  function requireMiaMayChange(tab, method, params, session) {
+    if (!MIA_CHANGES.has(method) && !(method === "vacuum" && params.url) && method !== "tab_close") return;
+    const label = `Tab ${tab.id} ("${String(tab.title || tab.url || "New tab").slice(0, 80)}")`;
+    // 1. A bot's tab is the bot's.
+    const owner = tabController(tab);
+    if (owner.kind === "bot") {
+      throw protocolError("TAB_OWNED", `${label} belongs to the bot ${groups.get(tab.groupId)?.name || owner.botId}. You can read it, but only that bot works in it. `
+        + "Tell the person; they can give the tab group back to Mia from the group's menu.");
+    }
+    if (method === "tab_close") return;
+    // 2. The same page in a bot's tab, while that bot is on it.
+    const key = address => String(address || "").replace(/#.*$/, "").replace(/\/+$/, "");
+    const taken = MIA_EDITS.has(method) && /^(https?:|app:)/i.test(tab.url || "") && [...tabs.values()].find(other => other !== tab
+      && tabController(other).kind === "bot" && key(other.url) === key(tab.url)
+      && (botWorkPending(other) || Date.now() - (other.botWorkAt || 0) < BOT_ON_PAGE_MS));
+    if (taken) {
+      throw protocolError("BOT_HAS_PAGE", `The bot ${groups.get(taken.groupId)?.name || "in another tab"} has this same page open in its own tab and is working on it. `
+        + "Do not change it here. Tell the person the bot is already on it and ask what they want.");
+    }
+    // 3. A tab Mia did not open for this conversation needs a look first.
+    // An empty tab has nothing of the person's on it.
+    if (!/^(https?|file|app):/i.test(tab.url || "")) return;
+    if (tab.miaSession === session || miaTaskTabs.get(session)?.has(tab.id)) return;
+    if (params.for_this_request === true) {
+      if (!miaTaskTabs.has(session)) miaTaskTabs.set(session, new Set());
+      miaTaskTabs.get(session).add(tab.id);
+      return;
+    }
+    throw protocolError("TAB_NOT_IN_TASK", `${label} was already open; you did not open it for this conversation. Read it first. `
+      + "If what the person asked is clearly about this page, repeat the call with \"for_this_request\": true. "
+      + "If the page is about something else, or you are unsure, ask the person before changing anything. To work on a new page, open your own tab with ghost_tab_open.");
   }
 
   function protocolTabResult(tab) {
@@ -1612,6 +2214,50 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     throw protocolError("INVALID_REQUEST", "Unknown viewer method.");
   }
 
+  let picturing = Promise.resolve();
+  function pagePicture(address, width) {
+    const url = typeof address === "string" ? address.trim() : "";
+    if (!/^https?:\/\/\S+$/i.test(url) || url.length > 4096) return { error: "Only web pages can be pictured." };
+    // One page at a time, so a row of cards never loads a row of sites at once.
+    const next = picturing.then(async () => {
+      // The page is drawn off screen: it is never part of the window, so nobody sees it.
+      const page = new BrowserWindow({ show: false, width: 1280, height: 800, webPreferences: {
+        session: profile, sandbox: true, contextIsolation: true, nodeIntegration: false,
+        webSecurity: true, allowRunningInsecureContent: false, offscreen: true,
+      } });
+      const wc = page.webContents;
+      let timer, drawn = null;
+      // A link that turns out to be a file is dropped, never saved or asked about.
+      const noDownload = (event, _item, contents) => { if (contents === wc) event.preventDefault(); };
+      try {
+        profile.on("will-download", noDownload);
+        wc.on("paint", (_event, _dirty, image) => { drawn = image; });
+        wc.setAudioMuted(true);
+        wc.setWindowOpenHandler(() => ({ action: "deny" }));
+        const image = await Promise.race([
+          (async () => {
+            await wc.loadURL(url);
+            // A moment for the page to draw what it loaded.
+            await new Promise(resolve => setTimeout(resolve, 1200));
+            return drawn && !drawn.isEmpty() ? drawn : wc.capturePage();
+          })(),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), 20000); }),
+        ]);
+        if (!image || image.isEmpty()) return { picture: null };
+        const small = image.resize({ width: Math.min(width, image.getSize().width), quality: "good" });
+        return { picture: { url, dataUrl: `data:image/jpeg;base64,${small.toJPEG(55).toString("base64")}` } };
+      } catch (_) {
+        return { picture: null };
+      } finally {
+        clearTimeout(timer);
+        profile.removeListener("will-download", noDownload);
+        try { if (!page.isDestroyed()) page.destroy(); } catch (_) { /* already gone */ }
+      }
+    });
+    picturing = next.catch(() => {});
+    return next;
+  }
+
   async function captureHiddenPage(tab) {
     // capturePage() checks for a copyable surface before it requests frames in
     // Electron 44.2. Cold restored hidden views have never produced that surface.
@@ -1628,6 +2274,16 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       let timer, attached = false;
       try {
         if (!shared) { wc.debugger.attach("1.3"); attached = true; }
+        // On Linux a hidden view has a 0x0 viewport, so it never draws a frame
+        // and the capture times out. For this capture only, give the page the
+        // size it has when shown; the override is cleared before detaching.
+        if (!shared && process.platform === "linux") {
+          const size = tab.captureBounds && tab.captureBounds.width > 0 && tab.captureBounds.height > 0
+            ? tab.captureBounds : { width: 1280, height: 800 };
+          await wc.debugger.sendCommand("Emulation.setDeviceMetricsOverride", {
+            width: Math.round(size.width), height: Math.round(size.height), deviceScaleFactor: 1, mobile: false,
+          });
+        }
         const result = await Promise.race([
           wc.debugger.sendCommand("Page.captureScreenshot", { format: "png", captureBeyondViewport: false, fromSurface: true }),
           new Promise((_, reject) => { timer = setTimeout(() => reject(protocolError("BROWSER_TIMEOUT", "Assigned page capture timed out.")), PROTOCOL_SCRIPT_TIMEOUT_MS); }),
@@ -1639,6 +2295,9 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
         throw protocolError("CAPTURE_UNAVAILABLE", "Assigned page could not render capture pixels.");
       } finally {
         clearTimeout(timer);
+        if (attached && process.platform === "linux" && !wc.isDestroyed() && wc.debugger.isAttached()) {
+          await wc.debugger.sendCommand("Emulation.clearDeviceMetricsOverride").catch(() => {});
+        }
         // Never detach a debugger that was attached by another owner.
         if (attached && !wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach();
       }
@@ -2307,7 +2966,14 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     if (!session) throw protocolError("FORBIDDEN_FOR_ACTOR", "mia-app only runs inside a Mia chat turn.");
     if (tool === "browser_work_start") return protocolWorkCommand("work_start", args, session);
     const reading = recentPageRead(session) ? { url: miaPageRead.url, title: miaPageRead.title } : null;
-    const { result } = await appRequest("/api/mia-app/call", { method: "POST", timeoutMs: 170000, body: { tool, arguments: args, turn: session, ...(reading ? { reading } : {}) } });
+    const chatRead = tool === "chat_threads" || tool === "chat_read";
+    const workspace = workspaceKey;
+    const { result } = await appRequest("/api/mia-app/call", {
+      method: "POST", timeoutMs: 170000,
+      ...(chatRead && /^hub_[a-f0-9]{32}$/.test(workspace) ? { teamWorkspace: workspace } : {}),
+      body: { tool, arguments: args, turn: session, ...(reading ? { reading } : {}) },
+    });
+    if (chatRead && workspace !== workspaceKey) throw protocolError("BROWSER_OTHER_WORKSPACE", "The workspace changed during this read.");
     return result;
   }
   async function protocolCommand(method, params = {}) {
@@ -2323,6 +2989,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     if (!params || typeof params !== "object" || Array.isArray(params)) {
       throw protocolError("INVALID_PARAMS", "params must be an object.");
     }
+    if (method === "folder_open") return protocolFolderOpen(params);
     // Coordinator-dispatched browser work arrives already verified and bound
     // to one tab (actorRuntime); Ghost calls prove their bot session here.
     const actor = params[actorCapability] === true ? null : await protocolActor(params.actor_session);
@@ -2337,6 +3004,16 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       tab.botWork = Math.max(0, (tab.botWork || 0) - 1);
       tab.botWorkAt = Date.now();
     };
+    // Work ending on a tab is sent now and again once the linger has passed.
+    // The tab strip keeps a tab lit while its last state says a bot works
+    // there, so that second state is what lets the glow go off.
+    const settleBotWork = worked => {
+      publish();
+      setTimeout(() => {
+        for (const tab of worked) if (tabs.has(tab.id)) syncBotGlow(tab);
+        publish();
+      }, BOT_WORK_LINGER_MS + 50).unref?.();
+    };
     // As a command starts on a page, the tab shows who is working there
     // (Mia or a bot): the glow, the working dot and Take over.
     const touch = tab => {
@@ -2346,7 +3023,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       const hardLimit = setTimeout(() => {
         log(`browser busy cleared: tab ${tab.id} bot command ${method} passed ${Math.round(BOT_COMMAND_LIMIT_MS / 1000)}s`);
         releaseBotWork(tab);
-        publish();
+        settleBotWork([tab]);
       }, BOT_COMMAND_LIMIT_MS);
       hardLimit.unref?.();
       commandLimits.set(tab, hardLimit);
@@ -2368,13 +3045,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       for (const tab of touched) {
         releaseBotWork(tab);
       }
-      if (touched.size) {
-        publish();
-        setTimeout(() => {
-          for (const tab of touched) if (tabs.has(tab.id)) syncBotGlow(tab);
-          publish();
-        }, BOT_WORK_LINGER_MS + 50).unref?.();
-      }
+      if (touched.size) settleBotWork([...touched]);
     }
   }
 
@@ -2426,18 +3097,21 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     if (method === "tab_open") {
       // A bot asking for a page it already has open gets that tab back
       // instead of a duplicate.
+      if (params.url) requireAppForProtocol(params.url);
       const existing = actor && params.url ? botTabAtAddress(actor, params.url) : null;
       if (existing) {
         existing.botUsedAt = ++botUseCounter;
         touch(existing);
+        await wakeForBot(existing, params.signal);
         return { ...protocolTabResult(existing), reused: true };
       }
       // A bot's new tab opens behind, so it never takes the tab in front, and it
       // doesn't touch the bot's other tabs, so they don't need to be idle.
       const tab = actor ? newTab(undefined, { activate: false }) : newTab();
       if (actor) placeInBotGroup(tab, actor);
+      else tab.miaSession = actorSession;
       touch(tab);
-      if (params.url) navigate(tab, params.url);
+      if (params.url) openAddress(tab, params.url);
       await waitForProtocolPage(tab, params.wait || "load", params.signal);
       return protocolTabResult(tab);
     }
@@ -2455,6 +3129,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     if (method === "tab_close") {
       const tab = protocolTab(params.tab_id);
       if (actor && !botOwnsTab(actor, tab)) throw protocolError("TAB_NOT_FOUND", `Tab ${tab.id} is not one of your tabs.`);
+      if (!actor && params[actorCapability] !== true) requireMiaMayChange(tab, method, params, actorSession);
       closeTab(tab.id);
       return { closed: true, tab_id: tab.id };
     }
@@ -2489,10 +3164,14 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       if (typeof filePath !== "string" || !filePath.trim()) {
         throw protocolError("INVALID_PARAMS", "path is required.");
       }
-      const target = normalizeLocalFileTarget(filePath, workspaceRoot);
+      // Mia may open an existing file anywhere on the computer; bots stay
+      // inside the workspace.
+      const anyRoot = actor === null;
+      const target = normalizeLocalFileTarget(filePath, workspaceRoot, { anyRoot });
       const tab = actor ? newTab(undefined, { activate: false }) : newTab();
       if (actor) placeInBotGroup(tab, actor);
-      openLocalFile(tab, target);
+      else tab.miaSession = actorSession;
+      openLocalFile(tab, target, { anyRoot });
       // A Ghost command is an app-owned browser entry point, so surface the
       // native browser panel even when the user was still in chat.
       openBrowserSurface();
@@ -2513,13 +3192,20 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     if (actor) {
       tab = botProtocolTab(actor, method, params.tab_id);
     } else {
-      if (!tabs.size) newTab();
+      if (!tabs.size) newTab().miaSession = actorSession;
       tab = protocolTab(params.tab_id);
+      // A worker bound to its tab is already held to that one tab.
+      if (params[actorCapability] !== true) requireMiaMayChange(tab, method, params, actorSession);
     }
+    delete params.for_this_request;
     touch(tab);
+    // A bot's own navigation loads the page it wants; anything else needs
+    // the page the tab was on, so a sleeping tab loads first.
+    if (method !== "navigate") await wakeForBot(tab, params.signal);
     if (method === "navigate") {
       if (!params.url) throw protocolError("INVALID_PARAMS", "url is required.");
-      navigate(tab, params.url);
+      requireAppForProtocol(params.url);
+      openAddress(tab, params.url);
       await waitForProtocolPage(tab, params.wait || "none", params.signal);
       return protocolTabResult(tab);
     }
@@ -2530,7 +3216,8 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     }
     if (method === "vacuum") {
       if (params.url) {
-        navigate(tab, params.url);
+        requireAppForProtocol(params.url);
+        openAddress(tab, params.url);
         await waitForProtocolPage(tab, params.wait || "load", params.signal);
       }
       if (actor && !botOwnsTab(actor, tab)) throw protocolError("TAB_NOT_FOUND", "This tab is no longer assigned to this bot.");
@@ -2611,9 +3298,13 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       // Both capture paths target this exact WebContents; never select/show
       // the tab or capture the containing BrowserWindow.
       let image;
+      // A docked tab carries the dock's device-metrics override. While the dock
+      // is off screen, Page.captureScreenshot on that page never gets a frame
+      // and times out; capturePage still returns the page at its emulated
+      // size, shown or hidden, so the docked tab always uses it.
       // Viz may not have allocated a surface immediately after first layout.
       // Retry only this tab, without showing it or changing human selection.
-      if (!visible || activeId !== tab.id) image = await captureHiddenPage(tab);
+      if (tab.id !== docked.id && (!visible || activeId !== tab.id)) image = await captureHiddenPage(tab);
       else for (let attempt = 0; attempt < 4; attempt++) {
         if (wc.isDestroyed()) throw protocolError("TAB_CLOSED", "Assigned tab closed during capture.");
         if (tab.sequence !== generation) throw protocolError("TAB_NAVIGATED", "Document changed during capture.");
@@ -2726,57 +3417,93 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     for (const item of order) tabs.set(item.id, item);
     return true;
   }
-  // In a shared session a new tab belongs to the session. Otherwise it joins
-  // the group of the tab in front, reusing its blank tab, unless that group's
-  // bot is working: the bot steers every tab in its group, so the person's new
-  // tab then opens on its own.
+  // In a shared session a new tab belongs to the session. Otherwise + and
+  // Cmd+T open a tab of its own, outside every group, as in Chrome: the tab in
+  // front's group gets new tabs only from its own links, New Tab to the
+  // Right and Duplicate.
   function newSessionOrPlainTab() {
-    const front = tabs.get(activeId);
-    const frontGroup = front && groups.has(front.groupId) && !groupTabs(front.groupId).find(browserWorkPending) ? front.groupId : null;
-    const groupId = sessionGroupId && groups.has(sessionGroupId) ? sessionGroupId : frontGroup;
-    if (!groupId) return newTab();
+    const groupId = sessionGroupId && groups.has(sessionGroupId) ? sessionGroupId : null;
+    if (!groupId) return newTab(undefined, { groupId: null });
     const members = groupTabs(groupId);
     const blank = members.find(item => !item.url);
     if (blank) { activateTab(blank.id); layout(); persistTabs(); return blank; }
     return newTab(undefined, { after: members.at(-1)?.id, groupId });
   }
-  function newTab(value, options = {}) {
-    if (value) normalizeStoredTarget(value);
-    const groupId = groups.has(options.groupId) ? options.groupId
-      : options.groupId === undefined && groups.has(tabs.get(options.after)?.groupId) ? tabs.get(options.after).groupId : null;
-    if (!restoring) requireGroupIdle(groupId, options.pagesMayLoad === true);
-    const view = new WebContentsView({ webPreferences: {
+  // Sleeping tabs. A tab that has been in the back for a while gives its page
+  // back, as Chrome's Memory Saver does. Its place in the strip, its title,
+  // icon and back/forward list stay, and the page loads again when the tab
+  // comes to the front or a bot uses it. A tab that is playing, docked,
+  // shared in a session or being worked on never sleeps.
+  function canSleep(tab) {
+    if (!tab.url || tab.asleep || tab.id === activeId || tab.id === docked.id || tab.id === fullscreenId || inPane(tab.id)) return false;
+    if (sessionGroupId && tab.groupId === sessionGroupId) return false;
+    // A site Mia catches notifications from says nothing while it sleeps.
+    if (siteNotifications.listening(tab.url)) return false;
+    if ((tab.botWork || 0) > 0 || (tab.actorOperationCount || 0) > 0 || heldByRenderer.has(tab.id)) return false;
+    if (actorRuntime.list().some(actor => actor.tabId === tab.id)) return false;
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed() || tab.mediaPlaying) return false;
+    return !(wc.isCurrentlyAudible?.() || wc.isBeingCaptured?.() || wc.isDevToolsOpened?.());
+  }
+  function sleepTab(tab) {
+    if (!canSleep(tab)) return false;
+    const old = tab.view, wc = old.webContents;
+    let entries = [], index = 0;
+    try { entries = wc.navigationHistory.getAllEntries(); index = wc.navigationHistory.getActiveIndex(); }
+    catch (_) { /* It wakes at its address, without its back/forward list. */ }
+    tab.asleep = { entries: Array.isArray(entries) ? entries : [], index };
+    clearPendingLoadError(tab);
+    tab.sequence++; tab.snapshots.clear(); tab.vacuumElements = []; tab.timing = null; tab.waking = false;
+    window.contentView.removeChildView(old);
+    wc.close();
+    attachView(tab);
+    return true;
+  }
+  // Returns true when the tab was asleep and is now loading.
+  function wakeTab(tab) {
+    const saved = tab && tab.asleep;
+    if (!saved) return false;
+    tab.asleep = null; tab.usedAt = Date.now(); tab.waking = true;
+    const wc = tab.view.webContents, target = tab.url;
+    try {
+      if (isAppAddress(target)) openApp(tab, target);
+      else if (saved.entries.length && typeof wc.navigationHistory.restore === "function") {
+        trackBrowserOperation(wc, wc.navigationHistory.restore({ entries: saved.entries, index: saved.index }),
+          () => browserWorkSettled(tab), { kind: "page load" }).catch(error => reportLoadError(tab, target, error));
+      } else if (isLocalFileTarget(target)) openLocalFile(tab, target, { anyRoot: tab.anyRootFile === true });
+      else navigate(tab, target);
+    } catch (error) { tab.waking = false; showLoadError(tab, target, error.message, false); }
+    return true;
+  }
+  async function wakeForBot(tab, signal) {
+    if (wakeTab(tab) || tab.waking) await waitForProtocolPage(tab, "load", signal);
+  }
+  function sleepIdleTabs(now = Date.now()) {
+    if (disposed) return 0;
+    const used = tab => Math.max(tab.usedAt || 0, tab.botWorkAt || 0);
+    // The tab in front stays awake, and so do the ones used last. A tab that
+    // cannot sleep (playing, shared, a bot's) does not take one of those places.
+    const idle = [...tabs.values()].filter(canSleep).sort((a, b) => used(b) - used(a) || b.id - a.id);
+    let slept = 0;
+    for (const tab of idle.slice(AWAKE_TABS - 1)) if (now - used(tab) >= TAB_SLEEP_AFTER_MS && sleepTab(tab)) slept++;
+    if (slept) { log(`browser tabs put to sleep: ${slept}`); layout(); publish(); }
+    return slept;
+  }
+  const sleepTimer = setInterval(() => sleepIdleTabs(), Math.min(30000, TAB_SLEEP_AFTER_MS));
+  sleepTimer.unref?.();
+  // A tab's page: its view and everything Mia listens for on it. A sleeping
+  // tab gets a fresh, empty one, which has no page process until it loads.
+  function attachView(tab) {
+    // An app's page gets the app sandbox's own view: no preload, its own partition.
+    const appTab = tab.app || null;
+    const view = new WebContentsView({ webPreferences: appTab ? appWebPreferences(appTab.identity.partition) : {
       session: profile, sandbox: true, contextIsolation: true, nodeIntegration: false,
       webSecurity: true, allowRunningInsecureContent: false,
       // Completes window.chrome and navigator.userAgentData the way real
       // Chrome pages see them; Google's sign-in checks for both.
       preload: path.join(__dirname, "google-oauth-preload.cjs"),
     } });
-    const requestedId = Number(options.id);
-    const id = Number.isInteger(requestedId) && requestedId > 0 && !tabs.has(requestedId)
-      ? requestedId
-      : nextId;
-    nextId = Math.max(nextId, id + 1);
-    const tab = {
-      id, view, url: "", title: typeof options.title === "string" && options.title.trim()
-        ? options.title.slice(0, 500) : "New tab", error: "", favicon: null, faviconPending: false,
-      faviconRequest: 0, timing: null, sequence: 0, vacuumElements: [], snapshots: new Map(), crashed: false,
-      media: options.media || null,
-      // Stays on this computer during a shared session; what it opens does too.
-      private: options.private === true || tabs.get(options.after)?.private === true,
-      // A tab opened from a grouped tab (a link, New Tab to the Right,
-      // Duplicate) joins its opener's group.
-      groupId,
-      restoreMediaPending: !!options.media,
-      mediaRestoreTarget: null,
-      mediaRestoreUntil: 0,
-      restoredMediaPlaybackGuard: null,
-      hiddenMediaPlaybackGuard: null,
-    };
-    tabs.set(tab.id, tab);
-    // A link opened from a page goes immediately after its source tab.
-    if (tabs.has(options.after)) moveTab(tab.id, [...tabs.keys()].indexOf(options.after) + 1);
-    if (options.activate !== false || activeId === null) activateTab(tab.id);
+    tab.view = view;
     window.contentView.addChildView(view);
     view.setBackgroundColor(darkTheme ? "#0B0A09" : "#ffffff");
     const wc = view.webContents;
@@ -2788,6 +3515,10 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       // Where this person's pointer is, for teammates in a shared session.
       if (mouse.type === "mouseMove" || mouse.type === "mouseDown") tab.pointer = { x: mouse.x, y: mouse.y, at: Date.now() };
       if (mouse.type === "mouseDown") tab.personPressedAt = Date.now();
+      // Pressing in another pane's page makes that tab the active one.
+      if (mouse.type === "mouseDown" && tab.id !== activeId && inPane(tab.id)) {
+        activateTab(tab.id); layout(); persistTabs(); publish();
+      }
       if (mouse.type !== "mouseDown" || tab.id !== activeId) return;
       if (heldByRenderer.has(tab.id) || (tab.botWork || 0) > 0 || tab.actorOperationCount > 0) {
         groupBotEvent({ action: "page-click", tabId: tab.id });
@@ -2801,19 +3532,59 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     // in front while a bot works there, or while the person's focus is in
     // Mia (the chat, the address bar), unless they just clicked into the
     // page or picked or loaded it themselves.
+    // A click focuses the page before its press reaches before-mouse-event
+    // (the window focuses the clicked view first, then hands it the mouse
+    // down), so the decision waits one turn, for that press to arrive.
+    // Deciding at once gave the focus of every click from the chat back to
+    // the chat: the click did nothing. The press can also land a little
+    // after that turn (a busy page, a frame from another site), so with the
+    // person's focus in Mia and no bot at work the decision waits a moment
+    // more for it before giving focus back.
     wc.on("focus", () => {
       if (borrowingTabId === tab.id) return;
-      const theirs = Date.now() - (tab.personPressedAt || 0) < PERSON_FOCUS_MS;
-      const taken = !theirs && ((tab.botWork || 0) > 0 || userFocus === window.webContents);
-      if (tab.id === activeId && !taken) userFocus = wc;
-      else restoreUserFocus();
+      const decide = (waited) => {
+        if (disposed || wc.isDestroyed() || tab.view.webContents !== wc) return;
+        const theirs = Date.now() - (tab.personPressedAt || 0) < PERSON_FOCUS_MS;
+        const botAtWork = (tab.botWork || 0) > 0;
+        const inFront = tab.id === activeId;
+        if (inFront && (theirs || (!botAtWork && userFocus !== window.webContents))) { userFocus = wc; return; }
+        // A page in another pane waits for its press too: the press makes it
+        // the active tab, and then the focus is the person's.
+        if ((inFront || inPane(tab.id)) && !botAtWork && !waited) { setTimeout(() => decide(true), PERSON_PRESS_WAIT_MS); return; }
+        // The person moved on while this waited: nothing to give back.
+        if (waited && wc.isFocused && !wc.isFocused()) return;
+        giveFocusBack();
+      };
+      setImmediate(() => decide(false));
     });
     wc.on("found-in-page", (_event, result) => {
       if (tab.id === activeId) window.webContents.send("miaos-browser-find-result", {
         matches: result.matches, activeMatchOrdinal: result.activeMatchOrdinal,
       });
     });
-    wc.setWindowOpenHandler(({ url, disposition }) => {
+    // When Mia itself is the OS default browser, Clerk's finish page can
+    // arrive in a Mia tab. Only that page may return the pending desktop
+    // callback; the desktop auth flow still checks its one-time state.
+    const handOffClerkCallback = value => {
+      if (typeof onClerkAuthCallback !== "function" || tab.id !== activeId
+        || (tab.actorOperationCount || 0) > 0 || (tab.botWork || 0) > 0
+        || !isClerkFinishPage(wc.getURL()) || !isClerkCallbackNavigation(value)) return false;
+      if (tab.clerkCallbackPending) return true;
+      tab.clerkCallbackPending = true;
+      Promise.resolve().then(() => onClerkAuthCallback(value)).then(accepted => {
+        tab.clerkCallbackPending = false;
+        if (accepted && tabs.get(tab.id) === tab) closeTab(tab.id);
+      }).catch(() => { tab.clerkCallbackPending = false; });
+      return true;
+    };
+    // An app stays on its own pages. A web link it opens becomes a tab beside
+    // it, and only when the person just used the app (app-sandbox.cjs).
+    if (appTab) configureAppContents(wc, {
+      host: appTab.identity.host,
+      openFromApp: createWebLinkGate(url => { try { newTab(url, { after: tab.id }); } catch (_) { /* Deny non-web targets. */ } }),
+    });
+    else wc.setWindowOpenHandler(({ url, disposition }) => {
+      if (handOffClerkCallback(url)) return { action: "deny" };
       // A page a bot or Mia is driving may hand off through a popup (a flight
       // site's "Continue to book" opens the airline). It never becomes a
       // window or takes the front. A worker bound to this one tab follows it
@@ -2855,11 +3626,13 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       } catch (_) { /* Invalid targets are denied below. */ }
       // Cmd/Ctrl+click arrives as "background-tab": open it without leaving
       // this page. Cmd+Shift+click and target=_blank links switch to it.
+      if (askToOpenAppLink(tab, url)) return { action: "deny" };
       try { newTab(url, { activate: disposition !== "background-tab", after: tab.id }); } catch (_) { /* Block non-web schemes and local-file popups. */ }
       return { action: "deny" };
     });
     const guard = (event) => {
-      try { normalizeNavigableTarget(event.url); } catch (_) { event.preventDefault(); }
+      if (handOffClerkCallback(event.url)) { event.preventDefault(); return; }
+      try { normalizeNavigableTarget(event.url); } catch (_) { event.preventDefault(); askToOpenAppLink(tab, event.url); }
     };
     wc.on("did-create-window", child => {
       const popup = child.webContents;
@@ -2889,8 +3662,10 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
         if (!wc.isDestroyed()) wc.removeListener("destroyed", closePopup);
       });
     });
-    wc.on("will-navigate", guard);
-    wc.on("will-redirect", guard);
+    if (!appTab) {
+      wc.on("will-navigate", guard);
+      wc.on("will-redirect", guard);
+    }
     wc.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
       if (mainFrame) clearPresenceTargets(tab);
       if (mainFrame && !inPlace) {
@@ -2908,7 +3683,10 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       publish();
     });
     wc.on("did-start-loading", publish);
-    wc.on("did-stop-loading", () => { collectTiming(tab); publish(); });
+    wc.on("did-stop-loading", () => { tab.waking = false; collectTiming(tab); publish(); });
+    // A page that is playing (a call, a video) is in use even when silent.
+    wc.on("media-started-playing", () => { tab.mediaPlaying = true; });
+    wc.on("media-paused", () => { tab.mediaPlaying = false; });
     wc.on("dom-ready", () => {
       tab.presenceStylePromise = null; collectTiming(tab);
       // Presence lives only in pages with bound browser work.
@@ -2939,7 +3717,8 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     });
     const navigated = (_event, url, isMainFrame = true) => {
       if (!isMainFrame) return;
-      tab.url = url;
+      // An app's tab keeps the app's address, whichever of its pages shows.
+      tab.url = appTab ? appTab.address : url;
       if (!tab.restoreMediaPending) {
         if (tab.restoredMediaPlaybackGuard && !wc.isDestroyed()) {
           wc.removeListener("media-started-playing", tab.restoredMediaPlaybackGuard);
@@ -2949,7 +3728,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       }
       tab.error = ""; persistTabs(); layout(); publish();
     };
-    wc.on("did-navigate", (_event, url) => { navigated(_event, url); recordVisit(url, tab.title); });
+    wc.on("did-navigate", (_event, url) => { navigated(_event, url); if (!appTab) recordVisit(url, tab.title); });
     wc.on("did-navigate-in-page", (event, url, mainFrame) => {
       if (mainFrame) {
         tab.sequence++;
@@ -2969,6 +3748,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     wc.on("enter-html-full-screen", () => enterPageFullscreen(tab));
     wc.on("leave-html-full-screen", () => leavePageFullscreen(tab));
     wc.on("render-process-gone", () => {
+      if (tab.view !== view) return; // The page a sleeping tab gave back.
       tab.crashed = true; tab.sequence++; tab.snapshots.clear();
       tab.error = "This tab stopped responding. Reload to try again."; layout(); publish();
     });
@@ -2987,12 +3767,57 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       items.push({ label: "Back", enabled: wc.navigationHistory.canGoBack(), click: () => wc.navigationHistory.goBack() },
         { label: "Forward", enabled: wc.navigationHistory.canGoForward(), click: () => wc.navigationHistory.goForward() },
         { label: "Reload", click: () => wc.reload() },
+        ...mediaMenuItems(wc),
+        ...notificationMenuItems(wc),
         { type: "separator" }, ...printMenuItems(tab));
       Menu.buildFromTemplate(items).popup({ window });
     });
-    if (value) {
+  }
+  function newTab(value, options = {}) {
+    // A link or a popup of a page comes through here too, and never opens an app.
+    if (value && isAppAddress(value) && options.allowApp !== true) throw new Error("Use an HTTP or HTTPS address without embedded credentials.");
+    if (value) normalizeStoredTarget(value);
+    const groupId = groups.has(options.groupId) ? options.groupId
+      : options.groupId === undefined && groups.has(tabs.get(options.after)?.groupId) ? tabs.get(options.after).groupId : null;
+    if (!restoring) requireGroupIdle(groupId, options.pagesMayLoad === true);
+    const requestedId = Number(options.id);
+    const id = Number.isInteger(requestedId) && requestedId > 0 && !tabs.has(requestedId)
+      ? requestedId
+      : nextId;
+    nextId = Math.max(nextId, id + 1);
+    const tab = {
+      id, view: null, url: "", title: typeof options.title === "string" && options.title.trim()
+        ? options.title.slice(0, 500) : "New tab", error: "", favicon: null, faviconPending: false,
+      faviconRequest: 0, timing: null, sequence: 0, vacuumElements: [], snapshots: new Map(), crashed: false,
+      media: options.media || null,
+      // Stays on this computer during a shared session; what it opens does too.
+      private: options.private === true || tabs.get(options.after)?.private === true,
+      // A tab opened from a grouped tab (a link, New Tab to the Right,
+      // Duplicate) joins its opener's group.
+      groupId,
+      restoreMediaPending: !!options.media,
+      mediaRestoreTarget: null,
+      mediaRestoreUntil: 0,
+      restoredMediaPlaybackGuard: null,
+    };
+    attachView(tab);
+    tabs.set(tab.id, tab);
+    // A link opened from a page goes immediately after its source tab.
+    if (tabs.has(options.after)) moveTab(tab.id, [...tabs.keys()].indexOf(options.after) + 1);
+    if (options.activate !== false || activeId === null) activateTab(tab.id);
+    tab.usedAt = Date.now();
+    if (value && options.asleep === true) {
+      // Opens asleep: its page loads when it comes to the front or a bot uses it.
+      tab.url = isLocalFileTarget(value) ? value : normalizeStoredTarget(value);
+      tab.asleep = { entries: [], index: 0 };
+      try { tab.favicon = historyIcons.get(historyHost(tab.url)) || null; } catch (_) { /* no icon yet */ }
+      if (tab.id === activeId && !restoring) wakeTab(tab);
+    } else if (value) {
       if (isLocalFileTarget(value)) openLocalFile(tab, value);
-      else navigate(tab, value);
+      else if (isAppAddress(value)) {
+        // An app that is gone leaves the tab, with the reason on it.
+        try { openApp(tab, value); } catch (error) { tab.url = normalizeStoredTarget(value); showLoadError(tab, tab.url, error.message, false); }
+      } else navigate(tab, value);
     }
     layout(); persistTabs(); publish();
     if (tab.id === activeId) focusTabWebContents(tab);
@@ -3143,7 +3968,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     items.push(
       { type: "separator" },
       { label: "Reload", enabled: !!tab.url, click: menuAction(() => { tab.error = ""; tab.view.webContents.reload(); }) },
-      { label: "Duplicate", enabled: !!tab.url, click: menuAction(() => newTab(tab.url, { after: tabId })) },
+      { label: "Duplicate", enabled: !!tab.url, click: menuAction(() => newTab(tab.url, { after: tabId, allowApp: true })) },
       { type: "separator" },
       { label: "Save Page as Artifact", enabled: /^https?:/i.test(tab.url || ""), click: menuAction(() => {
         savePageCopy(tab).then(
@@ -3160,6 +3985,15 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     );
     items.push({ type: "separator" }, ...closedTabMenuItems());
     Menu.buildFromTemplate(items).popup({ window });
+  }
+  // One page, two side by side or four in a grid, under the bar's button.
+  // The renderer draws the line icons (in the bar's style and theme) as PNGs.
+  function showSplitMenu({ icons, x, y } = {}) {
+    const icon = mode => menuIcon(icons && typeof icons === "object" ? icons[mode] : undefined);
+    const item = (mode, label) => ({ label, type: "radio", checked: split.mode === mode, icon: icon(mode),
+      click: menuAction(() => setSplitMode(mode)) });
+    const at = Number.isFinite(x) && Number.isFinite(y) ? { x: Math.round(x), y: Math.round(y) } : {};
+    Menu.buildFromTemplate([item(1, "One page"), item(2, "Two side by side"), item(4, "Four in a grid")]).popup({ window, ...at });
   }
   // Gives a group to a bot (or back to Mia with null). An unnamed group takes
   // the bot's name so the label says who works there.
@@ -3310,9 +4144,9 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     if (!entry) return null;
     const after = tabs.has(entry.afterId) ? { after: entry.afterId } : {};
     try {
-      return newTab(entry.url, { title: entry.title, groupId: groups.has(entry.groupId) ? entry.groupId : null, ...after });
+      return newTab(entry.url, { title: entry.title, groupId: groups.has(entry.groupId) ? entry.groupId : null, allowApp: true, ...after });
     } catch (_) {
-      return newTab(entry.url, { title: entry.title, groupId: null });
+      return newTab(entry.url, { title: entry.title, groupId: null, allowApp: true });
     }
   }
   function closedTabMenuItems() {
@@ -3324,39 +4158,50 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       })) },
     ];
   }
-  function closeTab(id, { byUser = false } = {}) {
+  // The tab that comes to the front when `id` leaves it (closed or docked).
+  // It stays with the group: the group's tab used most recently, else its
+  // neighbor there. Only a group with no other tab hands over to the tab used
+  // before it, so this never jumps to another bot's tabs (and its chat) while
+  // its own group still has some.
+  function tabAfter(id) {
     const tab = tabs.get(id);
-    if (!tab) return;
-    if (fullscreenId === id) exitPageFullscreen();
-    actorRuntime.closeTab(id);
-    if (byUser && !tab.private) closedTabs.remember({ url: tab.url, title: tab.title, groupId: tab.groupId || null,
-      afterId: [...tabs.keys()][[...tabs.keys()].indexOf(id) - 1] ?? null, closedAt: Date.now() });
-    // Closing the active tab stays with its group: the group's tab used most
-    // recently, else its neighbor there. Only a group with no other tab hands
-    // over to the tab used before it, so closing a tab never jumps to another
-    // bot's tabs (and its chat) while its own group still has some.
     const order = [...tabs.keys()];
     const at = order.indexOf(id);
-    const visible = other => other !== id && !groups.get(tabs.get(other).groupId)?.collapsed;
+    const visible = other => other !== id && other !== docked.id && !groups.get(tabs.get(other).groupId)?.collapsed;
     const sameGroup = other => tab.groupId && tabs.get(other).groupId === tab.groupId;
     const neighbors = [...order.slice(at + 1), ...order.slice(0, at).reverse()].filter(visible);
     const lastUsedOf = list => list.filter(other => tabs.get(other).lastActiveAt)
       .sort((a, b) => tabs.get(b).lastActiveAt - tabs.get(a).lastActiveAt)[0];
     const inGroup = neighbors.filter(sameGroup);
-    const successor = lastUsedOf(inGroup) ?? inGroup[0] ?? lastUsedOf(neighbors)
+    return lastUsedOf(inGroup) ?? inGroup[0] ?? lastUsedOf(neighbors)
       ?? order.slice(at + 1).find(visible) ?? order.slice(0, at).reverse().find(visible);
+  }
+  function closeTab(id, { byUser = false } = {}) {
+    const tab = tabs.get(id);
+    if (!tab) return;
+    if (handoffTab === tab) {
+      handoffTab = null;
+      handoffWorkspace = null;
+      Promise.resolve(chromeHandoff.cancel()).catch(() => {});
+    }
+    if (fullscreenId === id) exitPageFullscreen();
+    if (docked.id === id) undock({ closing: true });
+    actorRuntime.closeTab(id);
+    if (byUser && !tab.private) closedTabs.remember({ url: tab.url, title: tab.title, groupId: tab.groupId || null,
+      afterId: [...tabs.keys()][[...tabs.keys()].indexOf(id) - 1] ?? null, closedAt: Date.now() });
+    const successor = tabAfter(id);
     tabs.delete(id);
     clearPendingLoadError(tab);
     window.contentView.removeChildView(tab.view);
     tab.view.webContents.close();
     normalizeGroups();
     if (activeId === id) {
-      const remaining = [...tabs.values()];
+      const remaining = [...tabs.values()].filter(other => other.id !== docked.id);
       const next = (successor !== undefined && tabs.get(successor)) || remaining.at(-1);
       activeId = null;
       if (next) activateTab(next.id);
     }
-    if (!tabs.size) {
+    if (![...tabs.keys()].some(other => other !== docked.id)) {
       newTab();
       if (byUser) lastTabCloses += 1;
     }
@@ -3384,6 +4229,9 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     }).catch((error) => log(`close tab prompt failed: ${error.message}`)).finally(() => closePrompts.delete(id));
   }
   async function clearData() {
+    await chromeHandoff.cancel();
+    handoffTab = null;
+    handoffWorkspace = null;
     actorRuntime.dispose();
     await profile.clearStorageData();
     await profile.clearCache();
@@ -3393,6 +4241,8 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
     }
     activeId = null;
+    splitByWorkspace.clear();
+    split = { mode: 1, slots: [], focus: 0 };
     historyEntries = [];
     historyIcons = new Map();
     downloadEntries = downloadEntries.filter(entry => entry.state === "progressing");
@@ -3427,7 +4277,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       id: nextDownloadId++,
       filename: String(item.getFilename() || "download").slice(0, 500),
       path: "",
-      url: /^https?:\/\//i.test(String(item.getURL() || "")) ? String(item.getURL()).slice(0, 2000) : "",
+      url: safeBrowserPageUrl(item.getURL()),
       state: "progressing",
       received: 0,
       total: Number(item.getTotalBytes && item.getTotalBytes()) || 0,
@@ -3502,7 +4352,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       await fs.promises.writeFile(file, data);
       downloadEntries.unshift({
         id: nextDownloadId++, filename: path.basename(file), path: file,
-        url: /^https?:\/\//i.test(tab.url || "") ? String(tab.url).slice(0, 2000) : "",
+        url: safeBrowserPageUrl(tab.url),
         state: "completed", received: data.length, total: data.length, startedAt: Date.now(),
         by: null, safety: null, workspace,
       });
@@ -3518,6 +4368,21 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     if (tab && tab.id === activeId) printChoice(tab);
   }
   ipcMain.on("miaos-browser-print", pagePrintRequest);
+  // A page's notifications (see google-oauth-preload.cjs). Only a web tab's
+  // own page is answered, by the address Mia sees, never one the page names.
+  function siteNotificationPage(event) {
+    const tab = [...tabs.values()].find(candidate => candidate.view.webContents === event.sender);
+    if (!tab || tab.app || event.sender.isDestroyed() || (event.senderFrame && event.senderFrame !== event.sender.mainFrame)) return "";
+    return event.sender.getURL();
+  }
+  const siteNotificationRaised = (event, payload) => { siteNotifications.receive(siteNotificationPage(event), payload); };
+  ipcMain.on("miaos-browser-site-notification", siteNotificationRaised);
+  ipcMain.handle("miaos-browser-site-notification-state", event => siteNotifications.state(siteNotificationPage(event)));
+  const siteNotificationStateSync = (event) => {
+    try { event.returnValue = siteNotifications.state(siteNotificationPage(event)); } catch (_) { event.returnValue = "default"; }
+  };
+  ipcMain.on("miaos-browser-site-notification-state-sync", siteNotificationStateSync);
+  ipcMain.handle("miaos-browser-site-notification-ask", event => siteNotifications.request(siteNotificationPage(event)));
   function authorized(event) {
     if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) return false;
     try { return new URL(event.senderFrame.url).origin === trustedOrigin(); } catch (_) { return false; }
@@ -3536,19 +4401,40 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       if (command.action === "layout") {
         const b = command.bounds;
         if (!b || ![b.x, b.y, b.width, b.height].every(Number.isFinite)) return;
-        const wasVisible = visible;
+        const wasShowing = visible || coveredForMenu;
+        // The renderer draws split view's outline from the panes in the tab state.
+        const resized = b.width !== bounds.width || b.height !== bounds.height;
         bounds = b; visible = command.visible === true;
+        const d = command.dock;
+        docked.bounds = d && [d.x, d.y, d.width, d.height].every(Number.isFinite) ? d : null;
+        docked.visible = command.dockVisible === true;
         panelOpen = command.panelOpen === undefined ? visible : command.panelOpen === true;
-        // A menu drawn over a still of the page hides the view only for a
-        // moment; the page keeps playing and stays in fullscreen.
-        if (wasVisible && !visible && command.menu !== true) { exitPageFullscreen(); holdAllMediaPausedWhileHidden(); }
-        layout(); return;
+        // A menu or dialog over the page hides the view only for a while; the
+        // page stays in fullscreen. Hiding it for real (the panel closes, even
+        // under a dialog) leaves fullscreen. Either way the page keeps
+        // playing, as a background tab does: music carries on while the
+        // person works elsewhere in Mia.
+        coveredForMenu = wasShowing && !visible && command.menu === true;
+        if (wasShowing && !visible && command.menu !== true) { exitPageFullscreen(); void captureMediaState(); }
+        layout();
+        if (resized && split.mode > 1) publish();
+        return;
       }
       if (command.action === "snapshot") {
         // A still of the page in front, shown under an app menu while the
         // live view steps aside.
         const tab = active();
         if (!tab || !visible || tab.view.webContents.isDestroyed()) return { error: "No page to capture." };
+        // Split view: a still of each pane, which the renderer lays out as the panes are.
+        if (split.mode > 1) {
+          const rects = splitRects(bounds, split.mode);
+          return Promise.all(split.slots.map((id, index) => {
+            const item = tabs.get(id);
+            if (!item || !item.url || item.error || item.view.webContents.isDestroyed()) return null;
+            return item.view.webContents.capturePage().then(image => (image.isEmpty() ? null
+              : { rect: rects[index], dataUrl: `data:image/jpeg;base64,${image.toJPEG(85).toString("base64")}` })).catch(() => null);
+          })).then(panes => (panes.some(Boolean) ? { panes: panes.filter(Boolean) } : { error: "No page to capture." }));
+        }
         return tab.view.webContents.capturePage().then(image => (image.isEmpty()
           ? { error: "No page to capture." }
           : { dataUrl: `data:image/jpeg;base64,${image.toJPEG(85).toString("base64")}` }));
@@ -3558,6 +4444,32 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
         return state();
       }
       if (command.action === "state") return state();
+      if (command.action === "chromeSignInStart") {
+        const tab = active();
+        if (!humanChromeSignInTab(tab)) return { error: "Open ChatGPT or its sign-in page in a tab no bot is working in right now." };
+        return chromeHandoff.start(tab.id).then(() => {
+          handoffTab = tab;
+          handoffWorkspace = workspaceKey;
+          return state();
+        }).catch(error => ({ error: error.message }));
+      }
+      if (command.action === "chromeSignInFinish") {
+        const tab = active();
+        if (!humanChromeSignInTab(tab) || tab !== handoffTab || workspaceKey !== handoffWorkspace) {
+          return { error: "Return to the original ChatGPT tab before importing the sign-in." };
+        }
+        const startedWorkspace = handoffWorkspace;
+        return chromeHandoff.finish(tab.id).then(() => {
+          if (!disposed && tabs.get(tab.id) === tab && workspaceKey === startedWorkspace && !tab.view.webContents.isDestroyed()) {
+            tab.view.webContents.reload();
+          }
+          return { ...state(), chromeSignInImported: true };
+        }).catch(error => ({ error: error.message }));
+      }
+      if (command.action === "chromeSignInCancel") {
+        chromeHandoff.cancel();
+        return state();
+      }
       // The tab strip knows when a bot's reply is still running and keeps
       // its tabs lit through the pauses between browser commands.
       if (command.action === "botColors") {
@@ -3586,6 +4498,8 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       if (command.action === "reopenClosed") { reopenClosedTab(boundedInteger(command.index, 0, 0, 24)); return state(); }
       if (command.action === "spaceSession") {
         sessionGroupId = typeof command.groupId === "string" || Number.isInteger(command.groupId) ? command.groupId : null;
+        // Teammates see every page in the session, so none of them sleeps.
+        if (sessionGroupId) for (const tab of groupTabs(sessionGroupId)) wakeTab(tab);
         return state();
       }
       if (command.action === "privateTabMenu") {
@@ -3602,7 +4516,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
         const width = boundedInteger(command.width, 360, 120, 640);
         return Promise.all(ids.map(async id => {
           const item = tabs.get(id);
-          if (!item || !item.url || item.view.webContents.isDestroyed()) return null;
+          if (!item || !item.url || item.asleep || item.view.webContents.isDestroyed()) return null;
           try {
             const image = visible && activeId === id ? await item.view.webContents.capturePage() : await captureHiddenPage(item);
             if (!image || image.isEmpty()) return null;
@@ -3611,6 +4525,10 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
           } catch (_) { return null; }
         })).then(frames => ({ frames: frames.filter(Boolean) }));
       }
+      // A picture of a web page that is not open in any tab, for a card about
+      // that site. The page loads out of sight in a view of its own, with the
+      // browser's sign-ins, and is gone once pictured: no tab, no history.
+      if (command.action === "pagePicture") return pagePicture(command.url, boundedInteger(command.width, 640, 120, 640));
       if (command.action === "spacePointers") {
         const pointers = {};
         const fallback = active()?.view.getBounds();
@@ -3762,7 +4680,11 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
         // A page the person opens may take their focus as it loads.
         tab.personPressedAt = Date.now() + PERSON_LOAD_MS;
         if (isLocalFileTarget(command.value)) openLocalFile(tab, command.value);
-        else navigate(tab, command.value);
+        else openAddress(tab, command.value);
+      }
+      // The size a page is drawn at, from half to three times its own.
+      if (command.action === "zoom" && Number.isFinite(command.factor)) {
+        tab.view.webContents.setZoomFactor(Math.min(3, Math.max(0.5, command.factor)));
       }
       if (command.action === "select" && tabs.has(command.id)) {
         activateTab(command.id); layout(); persistTabs();
@@ -3770,6 +4692,14 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
         if (!command.follow) focusTabWebContents(tabs.get(command.id));
       }
       if (command.action === "close") closeTabByPerson(command.id);
+      // The tab in front goes to the dock below the chat, in place of the
+      // one there. Picking the docked tab (select) brings it back.
+      if (command.action === "dock") {
+        const id = tabs.has(command.id) ? command.id : activeId;
+        if (id !== null) dockTab(id);
+        layout(); persistTabs();
+      }
+      if (command.action === "undock" && docked.id !== null) { undock(); layout(); }
       if (command.action === "move") {
         const moved = tabs.get(command.id);
         const nextGroup = command.groupId === null || groups.has(command.groupId) ? command.groupId : moved?.groupId;
@@ -3782,6 +4712,8 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
         normalizeGroups(); persistTabs();
       }
       if (command.action === "tabMenu") showTabMenu(command.id);
+      if (command.action === "split") { setSplitMode(command.mode); layout(); }
+      if (command.action === "splitMenu") showSplitMenu(command);
       if (command.action === "groupMenu") showGroupMenu(command.groupId);
       if (command.action === "groupOverflowMenu") showGroupOverflowMenu(command.groupIds);
       if (command.action === "groupNewTab" && groups.has(command.groupId)) {
@@ -3821,7 +4753,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   window.webContents.on("before-input-event", shortcut);
   window.webContents.on("focus", () => { userFocus = window.webContents; });
   // A shell reload/log-out must never leave a foreign native surface over the app.
-  window.webContents.on("did-start-loading", () => { visible = false; panelOpen = false; layout(); });
+  window.webContents.on("did-start-loading", () => { visible = false; coveredForMenu = false; panelOpen = false; layout(); });
   window.webContents.on("zoom-changed", requestLayout);
   window.on("resize", requestLayout);
   // Leaving macOS fullscreen (green button, Ctrl-Cmd-F) also ends page fullscreen.
@@ -3843,12 +4775,18 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   window.once("closed", () => {
     persistTabs();
     disposed = true;
+    clearInterval(sleepTimer);
     actorRuntime.dispose();
+    chromeHandoff.dispose();
     if (!shellContents.isDestroyed()) shellContents.removeListener("zoom-changed", requestLayout);
     window.removeListener("resize", requestLayout);
     window.removeListener("leave-full-screen", leaveWindowFullscreen);
     ipcMain.removeHandler(channel);
     ipcMain.removeListener("miaos-browser-print", pagePrintRequest);
+    ipcMain.removeListener("miaos-browser-site-notification", siteNotificationRaised);
+    ipcMain.removeHandler("miaos-browser-site-notification-state");
+    ipcMain.removeListener("miaos-browser-site-notification-state-sync", siteNotificationStateSync);
+    ipcMain.removeHandler("miaos-browser-site-notification-ask");
     profile.removeListener("will-download", downloadStarted);
     for (const tab of tabs.values()) if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
     tabs.clear();
@@ -3877,7 +4815,8 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
       groups.set(group.id, group);
     }
     for (const savedTab of restored.tabs) {
-      newTab(savedTab.url, { id: savedTab.id, title: savedTab.title, media: savedTab.media, activate: false,
+      // Saved tabs come back asleep; only the one in front loads.
+      newTab(savedTab.url, { id: savedTab.id, title: savedTab.title, media: savedTab.media, activate: false, asleep: true, allowApp: true,
         groupId: renamed.get(savedTab.groupId) || savedTab.groupId, private: savedTab.private === true });
     }
     normalizeGroups();
@@ -3904,6 +4843,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     persistTabs();
     persistHistory();
     if (fullscreenId !== null) exitPageFullscreen();
+    if (docked.id !== null) undock({ closing: true });
     for (const tab of [...tabs.values()]) {
       actorRuntime.closeTab(tab.id);
       tabs.delete(tab.id);
@@ -3918,6 +4858,8 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     sessionGroupId = null;
     workspaceKey = key;
     workspaceChangedAt = Date.now();
+    // Split view comes back as this workspace last had it while Mia ran.
+    split = splitByWorkspace.get(key) || { mode: 1, slots: [], focus: 0 };
     statePath = workspaceStatePath(key);
     historyPath = statePath ? `${statePath.replace(/\.json$/, "")}-history.json` : "";
     loadHistory();
@@ -3931,7 +4873,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     state,
     work: { execute: executeActorOperation, validate: validateActorOperation, actors: publicActors },
     execute: executeActorOperation, validate: validateActorOperation,
-    shortcut: runShortcut, protocol: protocolCommand, persist: persistTabs, viewer: viewerCall,
+    shortcut: runShortcut, protocol: protocolCommand, persist: persistTabs, viewer: viewerCall, sleepIdleTabs,
     actors: publicActors,
     prepareToClose: captureMediaState, clearData,
     prepareAttachment: attachmentAccess.prepare, openLink,

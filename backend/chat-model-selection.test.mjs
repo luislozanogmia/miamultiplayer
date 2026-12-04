@@ -10,6 +10,7 @@ const {
   normalizeChatModelInventory,
   normalizeChatModelSelection,
   chatModelSelectionInferenceOptions,
+  botModelSelection,
   userFacingModelDispatchError,
   visibleChatModelInventory,
 } = require('./chat-model-selection.js');
@@ -58,6 +59,40 @@ test('rejects unavailable models and unsupported fast mode', () => {
   );
 });
 
+test('a bot runs on its own connected model, under the provider that lists it, else on the person\'s current model', () => {
+  const providers = normalizeChatModelInventory({ providers: [
+    { slug: 'deepseek', authenticated: true, models: ['deepseek-flash', 'deepseek-v4-pro'] },
+    { slug: 'claude', authenticated: true, models: ['claude-opus-5-5[1m]'] },
+  ] });
+  const current = { provider: 'deepseek', model: 'deepseek-v4-pro' };
+  assert.deepEqual(botModelSelection({ model: 'deepseek-flash', modelProvider: 'deepseek' }, providers, current),
+    { provider: 'deepseek', model: 'deepseek-flash' });
+  // Saved with another provider stamped on: the provider that lists the model wins.
+  assert.deepEqual(botModelSelection({ model: 'claude-opus-5-5[1m]', modelProvider: 'deepseek' }, providers, current),
+    { provider: 'claude', model: 'claude-opus-5-5[1m]' });
+  // The store's placeholder, a missing model, or one no longer connected runs on the current model.
+  for (const model of ['default', 'Default', '', 'retired-model']) {
+    assert.deepEqual(botModelSelection({ model, modelProvider: 'deepseek' }, providers, current), current);
+  }
+  // Nothing usable connected: no model at all, never "default".
+  assert.equal(botModelSelection({ model: 'default', modelProvider: 'deepseek' }, providers, null), null);
+  assert.equal(botModelSelection({ model: 'default' }, providers, { provider: 'deepseek', model: 'default' }), null);
+  // An inventory that could not load keeps a real saved model.
+  assert.deepEqual(botModelSelection({ model: 'deepseek-flash', modelProvider: 'deepseek' }, {}, null),
+    { provider: 'deepseek', model: 'deepseek-flash' });
+});
+
+test('every path outside a chat turn asks the one bot model resolver', () => {
+  assert.equal((serverSource.match(/botModelSelectionForUser\(/g) || []).length, 5);
+  assert.match(serverSource, /const botModel = await botModelSelectionForUser\(owner, bot\);\n  return cronSync\.syncBotAutomation\(bot, existingJob, existingRegistry, \{ globalInstructions, botModel \}\);/);
+  assert.match(serverSource, /botModelFor: \(bot\) => botModelSelectionForUser\(ownerOf\(bot\), bot\),/);
+  assert.match(serverSource, /botModel: bot => botModelSelectionForUser\(owner, bot\),/);
+  // Mia's bot cards take the chat's picked model while it is connected, else this resolver.
+  assert.match(serverSource, /botModel: async \(owner, picked\) => \(\(picked && await chatModelSelectionForUser\(picked, owner\)\.catch\(\(\) => null\)\)\n      \|\| await botModelSelectionForUser\(owner, null\) \|\| \{\}\)\.model,/);
+  // Saving a bot stamps the provider that lists its model, not just the default one.
+  assert.equal((serverSource.match(/stampBotModelProvider\(record, req\.userEmail\)/g) || []).length, 2);
+});
+
 test('selected chat model overrides a stale harness default for helper inference', () => {
   assert.deepEqual(chatModelSelectionInferenceOptions({
     provider: 'deepseek',
@@ -98,6 +133,14 @@ test('turns model credential and stale-selection failures into actionable safe r
   assert.equal(
     userFacingModelDispatchError(Object.assign(new Error('native dispatch timed out after 600000ms'), { code: 'NATIVE_DISPATCH_TIMEOUT' })),
     'I ran out of time before finishing. Please try again.'
+  );
+  assert.equal(
+    userFacingModelDispatchError(Object.assign(new Error('Hermes gateway returned no reply text'), { code: 'HERMES_NO_REPLY_TEXT', steps: 3 })),
+    'I finished working (3 steps) but ended without writing a reply. The work is done; ask me to summarize it and I’ll pick up from there.'
+  );
+  assert.equal(
+    userFacingModelDispatchError(new Error('native agent produced no user-facing reply')),
+    'I ended that turn without writing a reply. Ask again and I’ll answer.'
   );
   assert.equal(
     userFacingModelDispatchError(new Error("Error code: 401 - {'code': 'invalid_api_key'}")),
@@ -218,4 +261,21 @@ test('a Hermes switch warning Mia cannot answer says what happened instead of th
   assert.equal(userFacingModelDispatchError(large), 'This chat is too large to switch models without a confirmation. Go back to the previous model, or start a new chat.');
   assert.match(userFacingModelDispatchError(new Error('Expensive Model Warning: this model costs more')), /marks that model as expensive/);
   assert.match(userFacingModelDispatchError(new Error('Data-Training Tier Warning: contributor tier')), /may use your chats for training/);
+});
+
+test('a reply keeps in its record the model the turn ran on, Flow Tandem included', () => {
+  const start = serverSource.indexOf('function replyModelMetadata(');
+  assert.ok(start > 0);
+  const context = vm.createContext({});
+  vm.runInContext(serverSource.slice(start, serverSource.indexOf('\n}\n', start) + 2) + 'this.replyModelMetadata = replyModelMetadata;', context);
+  const { replyModelMetadata } = context;
+  assert.deepEqual(JSON.parse(JSON.stringify(replyModelMetadata({ provider: 'openai-codex', model: 'gpt-6.1-terra', reasoningEffort: 'high', fast: false }))),
+    { model: { provider: 'openai-codex', model: 'gpt-6.1-terra', reasoningEffort: 'high' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(replyModelMetadata({ provider: 'openai-codex', model: 'gpt-6.1-terra' }))),
+    { model: { provider: 'openai-codex', model: 'gpt-6.1-terra' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(replyModelMetadata({ provider: 'openai-codex' }))), {});
+  assert.deepEqual(JSON.parse(JSON.stringify(replyModelMetadata(undefined))), {});
+  const reply = serverSource.slice(serverSource.indexOf('async function runNativeConversationAgentReply('),
+    serverSource.indexOf('async function executeNativeConversationDispatch('));
+  assert.equal((reply.match(/\.\.\.replyModelMetadata\(inferenceOptions\)/g) || []).length, 2);
 });

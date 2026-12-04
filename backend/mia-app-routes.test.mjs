@@ -25,6 +25,10 @@ async function harness(t) {
   const app = express();
   app.use(express.json());
   const auth = (req, _res, next) => { req.userEmail = OWNER; next(); };
+  // The catalog, before /api/bots/:id as in the app.
+  app.get('/api/bots/catalog', (_req, res) => res.json({ bots: [{ id: 'inbox-triage' }] }));
+  app.get('/api/bots/catalog/:id', (_req, res) => res.json({ id: 'inbox-triage', version: '1.3.0', store: { tagline: 'Triage' },
+    bot: { name: 'Inbox Triage', instructions: 'Sort the inbox.' }, skills: [{ name: 'Sort new messages', description: 'd', body: 'Read BUCKETS.md', files: [{ path: 'BUCKETS.md', body: 'b' }] }] }));
   app.get('/api/bots', (_req, res) => res.json({ bots: [state.bot] }));
   app.get('/api/bots/:id', (req, res) => (req.params.id === 'b1' ? res.json({ bot: state.bot }) : res.status(404).json({ error: 'not_found' })));
   app.put('/api/bots/:id', (req, res) => {
@@ -41,31 +45,56 @@ async function harness(t) {
   app.get('/api/conversations/:id/members', (_req, res) => res.json({ members: state.members }));
   app.post('/api/conversations/:id/events', (req, res) => { state.posted.push(req.body); res.status(201).json({ event: { id: 'e1' } }); });
   app.delete('/api/conversations/:id/events/:eventId', (req, res) => { state.deleted.push(req.params.eventId); res.json({ ok: true }); });
+  // A skills library and a one-bot catalog, for the marketplace and skill tools.
+  state.skills = []; state.createdBots = [];
+  app.get('/api/skills', (_req, res) => res.json({ skills: state.skills.map(({ body, ...skill }) => skill) }));
+  app.get('/api/skills/:id', (req, res) => { const skill = state.skills.find(item => item.id === req.params.id); return skill ? res.json({ skill }) : res.status(404).json({ error: 'skill_not_found' }); });
+  app.post('/api/skills', (req, res) => { const skill = { id: `s${state.skills.length + 1}`, ...req.body, files: req.body.files || [] }; state.skills.push(skill); res.json({ skill }); });
+  app.put('/api/skills/:id', (req, res) => { const skill = state.skills.find(item => item.id === req.params.id); Object.assign(skill, req.body); res.json({ skill }); });
+  app.post('/api/bots', (req, res) => { state.createdBots.push(req.body); res.status(201).json({ bot: { id: 'b2', name: req.body.name } }); });
+  state.mcpApps = [];
+  app.get('/api/mcp-apps', (_req, res) => res.json({ apps: state.mcpApps }));
+  app.post('/api/mcp-apps', (req, res) => {
+    if (state.mcpFail) return res.status(400).json({ error: 'invalid_mcp_app', message: state.mcpFail });
+    const added = { id: String(req.body.name).toLowerCase(), status: state.mcpStatus || 'needs_sign_in', ...req.body }; state.mcpApps.push(added); res.json({ app: added });
+  });
+  // Notes to Mia, posted once per key like the conversation store does.
+  state.notes = [];
   // Group D routes exist in the app. Nothing may reach them.
   for (const route of ['/api/keys', '/api/settings/guardrails', '/api/dev/clean-slate']) app.all(route, (_req, res) => { state.reachedForbidden = true; res.json({}); });
-  registerMiaAppRoutes(app, {
+  const answers = registerMiaAppRoutes(app, {
     requireAuth: auth, requireInteractiveAuth: auth,
     loadSettings: () => state.settings, saveSettings: value => { state.settings = value; },
     tools: createMiaAppTools({
       browserWork: () => null, botAutomationActions, botRuns: () => [{ automationId: 'a1', reports: [{ status: 'failed' }] }],
-      automationDestination: () => ({ conversationId: 'c-bot', companyId: 'co' }), workspaceDir: () => dataDir,
+      automationDestination: () => ({ conversationId: 'c-bot', companyId: 'co' }), workspaceDir: () => dataDir, botModel: async (_owner, picked) => (picked ? picked.model : 'deepseek/flash'),
     }),
     activity: createActivityLog(dataDir),
     resolveTurn(session) {
       if (session === 'mia-session') return { companyId: 'co', conversationId: 'c-mia', workspace: 'multiplayer_test' };
+      if (session === 'picked-session') return { companyId: 'co', conversationId: 'c-mia', workspace: 'multiplayer_test', chatModel: { provider: 'openrouter', model: 'qwen/qwen3-coder' } };
       if (session === 'bot-session') return { companyId: 'co', conversationId: 'c-bot', botId: 'b1', workspace: 'multiplayer_test' };
       return null;
     },
     postCard(_target, proposal) { const id = `card-${state.cards.size + 1}`; state.cards.set(id, proposal); return id; },
-    findCard(_req, id) { const proposal = state.cards.get(id); return proposal ? { event: { id }, proposal, workspace: 'multiplayer_test', conversationId: 'c-mia' } : null; },
+    findCard(_req, id) { const proposal = state.cards.get(id); return proposal ? { event: { id }, proposal, companyId: 'co', workspace: 'multiplayer_test', conversationId: 'c-mia' } : null; },
     updateCard({ event }, proposal) { state.cards.set(event.id, proposal); return { id: event.id, metadata: { miaAppProposal: proposal } }; },
+    listCards: () => [...state.cards].map(([id, proposal]) => ({ event: { id }, proposal, companyId: 'co', workspace: 'multiplayer_test', conversationId: 'c-mia' })),
+    postNote(where, note) {
+      const found = state.notes.find(item => item.key === note.key);
+      if (found) return found.result;
+      const result = { event: { id: `note-${state.notes.length + 1}`, conversationId: where.conversationId, type: 'system', content: { text: note.text }, metadata: note.metadata },
+        dispatch: { dispatches: [{ id: `d-${state.notes.length + 1}`, status: 'pending' }] } };
+      state.notes.push({ ...note, where, result });
+      return result;
+    },
   });
   const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   t.after(() => { server.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${server.address().port}`;
   const post = async (url, body) => { const res = await fetch(base + url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); return { status: res.status, data: await res.json() }; };
   return {
-    state, post, get: async url => (await fetch(base + url)).json(),
+    state, post, answers, get: async url => (await fetch(base + url)).json(),
     call: (tool, args = {}, extra = {}) => post('/api/mia-app/call', { tool, arguments: args, turn: 'mia-session', ...extra }),
   };
 }
@@ -196,4 +225,180 @@ test('dismissing a card changes nothing', async t => {
   const answer = await post(`/api/mia-app/proposals/${asked.data.result.event_id}`, { decision: 'dismiss' });
   assert.equal(answer.data.event.metadata.miaAppProposal.status, 'dismissed');
   assert.deepEqual(state.archived, []);
+});
+
+test('Mia manages skills and the marketplace through cards the person accepts', async t => {
+  const { call, post, state } = await harness(t);
+  const accept = async result => post(`/api/mia-app/proposals/${result.data.result.event_id}`, { decision: 'accept' });
+  // A skill is a folder: SKILL.md plus its files. Nothing is saved before Accept.
+  const asked = await call('skill_save_propose', { name: 'GTM prospecting', description: 'Finds leads', body: 'Read ICP.md', files: [{ path: 'ICP.md', body: 'who' }] });
+  assert.equal(asked.data.result.proposed, true);
+  assert.equal(state.skills.length, 0);
+  assert.match(JSON.stringify(state.cards.get(asked.data.result.event_id)), /Files: SKILL\.md, ICP\.md/);
+  assert.equal((await accept(asked)).status, 200);
+  assert.deepEqual(state.skills[0].files, [{ path: 'ICP.md', body: 'who' }]);
+  assert.equal((await call('skill_get', { skill_id: 's1' })).data.result.skill.name, 'GTM prospecting');
+  // Giving it to a bot is a card too, and an unknown skill is refused.
+  assert.equal((await call('bot_skills_propose', { bot_id: 'b1', skill_ids: ['nope'] })).status, 404);
+  const give = await call('bot_skills_propose', { bot_id: 'b1', skill_ids: ['s1'] });
+  assert.equal(state.bot.skills, undefined);
+  await accept(give);
+  assert.deepEqual(state.bot.skills, ['s1']);
+  // The From Mia shelf, and getting a bot with its skill folders.
+  const shelf = (await call('marketplace_list')).data.result.bots[0];
+  assert.deepEqual(shelf.skills[0].files, ['SKILL.md', 'BUCKETS.md']);
+  assert.equal(shelf.installed, false);
+  const get = await call('marketplace_get_propose', { catalog_id: 'inbox-triage' });
+  assert.equal(state.createdBots.length, 0);
+  await accept(get);
+  assert.equal(state.createdBots[0].name, 'Inbox Triage');
+  assert.deepEqual(state.createdBots[0].skills, ['s2']);
+  assert.equal(state.skills[1].name, 'Sort new messages');
+});
+
+test('Mia adds an MCP app only through a card, from the vendor, and never with a key', async t => {
+  const { call, post, state } = await harness(t);
+  assert.equal((await call('mcp_app_add_propose', { name: 'Attio', url: 'http://mcp.example.test' })).status, 400, 'https only');
+  assert.equal((await call('mcp_app_add_propose', { name: 'Attio', url: 'https://mcp.example.test/mcp', auth: 'oauth' })).status, 400, 'needs the vendor page');
+  const asked = await call('mcp_app_add_propose', { name: 'Attio', description: 'Your CRM', url: 'https://mcp.example.test/mcp', auth: 'oauth',
+    docs_url: 'https://example.test/docs/mcp', logo_url: 'https://127.0.0.1/logo.png' });
+  assert.equal(asked.status, 200, JSON.stringify(asked.data));
+  assert.equal(state.mcpApps.length, 0, 'nothing added before Accept');
+  const card = JSON.stringify(state.cards.get(asked.data.result.event_id));
+  assert.match(card, /Add Attio to Connected apps/);
+  assert.match(card, /From: https:\/\/example\.test\/docs\/mcp/);
+  assert.match(card, /No logo found/, 'a private address is never fetched');
+  await post(`/api/mia-app/proposals/${asked.data.result.event_id}`, { decision: 'accept' });
+  assert.equal(state.mcpApps[0].url, 'https://mcp.example.test/mcp');
+  assert.equal(state.mcpApps[0].logo, null);
+  assert.equal((await call('mcp_apps_list')).data.result.apps.length, 1);
+  assert.doesNotMatch(JSON.stringify((await call('list_tools')).data.result.find(tool => tool.name === 'mcp_app_add_propose').arguments), /"key"\s*:/, 'no tool takes a key');
+  const packageAsk = await call('mcp_app_add_propose', { name: 'Vendor Tool', package: '@vendor/tool', runner: 'npx', args: ['--readonly'], auth: 'key', keyEnv: 'VENDOR_TOKEN',
+    docs_url: 'https://example.test/docs/tool' });
+  assert.equal(packageAsk.status, 200);
+  const packageCard = JSON.stringify(state.cards.get(packageAsk.data.result.event_id));
+  assert.match(packageCard, /Arguments: --readonly/);
+  assert.match(packageCard, /Key variable: VENDOR_TOKEN/);
+  assert.doesNotMatch(packageCard, /credential|secret value/i);
+});
+
+// After the person answers an add-app card, Mia is told and carries on.
+const MCP = { description: 'Your CRM', url: 'https://mcp.example.test/mcp', auth: 'oauth', docs_url: 'https://example.test/docs/mcp' };
+const NOTE = 'Note from the Mia app, not typed by the person:';
+
+test('accepting an add-app card tells Mia once, as the app, with the chat model', async t => {
+  const { call, post, state } = await harness(t);
+  const asked = await call('mcp_app_add_propose', { name: 'Attio', ...MCP });
+  const id = asked.data.result.event_id;
+  const model = { provider: 'openrouter', model: 'example/model' };
+  const accepted = await post(`/api/mia-app/proposals/${id}`, { decision: 'accept', chatModelSelection: model });
+  assert.equal(accepted.status, 200);
+  assert.equal(state.notes.length, 1);
+  const [note] = state.notes;
+  assert.equal(note.text, `${NOTE} they accepted your card, and Attio is now in Connected apps, but it cannot work until they sign in to it. Its sign-in page opens in their browser by itself; if they closed it, the Sign in button is on Attio in Connected apps. Tell them that in one short line, carry on with anything that does not need Attio, and wait: another note comes when they are signed in.`);
+  assert.equal(note.metadata.miaAppNote.line, 'Mia was told Attio is waiting for its sign-in.');
+  assert.deepEqual(note.metadata.miaAppNote.cards, [id]);
+  assert.deepEqual(note.metadata.chatModelSelection, model);
+  assert.deepEqual(note.where, { companyId: 'co', conversationId: 'c-mia', owner: OWNER });
+  assert.equal(accepted.data.note.event.id, 'note-1', 'the page gets the note and its dispatch');
+  assert.ok(state.cards.get(id).followUp.sentAt);
+  // A second click, or a re-rendered card, is already answered and says nothing more.
+  assert.equal((await post(`/api/mia-app/proposals/${id}`, { decision: 'accept' })).status, 409);
+  assert.equal((await post(`/api/mia-app/proposals/${id}`, { decision: 'dismiss' })).status, 409);
+  assert.equal(state.notes.length, 1);
+});
+
+test('a dismissed or failed add-app card tells Mia why, and other cards stay quiet', async t => {
+  const { call, post, state } = await harness(t);
+  const dismissed = await call('mcp_app_add_propose', { name: 'Attio', ...MCP });
+  await post(`/api/mia-app/proposals/${dismissed.data.result.event_id}`, { decision: 'dismiss' });
+  assert.equal(state.notes[0].text, `${NOTE} they dismissed your card to add Attio to Connected apps, so it was not added. Carry on without it, and do not propose it again unless they ask.`);
+  assert.equal(state.notes[0].metadata.chatModelSelection, undefined);
+  state.mcpFail = 'That app is already in Connected apps.';
+  const failing = await call('mcp_app_add_propose', { name: 'Linear', ...MCP });
+  const failed = await post(`/api/mia-app/proposals/${failing.data.result.event_id}`, { decision: 'accept' });
+  assert.equal(failed.status, 400);
+  assert.equal(failed.data.event.metadata.miaAppProposal.status, 'failed');
+  assert.equal(state.notes[1].text, `${NOTE} they accepted your card, but adding Linear to Connected apps failed: That app is already in Connected apps. Tell them in one short line and say what they can do next.`);
+  assert.equal(state.notes[1].metadata.miaAppNote.line, 'Mia was told adding Linear failed.');
+  // A card for anything else is answered as before, with no note.
+  const archive = await call('bot_archive_propose', { bot_id: 'b1' });
+  await post(`/api/mia-app/proposals/${archive.data.result.event_id}`, { decision: 'dismiss' });
+  assert.equal(state.notes.length, 2);
+});
+
+test('cards from one reply wait for each other and go to Mia as one note', async t => {
+  const { call, post, state } = await harness(t);
+  const first = await call('mcp_app_add_propose', { name: 'Attio', ...MCP });
+  const second = await call('mcp_app_add_propose', { name: 'Linear', ...MCP, auth: 'none' });
+  state.mcpStatus = 'ready';
+  await post(`/api/mia-app/proposals/${first.data.result.event_id}`, { decision: 'accept' });
+  assert.equal(state.notes.length, 0, 'held while the other card is open');
+  await post(`/api/mia-app/proposals/${second.data.result.event_id}`, { decision: 'dismiss' });
+  assert.equal(state.notes.length, 1);
+  assert.equal(state.notes[0].text, [NOTE,
+    '- they accepted your card, and Attio is now in Connected apps and ready to use. Carry on with what you were doing.',
+    '- they dismissed your card to add Linear to Connected apps, so it was not added. Carry on without it, and do not propose it again unless they ask.'].join('\n'));
+  assert.equal(state.notes[0].metadata.miaAppNote.line, 'Mia was told Attio is ready. Mia was told you dismissed Linear.');
+  assert.deepEqual(state.notes[0].metadata.miaAppNote.cards, [first.data.result.event_id, second.data.result.event_id]);
+});
+
+test('an app that needs a key: Mia waits for it, then hears it is saved, never the key', async t => {
+  const { call, post, state, answers } = await harness(t);
+  state.mcpStatus = 'needs_key';
+  const asked = await call('mcp_app_add_propose', { name: 'Attio', ...MCP, auth: 'key', keyHeader: 'Authorization' });
+  await post(`/api/mia-app/proposals/${asked.data.result.event_id}`, { decision: 'accept' });
+  assert.equal(state.notes[0].text, `${NOTE} they accepted your card, and Attio is now in Connected apps, but it cannot work until they save its key in its key field there. Never ask for the key in chat. Tell them that in one short line, carry on with anything that does not need Attio, and wait: another note comes when the key is saved.`);
+  assert.equal(answers.keySaved(OWNER, 'someone-else'), null);
+  const saved = answers.keySaved(OWNER, 'attio');
+  assert.equal(saved.event.id, 'note-2');
+  assert.equal(state.notes[1].text, `${NOTE} the key for Attio was saved in Connected apps, so Attio is ready to use. Carry on with what you were doing.`);
+  assert.equal(state.notes[1].metadata.miaAppNote.line, "Mia was told Attio's key was saved.");
+  assert.equal(answers.keySaved(OWNER, 'attio'), null, 'a replaced key says nothing more');
+  assert.equal(state.settings.miaAppKeyWaits[OWNER], undefined);
+});
+
+test('an app that signs you in: Mia waits for the sign-in, then hears once that it is done', async t => {
+  const { call, post, state, answers } = await harness(t);
+  const asked = await call('mcp_app_add_propose', { name: 'Attio', ...MCP });
+  assert.ok(state.cards.get(asked.data.result.event_id).details.includes('Its sign-in opens in your browser when you accept.'));
+  const accepted = await post(`/api/mia-app/proposals/${asked.data.result.event_id}`, { decision: 'accept' });
+  assert.equal(accepted.data.result.status, 'needs_sign_in', 'the page starts the sign-in from this');
+  assert.equal(state.notes.length, 1);
+  const done = answers.signedIn(OWNER, 'attio');
+  assert.equal(done.event.id, 'note-2');
+  assert.equal(state.notes[1].text, `${NOTE} they signed in to Attio, so Attio is ready to use. Carry on with what you were doing.`);
+  assert.equal(state.notes[1].metadata.miaAppNote.line, 'Mia was told you signed in to Attio.');
+  assert.equal(answers.signedIn(OWNER, 'attio'), null, 'signing in again says nothing more');
+});
+
+test('a key saved while the note still waits makes that note say the app is ready', async t => {
+  const { call, post, state, answers } = await harness(t);
+  state.mcpStatus = 'needs_key';
+  const keyed = await call('mcp_app_add_propose', { name: 'Attio', ...MCP, auth: 'key', keyHeader: 'Authorization' });
+  const other = await call('mcp_app_add_propose', { name: 'Linear', ...MCP });
+  await post(`/api/mia-app/proposals/${keyed.data.result.event_id}`, { decision: 'accept' });
+  assert.equal(answers.keySaved(OWNER, 'attio'), null, 'nothing yet: Mia has not heard of the app');
+  await post(`/api/mia-app/proposals/${other.data.result.event_id}`, { decision: 'dismiss' });
+  assert.equal(state.notes.length, 1);
+  assert.match(state.notes[0].text, /- they accepted your card, and Attio is now in Connected apps and ready to use\./);
+  assert.doesNotMatch(state.notes[0].text, /key/i);
+});
+
+test('the key route tells Mia only after the key is in every profile, passing the app id, never the key', () => {
+  const source = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const route = source.slice(source.indexOf("app.post('/api/mcp-apps/:id/key'"), source.indexOf("app.delete('/api/mcp-apps/:id'"));
+  assert.match(route, /setProfileKey[\s\S]*mcpAppKeyFiles\(\)\.every\(\(file\) => mcpApps\.hasProfileKey\(file, mcpApps\.keyEnvName\(found\.id\)\)\)\) \{\s*miaAppAnswers\.keySaved\(String\(req\.userEmail \|\| ''\)\.toLowerCase\(\), found\.id\);/);
+});
+
+test('a bot Mia makes runs on the model picked in that chat, and the card says which', async t => {
+  const { call, post, state } = await harness(t);
+  const asked = await call('bot_create_propose', { name: 'Notes', instructions: 'Keep notes.' }, { turn: 'picked-session' });
+  assert.ok(state.cards.get(asked.data.result.event_id).details.includes('Model: qwen/qwen3-coder'));
+  await post(`/api/mia-app/proposals/${asked.data.result.event_id}`, { decision: 'accept' });
+  assert.equal(state.createdBots.at(-1).model, 'qwen/qwen3-coder');
+  const plain = await call('bot_create_propose', { name: 'Plain', instructions: 'Keep notes.' });
+  assert.equal(state.cards.get(plain.data.result.event_id).details.some(line => line.startsWith('Model:')), false);
+  await post(`/api/mia-app/proposals/${plain.data.result.event_id}`, { decision: 'accept' });
+  assert.equal(state.createdBots.at(-1).model, 'deepseek/flash');
 });

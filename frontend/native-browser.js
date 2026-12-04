@@ -13,6 +13,10 @@
   var input = document.getElementById('localBrowserUrl');
   var dot = document.getElementById('localBrowserDot');
   var status = document.getElementById('localBrowserStatus');
+  var chromeSignInButton = document.getElementById('localBrowserChromeSignInBtn');
+  var chromeHandoffBar = document.getElementById('localBrowserChromeHandoff');
+  var chromeImportButton = document.getElementById('localBrowserChromeImportBtn');
+  var chromeCancelButton = document.getElementById('localBrowserChromeCancelBtn');
   var foot = overlay.querySelector('.local-browser-foot');
   var strip = document.createElement('div');
   strip.className = 'native-browser-tabs';
@@ -120,6 +124,94 @@
     if (chatRightPane()) { chatRightPane().toggle(); syncRightToggle(); return; }
     miaPane.collapsed = !miaPane.collapsed; applyMiaPane(); saveMiaPane();
   };
+  // Split view: one page, two side by side or four in a grid. The native
+  // side holds which tab is in each pane and sends the panes' rectangles in
+  // the tab state; this draws the button's icon, the focused pane's outline
+  // (in the gap, since pages draw above the HTML) and the empty panes.
+  var SPLIT_FRAME = '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"></rect>';
+  var SPLIT_ICONS = { 1: SPLIT_FRAME, 2: SPLIT_FRAME + '<path d="M12 4.5v15"></path>', 4: SPLIT_FRAME + '<path d="M12 4.5v15M3.5 12h17"></path>' };
+  var SPLIT_LABELS = { 1: 'One page', 2: 'Two side by side', 4: 'Four in a grid' };
+  var splitBtn = document.getElementById('localBrowserSplitBtn');
+  var splitLayer = document.createElement('div');
+  splitLayer.className = 'local-browser-panes';
+  splitLayer.hidden = true;
+  screen.append(splitLayer);
+  // The choices open as a native menu, which draws above the pages. Its
+  // icons are the bar's own line icons, drawn once per theme as small PNGs.
+  var splitIconCache = {};
+  function splitMenuIcon(mode, color) {
+    var key = mode + '|' + color;
+    if (splitIconCache[key]) return splitIconCache[key];
+    splitIconCache[key] = new Promise(function (resolve) {
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var canvas = document.createElement('canvas');
+          canvas.width = 32; canvas.height = 32;
+          canvas.getContext('2d').drawImage(img, 0, 0, 32, 32);
+          resolve(canvas.toDataURL('image/png'));
+        } catch (_splitIconError) { resolve(''); }
+      };
+      img.onerror = function () { resolve(''); };
+      img.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="' + color + '" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + SPLIT_ICONS[mode] + '</svg>');
+    });
+    return splitIconCache[key];
+  }
+  if (splitBtn) splitBtn.onclick = function () {
+    // The native menu follows the app's theme.
+    var color = developerModeEnabled() ? '#e8e6e3' : '#474747';
+    var rect = splitBtn.getBoundingClientRect();
+    Promise.all([1, 2, 4].map(function (mode) { return splitMenuIcon(mode, color); })).then(function (icons) {
+      command('splitMenu', { icons: { 1: icons[0], 2: icons[1], 4: icons[2] }, x: rect.left, y: rect.bottom + 4 });
+    });
+  };
+  // Returns whether panes are showing, so the page's own empty and error
+  // states step aside for them.
+  function renderSplit() {
+    var split = state.split || { mode: 1 };
+    var mode = SPLIT_ICONS[split.mode] ? split.mode : 1;
+    if (splitBtn) {
+      var icon = splitBtn.querySelector('svg');
+      if (icon && icon.getAttribute('data-mode') !== String(mode)) { icon.innerHTML = SPLIT_ICONS[mode]; icon.setAttribute('data-mode', String(mode)); }
+      splitBtn.title = 'Split view: ' + SPLIT_LABELS[mode].toLowerCase();
+      splitBtn.setAttribute('aria-label', splitBtn.title);
+      splitBtn.setAttribute('aria-pressed', String(mode > 1));
+    }
+    var rects = split.rects || [];
+    var on = mode > 1 && rects.length === mode;
+    screen.classList.toggle('split', on);
+    splitLayer.hidden = !on;
+    if (!on) { if (splitLayer.firstChild) splitLayer.replaceChildren(); splitLayer.drawn = ''; return false; }
+    var byId = {};
+    state.tabs.forEach(function (t) { byId[t.id] = t; });
+    var panes = rects.map(function (rect, index) {
+      var t = byId[split.slots[index]] || null;
+      return { rect: rect, focused: index === split.focus, tab: t && { id: t.id, url: !!t.url, error: t.error || '' } };
+    });
+    var drawn = JSON.stringify(panes);
+    if (drawn === splitLayer.drawn) return true;
+    splitLayer.drawn = drawn;
+    splitLayer.replaceChildren.apply(splitLayer, panes.map(function (pane) {
+      var node = document.createElement('div');
+      node.className = 'local-browser-pane' + (pane.focused ? ' focused' : '');
+      node.style.left = pane.rect.x + 'px'; node.style.top = pane.rect.y + 'px';
+      node.style.width = pane.rect.width + 'px'; node.style.height = pane.rect.height + 'px';
+      var t = pane.tab;
+      // A page covers its pane; only a pane without one says something.
+      if (t && t.url && !t.error) return node;
+      node.classList.add('empty');
+      var title = document.createElement('span');
+      title.className = 'local-browser-empty-title';
+      var line = document.createElement('span');
+      if (!t) { title.textContent = 'Pick a tab'; line.textContent = 'Choose a tab above to show it here.'; }
+      else if (t.error) { title.textContent = 'Could not load this page'; line.textContent = t.error; }
+      else { title.textContent = 'New tab'; line.textContent = 'Type an address above.'; }
+      node.append(title, line);
+      if (t) node.onclick = function () { command('select', { id: t.id }); };
+      return node;
+    }));
+    return true;
+  }
   var miaResize = document.createElement('div');
   miaResize.className = 'local-browser-mia-resize';
   miaResize.setAttribute('role', 'separator');
@@ -150,6 +242,103 @@
   miaResize.addEventListener('dblclick', function () { miaPane.width = null; applyMiaPane(); saveMiaPane(); });
   window.addEventListener('resize', function () { if (miaPane.width) applyMiaPane(); });
   applyMiaPane();
+  // Picture in picture: one tab sits in the dock below the chat (a video on
+  // its own, or a bot's page shrunk whole) while the person uses the rest.
+  // The page itself is a native view; this only reserves its place.
+  var pipBtn = document.getElementById('localBrowserPipBtn');
+  var pip = document.getElementById('chatPip');
+  var pipView = document.getElementById('chatPipView');
+  var pipTitle = document.getElementById('chatPipTitle');
+  var pipIcon = document.getElementById('chatPipIcon');
+  var PIP_MAX_HEIGHT = 0.4;
+  var PIP_MIN_HEIGHT = 90;
+  var PIP_MIN_CHAT = 180;
+  var PIP_HEIGHT_KEY = 'miaPipHeight';
+  var pipResize = document.getElementById('chatPipResize');
+  var pipPreferred = 0;
+  try { pipPreferred = Number(localStorage.getItem(PIP_HEIGHT_KEY)) || 0; } catch (_) {}
+  // The most the page can take: the chat column less everything around it,
+  // keeping a readable chat above, so the dock never runs past the bottom.
+  function pipRoom() {
+    var column = pip.parentElement;
+    if (!column) return Math.round(window.innerHeight * PIP_MAX_HEIGHT);
+    var used = 0;
+    Array.prototype.forEach.call(column.children, function (child) {
+      if (child === pip || child.id === 'chatThread') return;
+      used += child.getBoundingClientRect().height;
+    });
+    var chrome = pip.getBoundingClientRect().height - pipView.getBoundingClientRect().height;
+    return Math.max(PIP_MIN_HEIGHT, column.clientHeight - used - chrome - PIP_MIN_CHAT);
+  }
+  // Full width of the pane by default, as tall as it fits; a height the
+  // person dragged to sticks. The page keeps its shape, so a shorter dock
+  // is narrower too.
+  function sizePip(dock) {
+    if (!dock) return;
+    var room = pip.clientWidth - 24;
+    var height = Math.round(room * dock.aspect);
+    if (!pipPreferred) height = Math.min(height, Math.round(window.innerHeight * PIP_MAX_HEIGHT));
+    else height = Math.min(height, pipPreferred);
+    height = Math.max(PIP_MIN_HEIGHT, Math.min(height, pipRoom()));
+    var width = Math.min(room, Math.round(height / dock.aspect));
+    pipView.style.width = width + 'px';
+    pipView.style.height = height + 'px';
+    pipResize.setAttribute('aria-valuenow', String(height));
+  }
+  function setPipHeight(height, save) {
+    pipPreferred = Math.max(PIP_MIN_HEIGHT, Math.round(height));
+    if (save) { try { localStorage.setItem(PIP_HEIGHT_KEY, String(pipPreferred)); } catch (_) {} }
+    if (state.dock) sizePip(state.dock);
+    layout();
+  }
+  // Dragging the bar above the dock moves the line between chat and page.
+  pipResize.addEventListener('pointerdown', function (event) {
+    if (event.button !== 0 || !state.dock) return;
+    event.preventDefault();
+    var startY = event.clientY, startHeight = pipView.getBoundingClientRect().height;
+    pipResize.setPointerCapture(event.pointerId);
+    document.body.classList.add('chat-pip-resizing');
+    function move(e) { setPipHeight(startHeight + startY - e.clientY, false); }
+    function end(e) {
+      pipResize.removeEventListener('pointermove', move);
+      pipResize.removeEventListener('pointerup', end);
+      pipResize.removeEventListener('pointercancel', end);
+      document.body.classList.remove('chat-pip-resizing');
+      setPipHeight(pipView.getBoundingClientRect().height, true);
+    }
+    pipResize.addEventListener('pointermove', move);
+    pipResize.addEventListener('pointerup', end);
+    pipResize.addEventListener('pointercancel', end);
+  });
+  pipResize.addEventListener('keydown', function (event) {
+    var step = event.key === 'ArrowUp' ? 24 : event.key === 'ArrowDown' ? -24 : 0;
+    if (!step || !state.dock) return;
+    event.preventDefault();
+    setPipHeight(pipView.getBoundingClientRect().height + step, true);
+  });
+  window.addEventListener('resize', function () { if (state && state.dock) { sizePip(state.dock); layout(); } });
+  function renderPip() {
+    var dock = state.dock;
+    var tab = dock && state.tabs.find(function (t) { return t.id === dock.id; });
+    pip.hidden = !tab;
+    if (!tab) return;
+    pip.setAttribute('data-mode', dock.mode);
+    var bot = tab.botWorkAt && window.miaBrowserAgents ? window.miaBrowserAgents.name(tab.botWorkAt.botId) : '';
+    pipTitle.textContent = bot ? bot + ' \u00b7 ' + (tab.title || tab.url) : (tab.title || tab.url);
+    pipTitle.title = tab.title || tab.url;
+    pipIcon.hidden = !tab.favicon;
+    if (tab.favicon) pipIcon.src = tab.favicon;
+    sizePip(dock);
+  }
+  pipBtn.addEventListener('click', function () { command('dock'); });
+  document.getElementById('chatPipBack').addEventListener('click', function () {
+    // Picking the docked tab brings it back to the front of the browser.
+    if (!state.dock) return;
+    if (docked !== 'browser') window.MiaTabStrip.mix.open('browser', state.dock.id);
+    else command('select', { id: state.dock.id });
+  });
+  document.getElementById('chatPipClose').addEventListener('click', function () { command('undock'); });
+  new ResizeObserver(function () { if (state.dock) sizePip(state.dock); layout(); }).observe(pip);
   var downloadsBtn = document.getElementById('localBrowserDownloadsBtn');
   var downloadsView = document.getElementById('localBrowserDownloads');
   var downloadsList = document.getElementById('localBrowserDownloadsList');
@@ -166,6 +355,10 @@
   var open = false;
   var scheduled = false;
   var lastLayout = '';
+  // AI mode's stage covers the whole app. While it is up the page shows only
+  // inside the stage's own window: null when there is no stage, false while
+  // the stage shows no page, else the rectangle the stage gives the page.
+  var staged = null;
   input.placeholder = 'Search everywhere: your computer, Mia app, web search or type web address';
   input.setAttribute('aria-label', 'Search everywhere or type a web address');
   // Drag a tab onto another to put it in that tab's place.
@@ -323,6 +516,14 @@
   // Full-window cards and viewers are added straight to the body; adding or
   // removing one lays the live page out again so it never covers them.
   new MutationObserver(function () { layout(); }).observe(document.body, { childList: true });
+  // Not every layer says when it opens or closes, so while a live page is on
+  // screen its place is looked at again a few times a second.
+  setInterval(function () { if (open || !pip.hidden) layout(); }, 300);
+  // A drawer's scrim stays in the page and opens by a class, so a scrim
+  // opening or closing lays the live page out again too.
+  new MutationObserver(function (changes) {
+    if (changes.some(function (change) { return change.target.matches && change.target.matches('.drawer-overlay, .styled-scrim'); })) layout();
+  }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] });
   new MutationObserver(function () {
     if (showingView() !== docked && state) render(state);
     else dockChatActions(bar && bar.getAttribute('data-view') || docked);
@@ -362,14 +563,46 @@
     input.value = focused ? url : displayUrl(url);
     input.classList.toggle('is-display-url', !focused && input.value !== url);
   }
+  // A click into the bar selects the whole address when the button comes up,
+  // not while it goes down: selecting on focus raced the click's own caret
+  // placement and left half the address selected. A drag keeps its selection.
+  var selectOnRelease = false;
+  input.addEventListener('mousedown', function () { selectOnRelease = document.activeElement !== input; });
+  input.addEventListener('mouseup', function () {
+    if (!selectOnRelease) return;
+    selectOnRelease = false;
+    if (input.selectionStart === input.selectionEnd) input.select();
+  });
   input.addEventListener('focus', function () {
     var tab = selected();
-    if (input.classList.contains('is-display-url') && tab && tab.url) { showUrl(tab.url); input.select(); }
+    if (input.classList.contains('is-display-url') && tab && tab.url) { showUrl(tab.url); if (!selectOnRelease) input.select(); }
   });
   input.addEventListener('blur', function () {
     var tab = selected();
     if (tab && tab.url && (input.value === tab.url || input.value === displayUrl(tab.url))) showUrl(tab.url);
   });
+  function chromeSignInError(message) {
+    if (!status) return;
+    status.textContent = message;
+    status.hidden = false;
+    setTimeout(function () { if (status.textContent === message) status.hidden = true; }, 6000);
+  }
+  function chromeSignInAction(action, button) {
+    if (button) button.disabled = true;
+    return command(action).then(function (result) {
+      if (result && result.error) chromeSignInError(result.error);
+      else if (result && result.chromeSignInImported) {
+        // Cookies can also exist before authentication; the reloaded page is
+        // the source of truth for whether ChatGPT accepted the sign-in.
+        var message = 'Chrome data copied. Check the reloaded ChatGPT page.';
+        if (status) { status.textContent = message; status.hidden = false; }
+        setTimeout(function () { if (status && status.textContent === message) status.hidden = true; }, 5000);
+      }
+    }).finally(function () { if (button) button.disabled = false; });
+  }
+  if (chromeSignInButton) chromeSignInButton.addEventListener('click', function () { chromeSignInAction('chromeSignInStart', chromeSignInButton); });
+  if (chromeImportButton) chromeImportButton.addEventListener('click', function () { chromeSignInAction('chromeSignInFinish', chromeImportButton); });
+  if (chromeCancelButton) chromeCancelButton.addEventListener('click', function () { chromeSignInAction('chromeSignInCancel', chromeCancelButton); });
   function command(action, extra) {
     return bridge.command(Object.assign({ action: action }, extra)).then(function (next) {
       if (next && next.error) { status.textContent = next.error; input.setAttribute('aria-invalid', 'true'); }
@@ -620,21 +853,56 @@
     requestAnimationFrame(function () {
       scheduled = false;
       var rect = screen.getBoundingClientRect();
+      // Full-window cards and viewers (Edit channel, a confirmation, an image)
+      // sit in the page too, and so does every drawer or sheet (New channel,
+      // Settings, a new message): each one opens with a scrim over the whole
+      // window. The docked "Your bots" panel and the details pane have none.
+      var dialogOpen = !!document.querySelector('.app-prompt-overlay.open, .app-confirm-overlay.open, .chat-image-viewer, .drawer-overlay.open, .styled-scrim.open');
       // Native views sit above HTML; hide them while something covers the page.
       // The docked "Your bots" panel doesn't: it narrows the screen instead.
       var visible = open && !overlay.hidden && !downloadsOpen && !suggestCovered && !tabsListOpen && !followMenuOpen && !callMenuCovered && !tipsCovered &&
         !document.body.classList.contains('native-browser-occluded-about') &&
         !document.body.classList.contains('native-browser-occluded-conversation') &&
-        // Full-window cards and viewers sit in the page too.
-        !document.querySelector('.app-prompt-overlay.open, .app-confirm-overlay.open, .chat-image-viewer');
+        !dialogOpen;
+      // Anything else laid over the page's place hides it the same way.
+      var pageCovered = visible && coveredBy(rect, overlay);
+      if (pageCovered) visible = false;
       var payload = { action: 'layout', visible: visible, panelOpen: open,
         bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } };
-      // The Downloads menu sits over a still of the page, so the live view
-      // steps aside without pausing what it plays.
-      if (downloadsOpen || suggestCovered || tabsListOpen || followMenuOpen || callMenuCovered || tipsCovered) payload.menu = true;
+      var pipRect = pipView.getBoundingClientRect();
+      payload.dock = { x: pipRect.x, y: pipRect.y, width: pipRect.width, height: pipRect.height };
+      // The dock sits beside the chat, so only full-window layers cover it.
+      payload.dockVisible = !pip.hidden && pipRect.width > 0 && pipRect.height > 0 && !dialogOpen && !coveredBy(pipRect, pip);
+      // A menu (over a still of the page) or a dialog only covers the page for
+      // a while, so the live view steps aside without pausing what it plays.
+      if (downloadsOpen || suggestCovered || tabsListOpen || followMenuOpen || callMenuCovered || tipsCovered || dialogOpen || pageCovered) payload.menu = true;
+      if (staged !== null) {
+        payload = { action: 'layout', visible: !!staged, panelOpen: !!staged, dockVisible: false,
+          bounds: staged || { x: 0, y: 0, width: 0, height: 0 } };
+      }
       var key = JSON.stringify(payload);
       if (key !== lastLayout) { lastLayout = key; bridge.command(payload).catch(function () {}); }
     });
+  }
+  // Whether something else in the app is drawn over a rectangle the live page
+  // would fill. The page is a native view and always paints above the app, so
+  // anything laid over its place (a card, a prompt, a full-window intro) must
+  // be found here, whoever made it: nine points across the rectangle are asked
+  // what is on top, and the middle, or any three, being something outside
+  // `own` counts. One point alone is a toast or a tip at an edge, and the page
+  // stays for those.
+  function coveredBy(rect, own) {
+    if (rect.width < 40 || rect.height < 40) return false;
+    var hits = 0, middle = false;
+    [0.08, 0.5, 0.92].forEach(function (fy) {
+      [0.08, 0.5, 0.92].forEach(function (fx) {
+        var top = document.elementFromPoint(rect.x + rect.width * fx, rect.y + rect.height * fy);
+        if (!top || own.contains(top)) return;
+        hits += 1;
+        if (fx === 0.5 && fy === 0.5) middle = true;
+      });
+    });
+    return middle || hits >= 3;
   }
   function render(next) {
     var changedTab = state.activeId !== next.activeId;
@@ -642,14 +910,20 @@
     syncStillPage();
     var tab = selected();
     var url = tab && tab.url || '';
+    // ChatGPT only, on any tab (a bot's too, signing in for it), never while a bot is driving it.
+    if (chromeSignInButton) chromeSignInButton.hidden = !state.chromeSignInAvailable || !/^https:\/\/(?:(?:[a-z0-9-]+\.)*chatgpt\.com|auth\.openai\.com)(?:[/:?#]|$)/i.test(url) || !!(tab && tab.botActivity) || !!state.chromeSignIn;
+    if (chromeHandoffBar) chromeHandoffBar.hidden = !state.chromeSignIn;
     if (changedTab || document.activeElement !== input) showUrl(url);
     if (changedTab) { findBar.hidden = true; findResult.textContent = ''; }
     input.setAttribute('aria-invalid', tab && tab.error ? 'true' : 'false');
     syncPageNav();
+    renderPip();
+    layout();
     overlay.setAttribute('data-loading', tab && tab.loading ? 'true' : 'false');
-    document.getElementById('localBrowserEmpty').hidden = !!url;
+    var splitOn = renderSplit();
+    document.getElementById('localBrowserEmpty').hidden = !!url || splitOn;
     var blocked = document.getElementById('localBrowserBlocked');
-    blocked.hidden = !(tab && tab.error);
+    blocked.hidden = !(tab && tab.error) || splitOn;
     if (tab && tab.error) {
       document.getElementById('localBrowserBlockedTitle').textContent = 'Could not load this page';
       document.getElementById('localBrowserBlockedMessage').textContent = tab.error;
@@ -1408,21 +1682,43 @@
     }
     var pending = command('snapshot').then(function (result) {
       if (!current()) return false;
-      if (!result || !result.dataUrl) return true;
-      // Decode away from the displayed image: a dismissed capture must not
-      // mutate its source or become visible after a later page takes over.
-      var image = new Image();
-      image.src = result.dataUrl;
-      return image.decode().then(function () {
+      if (!result || !(result.dataUrl || result.panes)) return true;
+      return (result.panes ? paneStill(result.panes) : Promise.resolve(result.dataUrl)).then(function (dataUrl) {
         if (!current()) return false;
-        snapshot.src = result.dataUrl;
-        snapshot.hidden = false;
-        return true;
+        if (!dataUrl) return true;
+        // Decode away from the displayed image: a dismissed capture must not
+        // mutate its source or become visible after a later page takes over.
+        var image = new Image();
+        image.src = dataUrl;
+        return image.decode().then(function () {
+          if (!current()) return false;
+          snapshot.src = dataUrl;
+          snapshot.hidden = false;
+          return true;
+        });
       });
     }).catch(function () { return current(); });
     stillPending = pending;
     pending.then(function () { if (stillPending === pending) stillPending = null; });
     return pending;
+  }
+  // Split view sends a still of each pane; they are drawn into one picture
+  // where the panes are, over the gap color.
+  function paneStill(panes) {
+    var box = screen.getBoundingClientRect(), scale = window.devicePixelRatio || 1;
+    var canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(box.width * scale));
+    canvas.height = Math.max(1, Math.round(box.height * scale));
+    var context = canvas.getContext('2d');
+    context.fillStyle = getComputedStyle(screen).backgroundColor || '#ededeb';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    return Promise.all(panes.map(function (pane) {
+      var image = new Image();
+      image.src = pane.dataUrl;
+      return image.decode().then(function () {
+        context.drawImage(image, pane.rect.x * scale, pane.rect.y * scale, pane.rect.width * scale, pane.rect.height * scale);
+      }).catch(function () {});
+    })).then(function () { return canvas.toDataURL('image/jpeg', 0.85); }, function () { return ''; });
   }
   function hideStill() {
     if (downloadsRequested || suggestRequested || tabsListRequested || followMenuRequested || callMenuRequested || tipsRequested) return;
@@ -1554,6 +1850,18 @@
   });
   window.miaNativeBrowser = {
     refresh: function () { render(state); },
+    // The AI mode stage takes the page (a rectangle), hides it (false) or
+    // gives it back to the app (null).
+    stage: function (rect) {
+      staged = rect === undefined ? null : rect;
+      lastLayout = '';
+      if (staged === null && !open) {
+        bridge.command({ action: 'layout', visible: false, panelOpen: false,
+          bounds: { x: 0, y: 0, width: 0, height: 0 } }).catch(function () {});
+        return;
+      }
+      layout();
+    },
     // The shared call's follow controls, and the still under its menus.
     callFollow: callFollow,
     coverPage: coverPage,
@@ -1572,6 +1880,7 @@
         // running, leaving the last browser pixels over chat. Hide the native
         // surface immediately and invalidate the cached layout for reopen.
         lastLayout = '';
+        if (staged) { layout(); return; }
         bridge.command({ action: 'layout', visible: false, panelOpen: false,
           bounds: { x: 0, y: 0, width: 0, height: 0 } }).catch(function () {});
         return;

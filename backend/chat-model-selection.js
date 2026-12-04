@@ -131,6 +131,35 @@ function normalizeChatModelSelection(raw, providers) {
   };
 }
 
+// The store's templates once saved the literal "default" as a bot's model.
+function isPlaceholderModel(model) {
+  const id = cleanId(model);
+  return !id || id === 'default';
+}
+
+// The one model a bot runs on when no turn picked one (schedules, Mia's
+// proposals). Its saved model wins while it is connected, under the provider
+// that lists it: bots were saved with the default provider stamped onto
+// another provider's model. A placeholder or a model no longer connected runs
+// on the person's current model (fallback), the one a new bot gets. With no
+// inventory to check against, a real saved model is kept.
+// -> { provider, model }, or null when no usable model is connected.
+function botModelSelection(bot, providers, fallback) {
+  const model = String((bot && bot.model) || '').trim();
+  const saved = cleanId(bot && bot.modelProvider);
+  const inventory = providers || {};
+  if (!isPlaceholderModel(model)) {
+    for (const id of [saved, ...Object.keys(inventory)].filter(Boolean)) {
+      const found = findProviderModel(inventory, id, currentHermesModel(id, model));
+      if (found) return { provider: found.provider.id, model: found.model };
+    }
+    if (saved && !Object.keys(inventory).length) return { provider: saved, model };
+  }
+  const chosen = fallback && String(fallback.model || '').trim();
+  const provider = fallback && String(fallback.provider || '').trim();
+  return chosen && provider && !isPlaceholderModel(chosen) ? { provider, model: chosen } : null;
+}
+
 function chatModelSelectionInferenceOptions(baseOptions, selection) {
   const options = { ...(baseOptions || {}) };
   if (!selection) return Object.keys(options).length ? options : undefined;
@@ -207,6 +236,13 @@ function userFacingModelDispatchError(error, { managedRouter = false, managedRou
   if ((error && error.code === 'NATIVE_DISPATCH_TIMEOUT') || /native dispatch timed out/i.test(message)) {
     return 'I ran out of time before finishing. Please try again.';
   }
+  // The model finished without writing anything, even after being asked again.
+  if ((error && error.code === 'HERMES_NO_REPLY_TEXT') || /no reply text|no user-facing reply/i.test(message)) {
+    const steps = Number(error && error.steps) || 0;
+    return steps > 0
+      ? `I finished working (${steps} step${steps === 1 ? '' : 's'}) but ended without writing a reply. The work is done; ask me to summarize it and I’ll pick up from there.`
+      : 'I ended that turn without writing a reply. Ask again and I’ll answer.';
+  }
   if (managedRouter && MANAGED_ROUTER_KEY_FAILURE.test(message)) {
     return managedRouterKeyMessage(managedRouterLabel);
   }
@@ -251,6 +287,8 @@ module.exports = {
   inventoryResponse,
   visibleChatModelInventory,
   normalizeChatModelSelection,
+  isPlaceholderModel,
+  botModelSelection,
   chatModelSelectionInferenceOptions,
   managedRouterKeyMessage,
   managedRouterErrorCode,

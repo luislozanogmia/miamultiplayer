@@ -19,7 +19,8 @@ const LABELS = {
   web_extract: 'Reading a web page', fetch: 'Reading a web page', fetch_url: 'Reading a web page',
   read_url: 'Reading a web page', open_url: 'Reading a web page',
   browse: 'Browsing the web', browser: 'Browsing the web', navigate: 'Browsing the web',
-  delegate_task: 'Delegating a task', todo: 'Planning', memory: 'Updating memory',
+  delegate_task: 'Delegating a task', fork_task: 'Working with copies', fork_wait: 'Waiting for copies',
+  copies_read: 'Reading a copy\'s summary', todo: 'Planning', memory: 'Updating memory',
   skill_view: 'Using a skill', vision_analyze: 'Looking at an image', image_generate: 'Creating an image',
 };
 const COMMAND_TOOLS = new Set([
@@ -143,4 +144,17 @@ function extractToolActivity(type, payload) {
   return activity;
 }
 
-module.exports = { extractToolActivity };
+// The one line a power user's chat shows for a tool event: what the bot is
+// doing and which files, never the command, the code or the output. A step
+// that worked says nothing more; one that failed says so.
+function toolActivityLine(type, payload) {
+  const activity = extractToolActivity(type, payload);
+  if (!activity) return '';
+  const what = activity.label === 'Working' ? `Using ${activity.tool}` : activity.label;
+  if (activity.phase === 'complete') return activity.ok ? '' : `${what}: this step did not work`;
+  const names = activity.files.map((file) => file.name);
+  const shown = names.slice(0, 3).join(', ') + (names.length > 3 ? ` and ${names.length - 3} more` : '');
+  return shown ? `${what} — ${shown}` : what;
+}
+
+module.exports = { extractToolActivity, toolActivityLine };

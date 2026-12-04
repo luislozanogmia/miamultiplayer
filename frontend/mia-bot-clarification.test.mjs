@@ -30,6 +30,7 @@ function setupContext(state, overrides = {}) {
   });
   load(context, 'pendingMiaBotSetupMessage');
   load(context, 'syncMiaBotSetupRequest');
+  load(context, 'openMiaBotDraft');
   vm.runInContext('var startedMiaBotSetupRequests = {}; var MAX_BOT_BRIEF_CHARS = 100000;', context);
   return { context, started };
 }
@@ -94,6 +95,7 @@ test('Mia review card offers one Accept action and no cancel button', () => {
     agentSetupAvatarHtml: () => '<svg></svg>',
     automationIntervalParts: () => ({ value: 5, unit: 'minutes' }),
     AGENT_SETUP_ROOM_ID: 'new-bot',
+    agentColorSwatchesHtml: () => '<button data-agent-color="#8957e5"></button>',
   });
   load(context, 'agentSetupReviewHtml');
   const html = context.agentSetupReviewHtml({

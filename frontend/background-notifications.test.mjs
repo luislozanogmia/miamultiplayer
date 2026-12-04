@@ -28,6 +28,7 @@ function harness({ activeRoomId = 'bot-a', focused = true, permission = 'granted
   FakeNotification.permission = permission;
   FakeNotification.requestPermission = async () => FakeNotification.permission;
   const context = vm.createContext({
+    localChatWorkspaceKey: () => 'solo',
     Date,
     window: {
       Notification: FakeNotification,
@@ -140,6 +141,7 @@ test('a failed active-runs request is not announced as finished runs', async () 
   const running = [{ id: 'run-1', name: 'Daily news', conversationId: 'bot-a' }];
   context.chatWs.automationRuns = running;
   context.chatInfo = { open: false };
+  context.hubWorkspace = () => false;
   load(context, 'loadActiveAutomationRuns');
 
   context.chatWs.knownAutomationRuns = running;

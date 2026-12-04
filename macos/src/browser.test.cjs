@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
+const { pathToFileURL } = require("node:url");
 const { EventEmitter } = require("node:events");
 
 // Every run belongs to a workspace; these all run in Solo unless a test says otherwise.
@@ -31,6 +32,7 @@ function harness(options = {}) {
   const shown = [];
   const opened = [];
   const profile = new EventEmitter();
+  const appSessions = new Map();
   profile.userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Mia/0.2.7 Chrome/132.0.0.0 Electron/44.2.0 Safari/537.36";
   profile.getUserAgent = () => profile.userAgent;
   profile.setUserAgent = value => { profile.userAgent = value; };
@@ -61,7 +63,9 @@ function harness(options = {}) {
     constructor() {
       super(); this.loads = []; this.scripts = []; this.closed = false;
       this.sent = [];
-      this.navigationHistory = { canGoBack: () => false, canGoForward: () => false };
+      this.navigationHistory = { canGoBack: () => false, canGoForward: () => false,
+        getAllEntries: () => this.loads.map(url => ({ url, title: "" })), getActiveIndex: () => Math.max(0, this.loads.length - 1),
+        restore: saved => { this.restored = saved; return Promise.resolve(); } };
     }
     insertCSS(css) { this.styles = [...(this.styles || []), css]; return Promise.resolve("style-key"); }
     loadURL(url) { this.loads.push(url); return Promise.resolve(); }
@@ -126,6 +130,7 @@ function harness(options = {}) {
   window.isFullScreen = () => window.fullScreen;
   window.setFullScreen = value => { window.fullScreen = value; if (!value) window.emit("leave-full-screen"); };
   window.isDestroyed = () => false;
+  window.isFocused = () => true;
   window.contentView = { addChildView() {}, removeChildView() {} };
   const electron = {
     WebContentsView: class {
@@ -134,7 +139,19 @@ function harness(options = {}) {
       setVisible(visible) { this.visible = visible; }
       setBackgroundColor(color) { this.backgroundColor = color; }
     },
-    session: { fromPartition: partition => { profile.partition = partition; return profile; } },
+    session: { fromPartition: partition => {
+      // Each app has a session of its own; everything else is the one browser profile.
+      if (partition.startsWith("persist:mia-app-")) {
+        if (!appSessions.has(partition)) {
+          const appSession = new EventEmitter();
+          Object.assign(appSession, { partition, setPermissionCheckHandler() {}, setPermissionRequestHandler() {}, setDevicePermissionHandler() {},
+            webRequest: { onBeforeRequest() {} }, protocol: { handle(scheme, handler) { appSession.scheme = scheme; appSession.serve = handler; } } });
+          appSessions.set(partition, appSession);
+        }
+        return appSessions.get(partition);
+      }
+      profile.partition = partition; return profile;
+    } },
     ipcMain: { handle: (key, fn) => handlers.set(key, fn), removeHandler: key => handlers.delete(key),
       on: (key, fn) => handlers.set(`on:${key}`, fn), removeListener: key => handlers.delete(`on:${key}`) },
     Menu: { buildFromTemplate: template => { menuTemplates.push(template); return { popup() {} }; } },
@@ -147,22 +164,26 @@ function harness(options = {}) {
       },
     },
     dialog: { showMessageBox: (...args) => { dialogCalls.push(args); return Promise.resolve(dialogResponse.gate).then(() => ({ response: dialogResponse.value })); } },
-    systemPreferences: { askForMediaAccess: async () => true },
-    shell: { showItemInFolder: target => { shown.push(target); }, openPath: target => { opened.push(target); return Promise.resolve(""); } },
+    systemPreferences: options.systemPreferences || { askForMediaAccess: async () => true },
+    desktopCapturer: options.desktopCapturer,
+    shell: { showItemInFolder: target => { shown.push(target); }, openPath: target => { opened.push(target); return Promise.resolve(""); },
+      openExternal: target => { opened.push(target); return Promise.resolve(); } },
   };
   const context = {
     require: request => request === "electron" ? electron : require(request),
     module: { exports: {} }, URL, Buffer, setImmediate,
     setTimeout: options.setTimeout || setTimeout, clearTimeout: options.clearTimeout || clearTimeout,
-    AbortController, ReadableStream, process,
+    setInterval, clearInterval,
+    AbortController, ReadableStream, process: options.process || process,
     __dirname,
   };
   vm.runInNewContext(fs.readFileSync(require.resolve("./browser.cjs"), "utf8"), context);
   const { createBrowser, normalizeTarget, normalizeLocalFileTarget } = context.module.exports;
-  const controller = createBrowser(window, () => "http://127.0.0.1:4870", () => {}, { downloadErrorGraceMs: 0, resolveActor: knownActor({}), ...options });
+  const chromeHandoff = options.chromeHandoff || { status: () => null, available: () => false, start: async () => {}, finish: async () => {}, cancel: () => {}, dispose: () => {} };
+  const controller = createBrowser(window, () => "http://127.0.0.1:4870", () => {}, { downloadErrorGraceMs: 0, resolveActor: knownActor({}), ...options, chromeHandoff });
   const sender = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
   const command = (action, extra = {}, event = sender) => handlers.get("miaos-browser-command")(event, { action, ...extra });
-  return { command, window, views, sender, profile, handlers, shown, opened, normalizeTarget, normalizeLocalFileTarget, controller, nativeTheme: electron.nativeTheme, dialogCalls, dialogResponse, botRunning, stopResult, menuTemplates };
+  return { command, window, views, sender, profile, appSessions, handlers, shown, opened, normalizeTarget, normalizeLocalFileTarget, controller, nativeTheme: electron.nativeTheme, dialogCalls, dialogResponse, botRunning, stopResult, menuTemplates };
 }
 
 test("search, domain ports, loopback and prohibited schemes", () => {
@@ -227,11 +248,9 @@ test("new creates one tab; switching and hiding preserve loaded pages", () => {
   h.command("layout", { visible: false, bounds: { x: 0, y: 100, width: 700, height: 600 } });
   assert.equal(h.views[0].webContents.loads.length, 1);
   assert.equal(h.views[0].webContents.closed, false);
+  // Only the listener that keeps a playing tab awake: hiding pauses nothing.
   assert.equal(h.views[0].webContents.listenerCount("media-started-playing"), 1);
-  assert.match(h.views[0].webContents.scripts.at(-1), /querySelectorAll\("audio,video"\)/);
-  assert.match(h.views[0].webContents.scripts.at(-1), /mediaNode\.pause\(\)/);
-  h.views[0].webContents.emit("media-started-playing");
-  assert.match(h.views[0].webContents.scripts.at(-1), /mediaNode\.pause\(\)/);
+  assert.doesNotMatch(h.views[0].webContents.scripts.join("\n"), /\.pause\(\)/);
 });
 
 test("a menu over a page still hides the view without pausing its media", async () => {
@@ -249,6 +268,22 @@ test("a menu over a page still hides the view without pausing its media", async 
   assert.match((await h.command("snapshot")).error, /No page/, "nothing to capture while the view is hidden");
   h.command("layout", { visible: true, bounds: { x: 0, y: 100, width: 700, height: 600 } });
   assert.equal(h.views[0].visible, true);
+});
+
+test("closing the panel hides the page without pausing its media", () => {
+  const h = harness();
+  h.command("new");
+  h.command("navigate", { value: "https://example.com/music" });
+  const box = { x: 0, y: 100, width: 700, height: 600 };
+  h.command("layout", { visible: true, bounds: box });
+  h.command("layout", { visible: false, panelOpen: false, bounds: { x: 0, y: 0, width: 0, height: 0 } });
+  assert.equal(h.views[0].visible, false);
+  assert.doesNotMatch(h.views[0].webContents.scripts.join("\n"), /\.pause\(\)/);
+  // Also when it closes behind a dialog that was covering the page.
+  h.command("layout", { visible: true, bounds: box });
+  h.command("layout", { visible: false, menu: true, panelOpen: true, bounds: box });
+  h.command("layout", { visible: false, panelOpen: false, bounds: box });
+  assert.doesNotMatch(h.views[0].webContents.scripts.join("\n"), /\.pause\(\)/);
 });
 
 test("tab favicon is refetched as a data: URI and clears on navigation", async () => {
@@ -449,7 +484,7 @@ test("browser media position survives close and restores paused", async () => {
     await new Promise(resolve => setImmediate(resolve));
     assert.match(restored.views[0].webContents.scripts.at(-1), /video\.pause\(\)/);
     assert.match(restored.views[0].webContents.scripts.at(-1), /currentTime = 42\.5/);
-    assert.equal(restored.views[0].webContents.listenerCount("media-started-playing"), 1);
+    assert.equal(restored.views[0].webContents.listenerCount("media-started-playing"), 2);
     restored.views[0].webContents.emit("media-started-playing");
     assert.match(restored.views[0].webContents.scripts.at(-1), /video\.pause\(\)/);
     assert.doesNotMatch(restored.views[0].webContents.scripts.at(-1), /navigator\.userActivation/);
@@ -535,6 +570,100 @@ test("microphone/camera prompt once per HTTPS origin; insecure origins stay deni
   assert.equal(h.profile.check(null, "media", "https://blocked.example"), false);
 });
 
+test("Not Now turns down one camera request and asks again next time", async () => {
+  const h = harness();
+  const results = [];
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  h.dialogResponse.value = 2;
+  h.profile.request(null, "media", allowed => results.push(allowed), { securityOrigin: "https://meet.google.com/", mediaTypes: ["audio", "video"] });
+  await flush();
+  assert.deepEqual(results, [false]);
+  assert.deepEqual([...h.dialogCalls[0][1].buttons], ["Allow", "Block", "Not Now"]);
+  assert.equal(h.dialogCalls[0][1].cancelId, 2, "Escape is Not Now, never a remembered Block");
+  assert.equal(h.profile.check(null, "media", "https://meet.google.com"), true, "nothing was remembered");
+  h.dialogResponse.value = 0;
+  h.profile.request(null, "media", allowed => results.push(allowed), { securityOrigin: "https://meet.google.com/", mediaTypes: ["video"] });
+  await flush();
+  assert.deepEqual(results, [false, true]);
+  assert.equal(h.dialogCalls.length, 2, "the site asked again and got the prompt again");
+});
+
+test("a site's remembered camera choice changes from the page's right-click menu", async () => {
+  const h = harness();
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  h.command("new");
+  const wc = h.views[0].webContents;
+  wc.shownUrl = "https://meet.google.com/abc-defg-hij";
+  const menuItem = () => {
+    wc.emit("context-menu", null, { mediaType: "none", linkURL: "", isEditable: false, selectionText: "" });
+    return h.menuTemplates.at(-1).find(item => /Camera and Microphone/.test(item.label || ""));
+  };
+  assert.equal(menuItem(), undefined, "no item before the site has asked");
+  h.dialogResponse.value = 1;
+  h.profile.request(wc, "media", () => {}, { securityOrigin: "https://meet.google.com/", mediaTypes: ["video"] });
+  await flush();
+  assert.equal(h.profile.check(null, "media", "https://meet.google.com"), false);
+  const allow = menuItem();
+  assert.equal(allow.label, "Allow Camera and Microphone for This Site");
+  allow.click();
+  assert.equal(wc.reloaded, true, "the page reloads so it can ask again");
+  assert.equal(h.profile.check(null, "media", "https://meet.google.com"), true);
+  const results = [];
+  h.profile.request(wc, "media", allowed => results.push(allowed), { securityOrigin: "https://meet.google.com/", mediaTypes: ["audio"] });
+  await flush();
+  assert.deepEqual(results, [true]);
+  assert.equal(h.dialogCalls.length, 1, "the new choice is remembered");
+  assert.equal(menuItem().label, "Block Camera and Microphone for This Site");
+});
+
+test("on macOS an allowed site also asks the system for the kinds it wants, every time", async () => {
+  const asked = [];
+  const answers = { camera: true, microphone: true };
+  const h = harness({
+    process: Object.create(process, { platform: { value: "darwin" } }),
+    systemPreferences: { askForMediaAccess: async kind => { asked.push(kind); return answers[kind]; } },
+  });
+  const results = [];
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+  h.profile.request(null, "media", allowed => results.push(allowed), { securityOrigin: "https://meet.google.com/", mediaTypes: ["video"] });
+  await flush();
+  assert.deepEqual(asked, ["camera"], "only the camera was asked for");
+  // A remembered Allow still checks the system answer, which a reinstall clears.
+  answers.microphone = false;
+  h.profile.request(null, "media", allowed => results.push(allowed), { securityOrigin: "https://meet.google.com/", mediaTypes: ["audio"] });
+  await flush();
+  assert.deepEqual(asked, ["camera", "microphone"]);
+  assert.deepEqual(results, [true, false]);
+  const notice = h.dialogCalls.at(-1)[1];
+  assert.match(notice.message, /isn't allowed to use your microphone/);
+  assert.match(notice.detail, /Privacy & Security > Microphone/);
+  await flush();
+  assert.deepEqual(h.opened, ["x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]);
+});
+
+test("screen sharing lists screens and windows; the choice is for this request only", async () => {
+  const sources = [
+    { id: "window:7:0", name: "Notes" },
+    { id: "screen:1:0", name: "Screen 1" },
+  ];
+  const h = harness({ desktopCapturer: { getSources: async () => sources } });
+  const results = [];
+  // The screen-share request carries no camera or microphone and needs no camera prompt.
+  h.profile.request(null, "media", allowed => results.push(allowed), { securityOrigin: "https://meet.google.com/", mediaTypes: [] });
+  assert.deepEqual(results, [true]);
+  assert.equal(h.dialogCalls.length, 0);
+  assert.equal(h.profile.displayMediaOpts.useSystemPicker, true, "macOS 15 and later keep the system picker");
+  const share = request => new Promise(resolve => h.profile.displayMedia(request, resolve));
+  h.dialogResponse.value = 1;
+  const chosen = await share({ securityOrigin: "https://meet.google.com", videoRequested: true, audioRequested: false });
+  assert.deepEqual([...h.dialogCalls[0][1].buttons], ["Entire Screen", "Notes", "Cancel"]);
+  assert.equal(chosen.video, sources[0], "the picked window is shared");
+  h.dialogResponse.value = 2;
+  assert.deepEqual(Object.keys(await share({ securityOrigin: "https://meet.google.com", videoRequested: true })), [], "Cancel shares nothing");
+  assert.deepEqual(Object.keys(await share({ securityOrigin: "http://insecure.example", videoRequested: true })), [], "insecure pages can't ask");
+  assert.equal(h.dialogCalls.length, 2);
+});
+
 test("Cmd+click opens a background tab next to its page; tabs can be moved", () => {
   const h = harness();
   const ids = s => [...s.tabs.map(t => t.id)];
@@ -573,6 +702,93 @@ test("web popups become tabs, blocked schemes never navigate", () => {
     wc.emit(eventName, { url: "file:///tmp/private", preventDefault() { prevented = true; } });
     assert.equal(prevented, true);
   }
+});
+
+test("an app link on the page in front asks, then opens that app on the Mac", async () => {
+  const h = harness({ appNameForLink: url => (url.startsWith("claude:") ? "Claude.app" : "") });
+  h.command("new");
+  const wc = h.views[0].webContents;
+  wc.shownUrl = "https://claude.ai/login/app";
+  const link = "claude://login/callback?code=one-time";
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  function navigate(url) {
+    let blocked = false;
+    wc.emit("will-navigate", { url, preventDefault() { blocked = true; } });
+    return blocked;
+  }
+  h.dialogResponse.value = 1;
+  assert.equal(navigate(link), true, "the page itself never goes to the app link");
+  await settle();
+  assert.equal(h.dialogCalls.length, 1);
+  assert.equal(h.dialogCalls[0][1].message, "Open Claude?");
+  assert.match(h.dialogCalls[0][1].detail, /claude\.ai wants to open Claude/);
+  assert.deepEqual(h.opened, [], "Cancel opens nothing");
+  h.dialogResponse.value = 0;
+  assert.equal(wc.popup({ url: link }).action, "deny");
+  await settle(); await settle();
+  assert.deepEqual(h.opened, [link], "a popup to the app link asks the same way");
+  assert.equal(h.command("state").tabs.length, 1, "no tab is made for an app link");
+  const asked = h.dialogCalls.length;
+  for (const url of ["file:///tmp/private", "javascript:alert(1)", "smb://server/share", "x-apple.systempreferences:com.apple.preference.security", "zoommtg://zoom.us/join"]) {
+    assert.equal(navigate(url), true);
+  }
+  await settle();
+  assert.equal(h.dialogCalls.length, asked, "blocked kinds, and a link no app opens, are never offered");
+});
+
+test("an app link stays blocked on a tab behind the one in front", async () => {
+  const h = harness({ appNameForLink: () => "Claude" });
+  h.command("new");
+  const wc = h.views[0].webContents;
+  wc.shownUrl = "https://claude.ai/login/app";
+  h.command("new");
+  wc.emit("will-navigate", { url: "claude://login", preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.dialogCalls.length, 0, "a tab behind cannot ask");
+  assert.deepEqual(h.opened, []);
+});
+
+test("Mia's default-browser Google sign-in returns only a matching finish-page callback", async () => {
+  const callbacks = [];
+  const h = harness({ onClerkAuthCallback: async url => { callbacks.push(url); return true; } });
+  const first = h.command("new");
+  const wc = h.views[0].webContents;
+  const callback = `miamultiplayer://auth/clerk?state=${"a".repeat(64)}&rotating_token_nonce=${"b".repeat(24)}`;
+  function navigate(url) {
+    let blocked = false;
+    wc.emit("will-navigate", { url, preventDefault() { blocked = true; } });
+    return blocked;
+  }
+  wc.shownUrl = "https://example.test/";
+  assert.equal(navigate(callback), true);
+  assert.equal(callbacks.length, 0, "a different page cannot deliver the sign-in callback");
+  wc.shownUrl = "https://miamultiplayer.com/auth/done/";
+  assert.equal(navigate("miamultiplayer://auth/clerk?state=bad"), true);
+  assert.equal(callbacks.length, 0, "malformed callbacks stay blocked");
+  assert.equal(navigate(callback), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(callbacks.length, 1);
+  assert.equal(wc.closed, true, "successful sign-in closes the temporary browser tab");
+  assert.notEqual(h.command("state").activeId, first.activeId);
+});
+
+test("rejected or background Clerk callbacks never close a browser tab", async () => {
+  const callbacks = [];
+  const h = harness({ onClerkAuthCallback: async url => { callbacks.push(url); return false; } });
+  const first = h.command("new");
+  const wc = h.views[0].webContents;
+  wc.shownUrl = "https://miamultiplayer.com/auth/done/";
+  const callback = `miamultiplayer://auth/clerk?state=${"a".repeat(64)}`;
+  h.command("new");
+  let blocked = false;
+  wc.emit("will-navigate", { url: callback, preventDefault() { blocked = true; } });
+  assert.equal(blocked, true);
+  assert.equal(callbacks.length, 0, "a background page cannot complete the sign-in");
+  h.command("select", { id: first.activeId });
+  wc.emit("will-navigate", { url: callback, preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(callbacks.length, 1);
+  assert.equal(wc.closed, false, "a wrong-state or expired callback leaves the page open for retry");
 });
 
 test("Google authentication preserves the native popup and browser session", () => {
@@ -706,12 +922,15 @@ test("protocol commands dispatch through the native WebContentsView", async () =
   assert.deepEqual(h.views[0].webContents.inputEvents.map(event => event.keyCode), ["Enter", "Enter"]);
 });
 
-test("Ghost can open only workspace files in the embedded browser", async () => {
+test("Ghost opens workspace files for everyone, and files elsewhere only for Mia", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "miaos-browser-file-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "miaos-browser-file-outside-"));
   try {
     const htmlPath = path.join(workspace, "report.html");
     fs.writeFileSync(htmlPath, "<h1>Mia report</h1>");
-    const h = harness({ workspaceRoot: workspace });
+    const outsidePath = path.join(outside, "notes.html");
+    fs.writeFileSync(outsidePath, "<h1>Notes</h1>");
+    const h = harness({ workspaceRoot: workspace, resolveActor: knownActor({ "s-bot": { botId: "bot-a", name: "Scout" } }) });
     const opened = await h.controller.protocol("file_open", { actor_session: "s-mia", path: htmlPath });
     assert.equal(opened.tab_id, 1);
     assert.match(opened.url, /^file:\/\//);
@@ -719,14 +938,73 @@ test("Ghost can open only workspace files in the embedded browser", async () => 
     assert.equal(h.window.webContents.sent.at(-1).channel, "miaos-browser-open");
     assert.equal(h.window.webContents.sent.at(-1).payload, "web-browser");
 
+    // Mia: an existing file anywhere on the computer, by its full path.
+    const elsewhere = await h.controller.protocol("file_open", { actor_session: "s-mia", path: outsidePath });
+    assert.equal(elsewhere.url, pathToFileURL(fs.realpathSync(outsidePath)).toString());
     await assert.rejects(
-      h.controller.protocol("file_open", { actor_session: "s-mia", path: path.join(workspace, "..", "outside.html") }),
-      /not found|limited to the Mia workspace/,
+      h.controller.protocol("file_open", { actor_session: "s-mia", path: path.join(outside, "missing.html") }),
+      /not found/,
     );
-    assert.throws(() => h.normalizeLocalFileTarget(path.join(workspace, "..", "outside.html"), workspace));
+    // Still never a symlink, even for Mia.
+    fs.symlinkSync(outsidePath, path.join(outside, "link.html"));
+    await assert.rejects(
+      h.controller.protocol("file_open", { actor_session: "s-mia", path: path.join(outside, "link.html") }),
+      /regular file/,
+    );
+
+    // A bot: workspace files only.
+    await h.controller.protocol("file_open", { actor_session: "s-bot", path: htmlPath });
+    await assert.rejects(
+      h.controller.protocol("file_open", { actor_session: "s-bot", path: outsidePath }),
+      /limited to the Mia workspace/,
+    );
+    assert.throws(() => h.normalizeLocalFileTarget(outsidePath, workspace), /limited to the Mia workspace/);
+    assert.equal(h.normalizeLocalFileTarget(outsidePath, workspace, { anyRoot: true }),
+      pathToFileURL(fs.realpathSync(outsidePath)).toString());
     h.window.emit("closed");
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("Mia and bots show folders in the file manager, a bot only inside its own folders", async () => {
+  const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "miaos-folder-open-")));
+  const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "miaos-folder-outside-")));
+  try {
+    const botFolder = path.join(workspace, "bots", "Scout");
+    fs.mkdirSync(botFolder, { recursive: true });
+    const file = path.join(botFolder, "report.html");
+    fs.writeFileSync(file, "<h1>Report</h1>");
+    const h = harness({ workspaceRoot: workspace, resolveActor: knownActor({
+      "s-a": { botId: "bot-a", name: "Scout", folders: [botFolder] },
+      "s-b": { botId: "bot-b", name: "Empty" },
+    }) });
+
+    // Mia: any folder; a file is selected in its folder, never opened.
+    assert.deepEqual(await h.controller.protocol("folder_open", { actor_session: "s-mia", path: outside }),
+      { shown: true, opened: "folder", path: outside });
+    assert.equal((await h.controller.protocol("folder_open", { actor_session: "s-mia", path: file })).opened, "revealed");
+    // A bot: its own folder opens; anywhere else is refused.
+    assert.equal((await h.controller.protocol("folder_open", { actor_session: "s-a", path: botFolder })).opened, "folder");
+    await assert.rejects(h.controller.protocol("folder_open", { actor_session: "s-a", path: outside }), /only show folders inside its own/);
+    await assert.rejects(h.controller.protocol("folder_open", { actor_session: "s-a", path: workspace }), /only show folders inside its own/);
+    await assert.rejects(h.controller.protocol("folder_open", { actor_session: "s-b", path: botFolder }), /no folder of its own/);
+    // Never a web address, an app or a launcher flag; never an unverified session.
+    for (const value of ["https://example.com", "-a", "Safari", "mailto:someone@example.com"]) {
+      await assert.rejects(h.controller.protocol("folder_open", { actor_session: "s-mia", path: value }), { code: "FOLDER_OPEN_REFUSED" });
+    }
+    await assert.rejects(h.controller.protocol("folder_open", { actor_session: "s-unknown", path: outside }), { code: "BROWSER_ACTOR_UNAVAILABLE" });
+    await assert.rejects(h.controller.protocol("folder_open", { path: outside }), { code: "BROWSER_ACTOR_UNAVAILABLE" });
+
+    assert.deepEqual(h.opened, [outside, botFolder]);
+    assert.deepEqual(h.shown, [file]);
+    // Showing a folder is not browser work: no tab opened.
+    assert.equal(h.command("state").tabs.length, 0);
+    h.window.emit("closed");
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
   }
 });
 
@@ -1006,6 +1284,32 @@ test("visited URLs are recorded with title/count and exposed by the history comm
   }
 });
 
+test("browser state and history never persist credential query parameters", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "miaos-browser-auth-history-"));
+  const statePath = path.join(directory, "browser.json");
+  const historyPath = path.join(directory, "browser-history.json");
+  const sensitive = `https://example.com/path?q=hello&state=${"a".repeat(64)}&code=${"b".repeat(48)}`;
+  try {
+    fs.writeFileSync(historyPath, JSON.stringify({ version: 1, entries: [
+      { url: sensitive, title: "Existing visit", count: 1, lastVisit: Date.now() },
+    ], icons: {} }));
+    const h = harness({ statePath });
+    assert.equal(h.command("history").history[0].url, "https://example.com/path?q=hello");
+    assert.equal(JSON.parse(fs.readFileSync(historyPath, "utf8")).entries[0].url,
+      "https://example.com/path?q=hello", "loading old history removes stored credentials");
+    h.command("new");
+    h.command("navigate", { value: sensitive });
+    h.views[0].webContents.emit("did-navigate", null, sensitive);
+    assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).tabs[0].url,
+      "https://example.com/path?q=hello");
+    assert.equal(JSON.parse(fs.readFileSync(historyPath, "utf8")).entries[0].url,
+      "https://example.com/path?q=hello");
+    h.window.emit("closed");
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("history survives a new browser owner and honors a caller-supplied limit", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "miaos-browser-history-restore-"));
   const statePath = path.join(directory, "browser.json");
@@ -1275,9 +1579,14 @@ test("hidden screenshot forces assigned page frames and rejects navigation witho
   const focus = h.views.map(view => view.webContents.focusCalls || 0);
   const result = await h.controller.execute(binding, { method: "screenshot", params: {} });
   assert.equal(result.tab_id, worker.tab_id); assert.equal(result.data_url, "data:image/png;base64," + Buffer.from("worker-pixels").toString("base64"));
-  assert.equal(calls[0].attach, "1.3"); assert.equal(calls[1].method, "Page.captureScreenshot");
-  assert.equal(calls[1].params.fromSurface, true); assert.equal(calls[1].params.captureBeyondViewport, false);
-  assert.equal(calls[2].detach, true); assert.equal(attached, false); assert.equal(h.controller.state().activeId, 2);
+  assert.equal(calls[0].attach, "1.3");
+  const capture = calls.find(call => call.method === "Page.captureScreenshot");
+  assert.ok(capture); assert.equal(capture.params.fromSurface, true); assert.equal(capture.params.captureBeyondViewport, false);
+  if (process.platform === "linux") {
+    assert.ok(calls.some(call => call.method === "Emulation.setDeviceMetricsOverride"));
+    assert.ok(calls.some(call => call.method === "Emulation.clearDeviceMetricsOverride"));
+  }
+  assert.equal(calls.at(-1).detach, true); assert.equal(attached, false); assert.equal(h.controller.state().activeId, 2);
   assert.deepEqual(h.views.map(view => view.webContents.focusCalls || 0), focus);
   wc.debugger.sendCommand = async () => { wc.emit("did-start-navigation", {}, "https://example.com/changed", false, true); return { data: Buffer.from("stale").toString("base64") }; };
   await assert.rejects(h.controller.execute(binding, { method: "screenshot", params: {} }), { code: "TAB_NAVIGATED" });
@@ -1301,7 +1610,8 @@ test("overlapping hidden captures serialize their debugger attachments and retur
   await h.controller.protocol("tab_open", { actor_session: "s-mia", url: "https://example.com/human", wait: "none" });
   const wc = h.views[0].webContents; let attached = false; let frame = 0; let release; let started;
   const firstStarted = new Promise(resolve => { started = resolve; });
-  wc.debugger = { isAttached: () => attached, attach: () => { assert.equal(attached, false); attached = true; }, detach: () => { attached = false; }, sendCommand: async () => {
+  wc.debugger = { isAttached: () => attached, attach: () => { assert.equal(attached, false); attached = true; }, detach: () => { attached = false; }, sendCommand: async (method) => {
+    if (method !== "Page.captureScreenshot") return {};
     const current = ++frame;
     if (current === 1) { started(); await new Promise(resolve => { release = resolve; }); }
     return { data: Buffer.from("frame-" + current).toString("base64") };
@@ -1560,8 +1870,9 @@ test("bot tab groups: a bot's pages land in its own group, never Mia's tab", asy
   const mine = h.command("new").activeId;
   h.command("navigate", { value: "https://example.com" });
 
-  // Mia's own verified session keeps acting on the tab in front.
-  const miaNav = await h.controller.protocol("navigate", { url: "example.org", actor_session: "s-mia" });
+  // Mia's own verified session acts on the tab in front once she has
+  // checked that the request is about it.
+  const miaNav = await h.controller.protocol("navigate", { url: "example.org", actor_session: "s-mia", for_this_request: true });
   assert.equal(miaNav.tab_id, mine);
 
   // A bot navigating with no tab of its own opens one in a group named after it.
@@ -1605,7 +1916,7 @@ test("a page's Print offers Save as PDF, which lands in Downloads", async () => 
   try {
     const h = harness({ downloadsDir: directory });
     h.command("new");
-    h.command("navigate", { url: "example.com" });
+    h.command("navigate", { value: "https://example.com/reset?code=fake-code-for-test#fragment" });
     const wc = h.views.at(-1).webContents;
     wc.emit("page-title-updated", {}, "Resumen: Detalle");
     h.menuTemplates.length = 0;
@@ -1623,6 +1934,7 @@ test("a page's Print offers Save as PDF, which lands in Downloads", async () => 
     }
     const saved = state.downloads[0];
     assert.equal(saved.state, "completed");
+    assert.equal(saved.url, "https://example.com/reset", "the saved PDF cannot retain a credential-bearing page address");
     assert.equal(path.dirname(saved.path), directory);
     assert.match(path.basename(saved.path), /\.pdf$/);
     assert.equal(fs.readFileSync(saved.path, "utf8"), "%PDF-1.7 page");
@@ -1759,7 +2071,10 @@ test("queued bot screenshots keep their controller until all captures settle", a
   let attached = false;
   page.debugger = {
     isAttached: () => attached, attach: () => { attached = true; }, detach: () => { attached = false; },
-    sendCommand: async () => { captures++; await gate; return { data: Buffer.from("png").toString("base64") }; },
+    sendCommand: async (method) => {
+      if (method !== "Page.captureScreenshot") return {};
+      captures++; await gate; return { data: Buffer.from("png").toString("base64") };
+    },
   };
   const front = h.command("state").activeId;
   const first = h.controller.protocol("screenshot", { actor_session: "s-a" });
@@ -1805,6 +2120,33 @@ test("bot tab groups: the state marks a tab while its bot is working", async () 
   // Mia's own commands mark the tab under her name, the same way.
   await h.controller.protocol("navigate", { url: "b.example", actor_session: "s-mia", wait: "none" });
   assert.deepEqual(plain(h.command("state").tabs.find(t => t.id === mine).botActivity), { botId: "mia", name: "Mia" });
+});
+
+test("Mia changes a page only where the work is hers", async () => {
+  const sessions = { "s-a": { botId: "bot-a", name: "Scout" } };
+  const h = harness({ resolveActor: id => knownActor(sessions)(id === "s-mia-2" ? "s-mia" : id) });
+  const loose = h.command("new").activeId;
+  h.command("navigate", { value: "https://docs.example/d/1" });
+  const bots = await h.controller.protocol("tab_open", { url: "https://docs.example/d/2", actor_session: "s-a", wait: "none" });
+
+  // A bot's tab: Mia reads it but does not work in it or close it.
+  await h.controller.protocol("read", { tab_id: bots.tab_id, actor_session: "s-mia" });
+  await assert.rejects(h.controller.protocol("navigate", { url: "x.example", tab_id: bots.tab_id, actor_session: "s-mia", for_this_request: true, wait: "none" }), /belongs to the bot Scout/);
+  await assert.rejects(h.controller.protocol("tab_close", { tab_id: bots.tab_id, actor_session: "s-mia" }), /belongs to the bot Scout/);
+
+  // A tab the person already had open: Mia reads it, and changes it only
+  // after saying the request is about it. Another conversation asks again.
+  await h.controller.protocol("read", { tab_id: loose, actor_session: "s-mia" });
+  await assert.rejects(h.controller.protocol("reload", { tab_id: loose, actor_session: "s-mia" }), error => error.code === "TAB_NOT_IN_TASK");
+  await h.controller.protocol("reload", { tab_id: loose, actor_session: "s-mia", for_this_request: true });
+  await h.controller.protocol("reload", { tab_id: loose, actor_session: "s-mia" });
+  await assert.rejects(h.controller.protocol("reload", { tab_id: loose, actor_session: "s-mia-2" }), error => error.code === "TAB_NOT_IN_TASK");
+
+  // A tab Mia opened herself is hers from the start.
+  const own = await h.controller.protocol("tab_open", { url: "https://docs.example/d/2", actor_session: "s-mia", wait: "none" });
+  await h.controller.protocol("reload", { tab_id: own.tab_id, actor_session: "s-mia" });
+  // But not for editing the page a bot is working on in its own tab.
+  await assert.rejects(h.controller.protocol("key", { key: "a", tab_id: own.tab_id, actor_session: "s-mia" }), error => error.code === "BOT_HAS_PAGE" && /Scout/.test(error.message));
 });
 
 async function pendingEvalFixture(options = {}) {
@@ -2080,6 +2422,53 @@ test("bot tab groups: the glow stays through a reply and comes back after a page
   assert.ok(!userPage.insertedCSS, "Mia's tab is never lit as bot work");
 });
 
+// A command that never returns is let go at the command limit. The glow must
+// go off then too, and the tab strip must get a state that says so: it keeps
+// a tab lit for as long as its last state shows a bot working there.
+test("bot tab groups: a stuck command let go at the limit turns the glow off", async () => {
+  const LIMIT = 4321;
+  const held = [];
+  const holdTimer = (fn, ms, ...args) => {
+    // The command limit fires when the test says; a stuck page script's own
+    // timeouts never do, so the command stays stuck.
+    if (ms === LIMIT || ms === 10000 || ms === 60000) { const timer = { fn, ms, unref() { return timer; } }; held.push(timer); return timer; }
+    return setTimeout(fn, ms, ...args);
+  };
+  const releaseTimer = timer => { const at = held.indexOf(timer); if (at >= 0) held.splice(at, 1); else clearTimeout(timer); };
+  const sessions = { "s-a": { botId: "bot-a", name: "Scout" } };
+  const h = harness({ resolveActor: knownActor(sessions), botCommandLimitMs: LIMIT, setTimeout: holdTimer, clearTimeout: releaseTimer });
+  h.command("new");
+  const opened = await h.controller.protocol("tab_open", { url: "a.example", actor_session: "s-a", wait: "none" });
+  const botPage = h.views[h.views.length - 1].webContents;
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  let removed = 0;
+  botPage.removeInsertedCSS = () => { removed++; return Promise.resolve(); };
+  await new Promise(resolve => setTimeout(resolve, 2600));
+  await flush();
+  const lit = () => botPage.insertedCSS - removed;
+  assert.equal(lit(), 0, "idle after the first command");
+
+  botPage.executeJavaScript = () => new Promise(() => {});
+  h.controller.protocol("read", { actor_session: "s-a", tab_id: opened.tab_id }).catch(() => {});
+  await flush(); await flush();
+  assert.equal(lit(), 1, "the page glows while the command runs");
+
+  // The stuck page script is let go at its own limit first; the command,
+  // still waiting on it, holds the tab until the command limit.
+  for (const timer of held.filter(item => item.ms === 60000)) timer.fn();
+  await flush();
+  assert.equal(lit(), 1, "the command still holds the page");
+  const limit = held.find(timer => timer.ms === LIMIT);
+  assert.ok(limit, "the command limit is set");
+  limit.fn();
+  await new Promise(resolve => setTimeout(resolve, 2700));
+  await flush();
+  assert.equal(lit(), 0, "the glow goes off once the command is let go");
+  const states = h.window.webContents.sent.filter(item => item.channel === "miaos-browser-state");
+  const last = states.at(-1).payload.tabs.find(tab => tab.id === opened.tab_id);
+  assert.equal(last.botActivity, null, "the tab strip is told the bot stopped working there");
+});
+
 test("bot tab groups: the glow takes the bot's color, and Mia's is gold", async () => {
   const sessions = { "s-a": { botId: "bot-a", name: "Scout" } };
   const h = harness({ resolveActor: knownActor(sessions) });
@@ -2136,7 +2525,7 @@ test("bot tab groups: a bot working in the tab in front gives the person's focus
   page.executeJavaScript = script => { page.emit("focus"); return original(script); }; // The page focuses a box.
   const before = app.focusCalls || 0;
   await h.controller.protocol("read", { tab_id: opened.tab_id, actor_session: "s-a" });
-  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setTimeout(resolve, 250)); // Past the wait for a late press.
   assert.equal(app.focusCalls, before + 1, "focus goes back to the chat");
 
   // A press into the page is the person's own: focus stays there.
@@ -2145,8 +2534,41 @@ test("bot tab groups: a bot working in the tab in front gives the person's focus
   page.executeJavaScript = script => { page.emit("focus"); return original(script); };
   const afterPress = app.focusCalls;
   await h.controller.protocol("read", { tab_id: opened.tab_id, actor_session: "s-a" });
-  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setTimeout(resolve, 250));
   assert.equal(app.focusCalls, afterPress, "the page keeps focus the person gave it");
+});
+
+test("a click from the chat into the page in front keeps the focus it gives the page", async () => {
+  const h = harness();
+  h.command("new");
+  const app = h.window.webContents;
+  const page = h.views.at(-1).webContents;
+  const pause = () => new Promise(resolve => setTimeout(resolve, 1100)); // Past the time a press counts.
+  await pause(); // Opening the tab is long past.
+  app.emit("focus"); // The person was typing in the chat.
+  const before = app.focusCalls || 0;
+  // The window focuses the clicked page first, then hands it the press.
+  page.emit("focus");
+  page.emit("before-mouse-event", {}, { type: "mouseDown", x: 400, y: 600 });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.focusCalls || 0, before, "the prompt box keeps the focus the click gave it");
+
+  // The page focusing itself, with no press, still gives focus back to the chat.
+  app.emit("focus");
+  await pause();
+  page.emit("focus");
+  await new Promise(resolve => setTimeout(resolve, 250)); // Past the wait for a late press.
+  assert.equal(app.focusCalls, before + 1, "focus goes back to the chat");
+
+  // A press that lands a little after the focus still counts as the person's.
+  app.emit("focus");
+  await pause();
+  page.emit("focus");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  page.emit("before-mouse-event", {}, { type: "mouseDown", x: 400, y: 600 });
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(app.focusCalls, before + 1, "the late press keeps the focus in the page");
 });
 
 test("bot tab groups: a failing lookup rejects without touching the tab in front", async () => {
@@ -2215,9 +2637,9 @@ test("closing a grouped tab stays in its group, and leaves it only once the grou
   await page();
   const two = h.command("new").activeId;
   await page();
+  h.command("move", { id: two, index: 1, groupId: g1 });
   const three = h.command("new").activeId;
   await page();
-  h.command("groupRemoveTab", { id: three });
   h.command("groupCreate", { id: three });
   assert.equal(h.command("state").tabs.find(tab => tab.id === two).groupId, g1);
   for (const id of [one, three, two]) h.command("select", { id });
@@ -2230,6 +2652,103 @@ test("closing a grouped tab stays in its group, and leaves it only once the grou
   h.window.emit("closed");
 });
 
+
+test("picture in picture: a tab docks below the chat, the group's next tab comes forward, and a pick brings it back", async () => {
+  const h = harness();
+  const page = async () => { h.command("navigate", { value: `https://${h.command("state").activeId}.example/` }); await new Promise(resolve => setImmediate(resolve)); };
+  const one = h.command("new").activeId;
+  await page();
+  h.command("groupCreate", { id: one });
+  const two = h.command("new").activeId;
+  await page();
+  const viewOf = id => h.views[id - 1];
+  // A bot's page, not a video: it is shrunk whole through the debugger.
+  const sent = [];
+  const wc = viewOf(two).webContents;
+  wc.debugger = { attached: false, isAttached() { return this.attached; }, attach() { this.attached = true; }, detach() { this.attached = false; },
+    sendCommand: (method, params) => { sent.push({ method, params }); return Promise.resolve({ data: Buffer.from("png").toString("base64") }); } };
+  const run = wc.executeJavaScript.bind(wc);
+  wc.executeJavaScript = script => script.includes("data-mia-pip', ''") ? Promise.resolve(false) : run(script);
+  h.command("layout", { visible: true, bounds: { x: 0, y: 80, width: 800, height: 500 } });
+  let state = h.command("dock");
+  assert.equal(state.dock.id, two);
+  assert.equal(state.activeId, one, "the group's other tab comes forward");
+  await new Promise(resolve => setImmediate(resolve));
+  h.command("layout", { visible: true, bounds: { x: 0, y: 80, width: 800, height: 500 }, dock: { x: 820, y: 560, width: 160, height: 100 }, dockVisible: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual({ ...viewOf(two).bounds }, { x: 820, y: 560, width: 160, height: 100 });
+  assert.equal(viewOf(two).visible, true, "both the dock and the page in front are on screen");
+  assert.equal(viewOf(one).visible, true);
+  const scale = sent.find(item => item.method === "Emulation.setDeviceMetricsOverride");
+  assert.deepEqual({ width: scale.params.width, height: scale.params.height, scale: scale.params.scale }, { width: 800, height: 500, scale: 0.2 },
+    "laid out at the browser's size, drawn at the dock's");
+  // Closing the browser keeps the dock on screen.
+  h.command("layout", { visible: false, bounds: { x: 0, y: 80, width: 800, height: 500 }, dock: { x: 820, y: 560, width: 160, height: 100 }, dockVisible: true });
+  assert.equal(viewOf(one).visible, false);
+  assert.equal(viewOf(two).visible, true);
+  // Picking it brings it back to the front and lets go of the debugger.
+  state = h.command("select", { id: two });
+  assert.equal(state.dock, null);
+  assert.equal(state.activeId, two);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(sent.some(item => item.method === "Emulation.clearDeviceMetricsOverride"));
+  assert.equal(wc.debugger.attached, false);
+  h.window.emit("closed");
+});
+
+test("a docked tab is captured from its own surface, shown or off screen, never through the dock's debugger", async () => {
+  const h = harness();
+  const page = async () => { h.command("navigate", { value: `https://${h.command("state").activeId}.example/` }); await new Promise(resolve => setImmediate(resolve)); };
+  const one = h.command("new").activeId;
+  await page();
+  h.command("groupCreate", { id: one });
+  const two = h.command("new").activeId;
+  await page();
+  const wc = h.views[two - 1].webContents;
+  const sent = [];
+  wc.debugger = { attached: false, isAttached() { return this.attached; }, attach() { this.attached = true; }, detach() { this.attached = false; },
+    sendCommand: (method, params) => { sent.push(method); return method === "Page.captureScreenshot" ? new Promise(() => {}) : Promise.resolve({}); } };
+  const run = wc.executeJavaScript.bind(wc);
+  wc.executeJavaScript = script => script.includes("data-mia-pip', ''") ? Promise.resolve(false) : run(script);
+  const captures = [];
+  wc.capturePage = (_rect, options) => { captures.push(options); return Promise.resolve({ isEmpty: () => false, toPNG: () => Buffer.from("docked"), getSize: () => ({ width: 800, height: 500 }) }); };
+  h.command("layout", { visible: true, bounds: { x: 0, y: 80, width: 800, height: 500 } });
+  h.command("dock");
+  await new Promise(resolve => setImmediate(resolve));
+  const dock = { x: 820, y: 560, width: 160, height: 100 };
+  for (const dockVisible of [true, false]) {
+    h.command("layout", { visible: false, bounds: { x: 0, y: 80, width: 800, height: 500 }, dock, dockVisible });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.views[two - 1].visible, dockVisible);
+    const shot = await h.controller.protocol("screenshot", { actor_session: "s-mia", tab_id: two });
+    assert.equal(shot.data_url, "data:image/png;base64," + Buffer.from("docked").toString("base64"));
+  }
+  assert.equal(JSON.stringify(captures), JSON.stringify([{ stayHidden: true, stayAwake: true }, { stayHidden: true, stayAwake: true }]));
+  assert.equal(sent.includes("Page.captureScreenshot"), false, "the dock's emulated page gets no frame for a DevTools capture while it is off screen");
+  assert.ok(sent.includes("Emulation.setDeviceMetricsOverride"), "the dock still shrinks the page through its debugger");
+  h.window.emit("closed");
+});
+
+test("picture in picture: a playing video docks alone, and closing the docked tab empties the dock", async () => {
+  const h = harness();
+  const one = h.command("new").activeId;
+  h.command("navigate", { value: "https://one.example/" });
+  const two = h.command("new").activeId;
+  h.command("navigate", { value: "https://video.example/" });
+  await new Promise(resolve => setImmediate(resolve));
+  const wc = h.views[two - 1].webContents;
+  const run = wc.executeJavaScript.bind(wc);
+  wc.executeJavaScript = script => script.includes("data-mia-pip', ''") ? Promise.resolve(true) : run(script);
+  h.command("dock");
+  await new Promise(resolve => setImmediate(resolve));
+  let state = h.command("state");
+  assert.deepEqual({ id: state.dock.id, mode: state.dock.mode, aspect: state.dock.aspect }, { id: two, mode: "video", aspect: 9 / 16 });
+  assert.match(wc.lastCSS, /\[data-mia-pip\]\{position:fixed/, "its player fills the dock, not the window");
+  state = h.command("close", { id: two });
+  assert.equal(state.dock, null);
+  assert.equal(state.activeId, one);
+  h.window.emit("closed");
+});
 
 test("closing the last tab counts a last-tab close and keeps one blank tab", () => {
   const h = harness();
@@ -2848,24 +3367,20 @@ test("tab menu saves a page as an artifact or an app, only for a web page", asyn
   fs.rmSync(folder, { recursive: true, force: true });
 });
 
-test("a new tab joins the group in front, and opens alone while that group's bot is working", async () => {
+test("+ and Cmd+T open a tab outside every group, even with a grouped tab in front", async () => {
   const h = harness();
   const first = h.command("new").activeId;
   h.command("groupCreate", { id: first });
-  const groupId = h.command("state").groups[0].id;
   h.command("select", { id: first });
   h.command("navigate", { value: "https://first.example/" });
   await new Promise(resolve => setImmediate(resolve));
   const added = h.command("new").activeId;
-  assert.equal(h.command("state").tabs.find(tab => tab.id === added).groupId, groupId, "Cmd+T and + join the group");
-  assert.equal(h.command("new").activeId, added, "its blank tab is reused instead of piling up");
-  // The bot is loading a page in the group: the person's tab stays out of its way.
+  assert.notEqual(added, first, "a new tab, not the group's tab");
+  assert.equal(h.command("state").tabs.find(tab => tab.id === added).groupId ?? null, null, "Cmd+T and + open it on its own");
   h.command("select", { id: first });
-  const page = h.views[0].webContents;
-  page.isLoading = () => true;
-  const alone = h.command("new").activeId;
-  assert.equal(h.command("state").tabs.find(tab => tab.id === alone).groupId ?? null, null);
-  page.isLoading = () => false;
+  const another = h.command("new").activeId;
+  assert.notEqual(another, added);
+  assert.equal(h.command("state").tabs.find(tab => tab.id === another).groupId ?? null, null);
   h.window.emit("closed");
 });
 
@@ -3045,4 +3560,556 @@ test("a renderer command naming another workspace is refused", () => {
     h.window.emit("closed");
     fs.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("Chrome sign-in handoff requires a visible OpenAI tab and reloads only that tab", async () => {
+  let activeHandoff = null;
+  const calls = [];
+  const fake = {
+    available: () => true,
+    status: () => activeHandoff,
+    start: async id => { calls.push(["start", id]); activeHandoff = { tabId: id }; return activeHandoff; },
+    finish: async id => { calls.push(["finish", id]); activeHandoff = null; return { imported: 1 }; },
+    cancel: () => { activeHandoff = null; }, dispose: () => {},
+  };
+  const h = harness({ chromeHandoff: fake });
+  h.command("new");
+  const id = h.command("state").activeId;
+  const contents = h.views[0].webContents;
+  contents.shownUrl = "https://chatgpt.com/auth/login";
+  assert.match((await h.command("chromeSignInStart")).error, /no bot is working in right now/);
+  assert.equal(calls.length, 0);
+  h.command("layout", { visible: true, bounds: { x: 0, y: 0, width: 900, height: 650 } });
+  assert.equal((await h.command("chromeSignInStart")).chromeSignIn.tabId, id);
+  assert.deepEqual(calls, [["start", id]]);
+  assert.equal((await h.command("chromeSignInFinish")).chromeSignInImported, true);
+  assert.equal(contents.reloaded, true);
+  contents.shownUrl = "https://accounts.google.com/";
+  assert.match((await h.command("chromeSignInStart")).error, /ChatGPT or its sign-in page/);
+  contents.shownUrl = "https://platform.openai.com/";
+  assert.match((await h.command("chromeSignInStart")).error, /ChatGPT or its sign-in page/);
+  assert.deepEqual(calls, [["start", id], ["finish", id]]);
+  h.window.emit("closed");
+});
+
+test("clearing browser data or closing the sign-in tab cancels the Chrome handoff", async () => {
+  let activeHandoff = null;
+  let cancelled = 0;
+  const fake = {
+    available: () => true,
+    status: () => activeHandoff,
+    start: async id => { activeHandoff = { tabId: id }; return activeHandoff; },
+    finish: async () => { throw new Error("a cancelled sign-in cannot be imported"); },
+    cancel: async () => { cancelled++; activeHandoff = null; },
+    dispose: () => {},
+  };
+  const h = harness({ chromeHandoff: fake });
+  h.command("new");
+  h.command("layout", { visible: true, bounds: { x: 0, y: 0, width: 900, height: 650 } });
+  h.views.at(-1).webContents.shownUrl = "https://chatgpt.com/";
+  await h.command("chromeSignInStart");
+  await h.controller.clearData();
+  assert.equal(cancelled, 1);
+  assert.equal(h.command("state").chromeSignIn, null);
+  h.views.at(-1).webContents.shownUrl = "https://chatgpt.com/";
+  const tabId = h.command("state").activeId;
+  await h.command("chromeSignInStart");
+  h.command("close", { id: tabId });
+  assert.equal(cancelled, 2);
+  assert.equal(h.command("state").chromeSignIn, null);
+  h.window.emit("closed");
+});
+
+test("going to a page yourself on a tab a bot used earlier never shows the bot in control", async () => {
+  const sessions = { "s-a": { botId: "bot-a", name: "Scout" } };
+  const h = harness({ resolveActor: knownActor(sessions) });
+  h.command("new");
+  const opened = await h.controller.protocol("tab_open", { url: "a.example", actor_session: "s-a", wait: "none" });
+  const botPage = h.views[h.views.length - 1].webContents;
+  await new Promise(resolve => setTimeout(resolve, 2600));
+  h.command("select", { id: opened.tab_id });
+  // The person's own page load is still running, as on a heavy site.
+  botPage.loadURL = url => { botPage.loads.push(url); return new Promise(() => {}); };
+  h.command("navigate", { value: "https://chatgpt.com" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.command("state").tabs.find(tab => tab.id === opened.tab_id).botActivity, null, "no glow, working dot or Take over");
+  h.window.emit("closed");
+});
+
+test("with two tabs open, a click in the visible tab never lands in the hidden one", () => {
+  const h = harness();
+  h.command("navigate", { value: "https://claude.ai/code" });
+  h.command("new");
+  h.command("navigate", { value: "https://chatgpt.com" });
+  h.command("layout", { visible: true, bounds: { x: 0, y: 100, width: 1000, height: 700 } });
+  const [hiddenTab, shownTab] = h.views;
+  // macOS can hit-test a native view even when it is hidden, so only the
+  // bounds decide: a click goes to every view whose rectangle holds it.
+  const under = (x, y) => h.views.filter(view => view.bounds && x >= view.bounds.x && x < view.bounds.x + view.bounds.width
+    && y >= view.bounds.y && y < view.bounds.y + view.bounds.height);
+  // ChatGPT's Home icon, where Claude Code's hidden "Show sidebar" sits.
+  assert.deepEqual(under(8, 108), [shownTab]);
+  assert.equal(shownTab.visible, true);
+  assert.equal(hiddenTab.visible, false);
+  assert.equal(hiddenTab.bounds.width, 1000, "the hidden page keeps its size");
+  // Switch: the other tab takes the spot, and the first one leaves it.
+  h.command("select", { id: h.command("state").tabs[0].id });
+  assert.deepEqual(under(76, 780), [hiddenTab]);
+  assert.equal(shownTab.visible, false);
+});
+
+test("Chrome sign-in works on a bot's ChatGPT tab, but not while the bot is driving it", async () => {
+  let activeHandoff = null;
+  const fake = {
+    available: () => true, status: () => activeHandoff,
+    start: async id => { activeHandoff = { tabId: id }; return activeHandoff; },
+    finish: async () => { activeHandoff = null; return { imported: 1 }; },
+    cancel: () => { activeHandoff = null; }, dispose: () => {},
+  };
+  const sessions = { "s-a": { botId: "bot-a", name: "Scout" } };
+  const h = harness({ chromeHandoff: fake, resolveActor: knownActor(sessions) });
+  h.command("new");
+  const opened = await h.controller.protocol("tab_open", { url: "https://chatgpt.com/", actor_session: "s-a", wait: "none" });
+  h.command("select", { id: opened.tab_id });
+  h.command("layout", { visible: true, bounds: { x: 0, y: 0, width: 900, height: 650 } });
+  h.views.at(-1).webContents.shownUrl = "https://chatgpt.com/auth/login";
+  assert.match((await h.command("chromeSignInStart")).error, /no bot is working in right now/, "the bot just acted here");
+  await new Promise(resolve => setTimeout(resolve, 2600));
+  assert.equal((await h.command("chromeSignInStart")).chromeSignIn.tabId, opened.tab_id, "the bot's tab, once it is idle");
+  h.window.emit("closed");
+});
+
+// Sleeping tabs: pages in the back give their memory back and load again when used.
+const LATER = () => Date.now() + 60 * 60 * 1000;
+function openTabs(h, count) {
+  const ids = [];
+  for (let index = 0; index < count; index++) {
+    ids.push(h.command("new").activeId);
+    h.command("navigate", { value: `https://site${index}.example/` });
+  }
+  return ids;
+}
+test("saved tabs come back asleep and load only when they come to the front", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "miaos-browser-sleep-"));
+  const statePath = path.join(directory, "browser.json");
+  try {
+    const first = harness({ statePath });
+    const ids = openTabs(first, 4);
+    first.command("select", { id: ids[1] });
+    first.window.emit("closed");
+
+    const again = harness({ statePath });
+    const tabs = again.command("state").tabs;
+    assert.deepEqual(Array.from(tabs, tab => tab.asleep), [true, false, true, true], "only the tab in front is awake");
+    assert.deepEqual(Array.from(tabs, tab => tab.url), [0, 1, 2, 3].map(index => `https://site${index}.example/`), "every tab keeps its address");
+    assert.deepEqual(again.views.map(view => view.webContents.loads.length), [0, 1, 0, 0], "only the tab in front loaded");
+    const woken = again.command("select", { id: ids[3] }).tabs;
+    assert.equal(woken[3].asleep, false);
+    assert.deepEqual(again.views[3].webContents.loads, ["https://site3.example/"], "picking a sleeping tab loads it");
+    assert.equal(woken[0].asleep, true, "the others stay asleep");
+    again.window.emit("closed");
+    assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).tabs.length, 4, "sleeping tabs are still saved");
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("tabs left in the back go to sleep, except the three used last, and wake with their history", () => {
+  const h = harness();
+  const ids = openTabs(h, 6);
+  assert.equal(h.controller.sleepIdleTabs(), 0, "nothing sleeps before its time in the back");
+  assert.equal(h.controller.sleepIdleTabs(LATER()), 3);
+  const tabs = h.command("state").tabs;
+  assert.deepEqual(Array.from(tabs, tab => tab.asleep), [true, true, true, false, false, false], "the tab in front and the two before it stay awake");
+  assert.deepEqual(h.views.slice(0, 3).map(view => view.webContents.closed), [true, true, true], "a sleeping tab's page is closed");
+  assert.equal(tabs[0].url, "https://site0.example/");
+  h.command("select", { id: ids[0] });
+  const fresh = h.views.at(-1).webContents; // tab 0 went to sleep last, so its empty page is the newest
+  assert.equal(JSON.stringify(fresh.restored), JSON.stringify({ entries: [{ url: "https://site0.example/", title: "" }], index: 0 }), "it wakes with its back and forward list");
+  assert.equal(h.command("state").tabs[0].asleep, false);
+});
+
+test("a tab that is playing, docked or held by a bot never sleeps", () => {
+  const h = harness();
+  const ids = openTabs(h, 7);
+  h.views[0].webContents.emit("media-started-playing");
+  h.views[1].webContents.isCurrentlyAudible = () => true;
+  h.command("dock", { id: ids[2] });
+  h.command("botHeld", { ids: [ids[3]] });
+  h.controller.sleepIdleTabs(LATER());
+  assert.deepEqual(Array.from(h.command("state").tabs, tab => tab.asleep), [false, false, false, false, false, false, false],
+    "seven tabs: four that cannot sleep, the one in front and the two before it");
+  h.views[0].webContents.emit("media-paused");
+  h.controller.sleepIdleTabs(LATER());
+  assert.equal(h.command("state").tabs[0].asleep, true, "it sleeps once it stops playing");
+});
+
+test("a bot command on a sleeping tab loads the page first", async () => {
+  const h = harness({ resolveActor: knownActor({}) });
+  const ids = openTabs(h, 5);
+  h.controller.sleepIdleTabs(LATER());
+  assert.equal(h.command("state").tabs[0].asleep, true);
+  const result = await h.controller.protocol("read", { tab_id: ids[0], actor_session: "s-mia" });
+  assert.equal(h.command("state").tabs[0].asleep, false);
+  assert.ok(h.views.at(-1).webContents.restored, "the page was loaded before the read");
+  assert.equal(result.url ?? "https://site0.example/", "https://site0.example/");
+});
+
+// Split view: two tabs side by side or four in a grid. The area here is 706 x
+// 600 CSS px, so two panes are 347 px wide each, 6 px apart and 3 px in from
+// the edge.
+const SPLIT_AREA = { x: 0, y: 100, width: 706, height: 600 };
+const splitOf = h => JSON.parse(JSON.stringify(h.command("state").split));
+function splitHarness(count) {
+  const h = harness();
+  const ids = openTabs(h, count);
+  h.command("layout", { visible: true, bounds: SPLIT_AREA });
+  const view = id => h.views[ids.indexOf(id)];
+  return { h, ids, view };
+}
+
+test("one page stays exactly as before: the active tab fills the area and nothing else shows", () => {
+  const { h, ids, view } = splitHarness(3);
+  assert.equal(JSON.stringify(splitOf(h)), JSON.stringify({ mode: 1, slots: [], rects: [] }));
+  assert.equal(JSON.stringify(view(ids[2]).bounds), JSON.stringify({ x: 0, y: 100, width: 706, height: 600 }));
+  assert.deepEqual(ids.map(id => view(id).visible), [false, false, true]);
+  assert.equal(view(ids[0]).bounds.x, -(706 + 10000), "a tab in the back waits off the window as before");
+});
+
+test("two side by side shows the active tab first, then the tab used last", () => {
+  const { h, ids, view } = splitHarness(3);
+  h.command("split", { mode: 2 });
+  const split = splitOf(h);
+  assert.equal(JSON.stringify(split.slots), JSON.stringify([ids[2], ids[1]]));
+  assert.equal(split.focus, 0);
+  assert.equal(JSON.stringify(split.rects), JSON.stringify([{ x: 3, y: 3, width: 347, height: 594 }, { x: 356, y: 3, width: 347, height: 594 }]));
+  assert.equal(JSON.stringify(view(ids[2]).bounds), JSON.stringify({ x: 3, y: 103, width: 347, height: 594 }));
+  assert.equal(JSON.stringify(view(ids[1]).bounds), JSON.stringify({ x: 356, y: 103, width: 347, height: 594 }));
+  assert.deepEqual(ids.map(id => view(id).visible), [false, true, true]);
+  assert.equal(view(ids[0]).bounds.x < 0, true, "a tab in no pane stays off the window");
+  assert.equal(h.command("state").activeId, ids[2], "the active tab is unchanged");
+});
+
+test("four in a grid with too few tabs leaves the rest of the panes empty", () => {
+  const { h, ids, view } = splitHarness(2);
+  h.command("split", { mode: 4 });
+  const split = splitOf(h);
+  assert.equal(JSON.stringify(split.slots), JSON.stringify([ids[1], ids[0], null, null]));
+  assert.equal(split.rects.length, 4);
+  assert.deepEqual(ids.map(id => view(id).visible), [true, true]);
+  assert.equal(JSON.stringify(view(ids[0]).bounds), JSON.stringify({ x: 356, y: 103, width: 347, height: 294 }));
+  // A new tab in front takes the first empty pane.
+  const next = h.command("new").activeId;
+  assert.equal(JSON.stringify(splitOf(h).slots), JSON.stringify([ids[1], ids[0], next, null]));
+  assert.equal(splitOf(h).focus, 2);
+});
+
+test("a blank tab is never pulled into a pane by itself", () => {
+  const h = harness();
+  const ids = openTabs(h, 1);
+  h.command("new");
+  const blank = h.command("state").activeId;
+  h.command("select", { id: ids[0] });
+  h.command("split", { mode: 2 });
+  assert.equal(JSON.stringify(splitOf(h).slots), JSON.stringify([ids[0], null]));
+  h.command("select", { id: blank });
+  assert.equal(JSON.stringify(splitOf(h).slots), JSON.stringify([ids[0], blank]), "picked, it fills the empty pane");
+});
+
+test("picking a tab on show moves the focus; picking another replaces the focused pane", () => {
+  const { h, ids, view } = splitHarness(3);
+  h.command("split", { mode: 2 });
+  h.command("select", { id: ids[1] });
+  assert.equal(JSON.stringify(splitOf(h).slots), JSON.stringify([ids[2], ids[1]]), "the panes stay as they were");
+  assert.equal(splitOf(h).focus, 1);
+  assert.equal(h.command("state").activeId, ids[1]);
+  h.command("select", { id: ids[0] });
+  assert.equal(JSON.stringify(splitOf(h).slots), JSON.stringify([ids[2], ids[0]]), "it takes the focused pane");
+  assert.deepEqual(ids.map(id => view(id).visible), [true, false, true]);
+});
+
+test("pressing in another pane's page makes its tab the active one", () => {
+  const { h, ids, view } = splitHarness(2);
+  h.command("split", { mode: 2 });
+  view(ids[0]).webContents.emit("before-mouse-event", {}, { type: "mouseDown", x: 10, y: 10 });
+  assert.equal(h.command("state").activeId, ids[0]);
+  assert.equal(splitOf(h).focus, 1);
+  assert.equal(JSON.stringify(splitOf(h).slots), JSON.stringify([ids[1], ids[0]]));
+});
+
+test("closing or docking a tab on show refills its pane with the next tab used, else leaves it empty", () => {
+  const { h, ids, view } = splitHarness(4);
+  h.command("split", { mode: 2 });
+  assert.equal(JSON.stringify(splitOf(h).slots), JSON.stringify([ids[3], ids[2]]));
+  h.command("close", { id: ids[2] });
+  assert.equal(JSON.stringify(splitOf(h).slots), JSON.stringify([ids[3], ids[1]]));
+  assert.equal(view(ids[1]).visible, true);
+  h.command("dock", { id: ids[1] });
+  assert.equal(JSON.stringify(splitOf(h).slots), JSON.stringify([ids[3], ids[0]]), "the docked tab leaves its pane");
+  h.command("close", { id: ids[0] });
+  assert.equal(JSON.stringify(splitOf(h).slots), JSON.stringify([ids[3], null]), "no tab left to show");
+  // Closing the active tab: the tab after it takes the front and its pane.
+  h.command("undock");
+  h.command("select", { id: ids[1] });
+  assert.equal(JSON.stringify(splitOf(h).slots), JSON.stringify([ids[3], ids[1]]));
+  h.command("close", { id: ids[1] });
+  const after = h.command("state");
+  assert.equal(after.activeId, ids[3]);
+  assert.equal(JSON.stringify(after.split.slots), JSON.stringify([ids[3], null]));
+});
+
+test("going back to one page shows only the active tab, over the whole area", () => {
+  const { h, ids, view } = splitHarness(3);
+  h.command("split", { mode: 4 });
+  h.command("select", { id: ids[0] });
+  h.command("split", { mode: 1 });
+  assert.equal(JSON.stringify(splitOf(h)), JSON.stringify({ mode: 1, slots: [], rects: [] }));
+  assert.equal(h.command("state").activeId, ids[0]);
+  assert.deepEqual(ids.map(id => view(id).visible), [true, false, false]);
+  assert.equal(JSON.stringify(view(ids[0]).bounds), JSON.stringify({ x: 0, y: 100, width: 706, height: 600 }));
+  assert.equal(h.command("split", { mode: 3 }).split.mode, 1, "an unknown choice is one page");
+});
+
+test("tabs on show in split view never sleep", () => {
+  // Eight tabs: four on show, two kept awake as the ones used last, two asleep.
+  const { h, ids } = splitHarness(8);
+  h.command("split", { mode: 4 });
+  h.controller.sleepIdleTabs(LATER());
+  const asleep = Object.fromEntries(h.command("state").tabs.map(tab => [tab.id, tab.asleep]));
+  for (const id of splitOf(h).slots) assert.equal(asleep[id], false, `tab ${id} is on show`);
+  assert.equal(asleep[ids[0]], true, "a tab in no pane still sleeps");
+});
+
+test("only the focused pane's tab counts as the person viewing it", () => {
+  const { h, ids } = splitHarness(2);
+  h.command("split", { mode: 2 });
+  const state = h.command("state");
+  assert.equal(state.tabs.filter(tab => tab.active).length, 1);
+  assert.equal(state.tabs.find(tab => tab.active).id, ids[1]);
+});
+
+test("page fullscreen covers the window, then the split comes back", () => {
+  const { h, ids, view } = splitHarness(2);
+  h.command("split", { mode: 2 });
+  view(ids[1]).webContents.emit("enter-html-full-screen");
+  assert.equal(JSON.stringify(view(ids[1]).bounds), JSON.stringify({ x: 0, y: 0, width: 1000, height: 800 }));
+  assert.equal(view(ids[0]).visible, false);
+  view(ids[1]).webContents.emit("leave-html-full-screen");
+  h.command("layout", { visible: true, bounds: SPLIT_AREA });
+  assert.deepEqual(ids.map(id => view(id).visible), [true, true]);
+  assert.equal(JSON.stringify(view(ids[1]).bounds), JSON.stringify({ x: 3, y: 103, width: 347, height: 594 }));
+});
+
+test("a still for a menu covers each pane in split view", async () => {
+  const { h } = splitHarness(2);
+  h.command("split", { mode: 2 });
+  const still = await h.command("snapshot");
+  assert.equal(still.panes.length, 2);
+  assert.equal(JSON.stringify(still.panes[1].rect), JSON.stringify({ x: 356, y: 3, width: 347, height: 594 }));
+  assert.match(still.panes[0].dataUrl, /^data:image\/jpeg;base64,/);
+});
+
+test("the split menu offers the three layouts and marks the current one", () => {
+  const { h } = splitHarness(2);
+  h.command("split", { mode: 2 });
+  h.command("splitMenu", { x: 10, y: 20 });
+  const template = h.menuTemplates.at(-1);
+  assert.equal(JSON.stringify(template.map(item => item.label)), JSON.stringify(["One page", "Two side by side", "Four in a grid"]));
+  assert.equal(JSON.stringify(template.map(item => item.checked)), JSON.stringify([false, true, false]));
+  template[2].click();
+  assert.equal(splitOf(h).mode, 4);
+});
+
+test("each workspace keeps its own split view while Mia runs", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "miaos-browser-split-"));
+  try {
+    const h = harness({ statePath: path.join(directory, "browser.json") });
+    const ids = openTabs(h, 2);
+    h.command("layout", { visible: true, bounds: SPLIT_AREA });
+    h.command("split", { mode: 2 });
+    assert.equal(h.command("workspace", { key: "multiplayer_test" }).split.mode, 1, "a workspace with no choice shows one page");
+    h.command("new");
+    const back = h.command("workspace", { key: "solo" });
+    assert.equal(back.split.mode, 2);
+    assert.equal(JSON.stringify(back.split.slots), JSON.stringify([ids[1], ids[0]]));
+    assert.equal(back.tabs.find(tab => tab.id === ids[0]).asleep, false, "a restored tab on show is awake");
+    h.window.emit("closed");
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("only a web page can be pictured out of sight, and picturing opens no tab", async () => {
+  const h = harness();
+  for (const url of ["file:///etc/hosts", "javascript:alert(1)", "about:blank", "", null]) {
+    assert.equal((await h.command("pagePicture", { url })).error, "Only web pages can be pictured.");
+  }
+  assert.equal(h.views.length, 0);
+});
+
+// A Mia folder with one app in it, and the lookup main.cjs gives the browser.
+function appPlaces(t) {
+  const { findApp } = require("./app-address.cjs");
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "miaos-browser-app-")));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const miaFolder = path.join(base, "mia"), appsDir = path.join(base, "team-apps");
+  fs.mkdirSync(path.join(miaFolder, "Sales Dashboard"), { recursive: true }); fs.mkdirSync(appsDir);
+  fs.writeFileSync(path.join(miaFolder, "Sales Dashboard", "index.html"), "<h1>Sales</h1>");
+  return { base, root: path.join(miaFolder, "Sales Dashboard"), resolveApp: name => findApp(name, { miaFolder, appsDir }) };
+}
+
+test("app:name in the address bar opens the app as a tab in the app's own sandbox", t => {
+  const at = appPlaces(t);
+  const h = harness({ resolveApp: at.resolveApp });
+  h.command("new");
+  const state = h.command("navigate", { value: "app:Sales_Dashboard" });
+  const tab = state.tabs.find(item => item.id === state.activeId);
+  assert.equal(tab.url, "app:sales-dashboard");
+  assert.equal(tab.title, "Sales Dashboard");
+  // The tab's page moved to a new view on the app's partition; the web view is gone.
+  assert.equal(h.views.length, 2);
+  assert.equal(h.views[0].webContents.closed, true);
+  const view = h.views[1];
+  assert.match(view.options.webPreferences.partition, /^persist:mia-app-/);
+  assert.equal(view.options.webPreferences.sandbox, true);
+  assert.equal(view.options.webPreferences.preload, undefined);
+  assert.match(view.webContents.loads[0], /^mia-app:\/\/app-[a-z0-9]+\/$/);
+  assert.equal(h.appSessions.size, 1);
+  assert.equal(h.profile.partition, "persist:mia-browser", "the browser's own profile is untouched");
+  // The app's page has its own address inside; the tab keeps the one the person typed.
+  view.webContents.shownUrl = view.webContents.loads[0];
+  view.webContents.emit("did-navigate", {}, view.webContents.loads[0]);
+  assert.equal(h.command("state").tabs[0].url, "app:sales-dashboard");
+  // A page of the app can't open a tab on its own.
+  assert.equal(view.webContents.popup({ url: "https://example.com/" }).action, "deny");
+  assert.equal(h.command("state").tabs.length, 1);
+});
+
+test("a tab goes back to the web in the browser's own profile", t => {
+  const at = appPlaces(t);
+  const h = harness({ resolveApp: at.resolveApp });
+  h.command("new");
+  h.command("navigate", { value: "app:sales-dashboard" });
+  const state = h.command("navigate", { value: "https://example.com" });
+  assert.equal(state.tabs[0].url, "https://example.com/");
+  assert.equal(h.views.length, 3);
+  assert.equal(h.views[1].webContents.closed, true);
+  assert.equal(h.views[2].options.webPreferences.session, h.profile);
+  assert.equal(h.views[2].options.webPreferences.partition, undefined);
+  assert.deepEqual(h.views[2].webContents.loads, ["https://example.com/"]);
+});
+
+test("an app that isn't here says so in the toolbar and opens nothing", t => {
+  const at = appPlaces(t);
+  const h = harness({ resolveApp: at.resolveApp });
+  h.command("new");
+  const answer = h.command("navigate", { value: "app:budget" });
+  assert.match(answer.error, /No app named "budget" is on this computer\. Apps here: app:sales-dashboard\./);
+  assert.equal(h.views.length, 1);
+  assert.deepEqual(h.views[0].webContents.loads, []);
+  const none = harness();
+  none.command("new");
+  assert.equal(none.command("navigate", { value: "app:sales-dashboard" }).error, "Apps can't be opened in this window.");
+});
+
+test("a web page can't open an app: not as a popup, a link or a new tab of its own", t => {
+  const at = appPlaces(t);
+  const h = harness({ resolveApp: at.resolveApp });
+  h.command("new");
+  h.command("navigate", { value: "https://example.com" });
+  const page = h.views[0].webContents;
+  assert.equal(page.popup({ url: "app:sales-dashboard", disposition: "foreground-tab" }).action, "deny");
+  assert.equal(h.views.length, 1);
+  assert.equal(h.command("state").tabs.length, 1);
+  assert.equal(h.appSessions.size, 0);
+  assert.throws(() => h.normalizeTarget("app:sales-dashboard"));
+});
+
+test("a bot opens an app by its address, gets the same tab back, and is told when there is no such app", async t => {
+  const at = appPlaces(t);
+  const h = harness({ resolveApp: at.resolveApp, workspaceRoot: at.base, resolveActor: knownActor({ "s-bot": { botId: "bot-a", name: "Scout" } }) });
+  const opened = await h.controller.protocol("tab_open", { actor_session: "s-bot", url: "app:Sales Dashboard", wait: "none" });
+  assert.equal(opened.url, "app:sales-dashboard");
+  const view = h.views[h.views.length - 1];
+  assert.match(view.options.webPreferences.partition, /^persist:mia-app-/);
+  assert.match(view.webContents.loads[0], /^mia-app:\/\/app-/);
+  const again = await h.controller.protocol("tab_open", { actor_session: "s-bot", url: "app:sales_dashboard", wait: "none" });
+  assert.equal(again.reused, true);
+  assert.equal(again.tab_id, opened.tab_id);
+  const tabsBefore = h.command("state").tabs.length;
+  await assert.rejects(h.controller.protocol("tab_open", { actor_session: "s-bot", url: "app:budget", wait: "none" }),
+    error => error.code === "APP_NOT_FOUND" && /Apps here: app:sales-dashboard/.test(error.message));
+  assert.equal(h.command("state").tabs.length, tabsBefore, "no tab is left behind for an app that isn't there");
+  // From a web tab of its own, the bot goes to the app in that tab.
+  const web = await h.controller.protocol("tab_open", { actor_session: "s-bot", url: "https://example.com/", wait: "none" });
+  const moved = await h.controller.protocol("navigate", { actor_session: "s-bot", tab_id: web.tab_id, url: "app:sales-dashboard", wait: "none" });
+  assert.equal(moved.url, "app:sales-dashboard");
+});
+
+test("an app tab comes back after a restart, and one whose app is gone shows why", t => {
+  const at = appPlaces(t);
+  const statePath = path.join(at.base, "browser.json");
+  const first = harness({ resolveApp: at.resolveApp, statePath });
+  first.command("new");
+  first.command("navigate", { value: "app:sales-dashboard" });
+  assert.deepEqual(JSON.parse(fs.readFileSync(statePath, "utf8")).tabs.map(tab => tab.url), ["app:sales-dashboard"]);
+  first.window.emit("closed");
+
+  const restored = harness({ resolveApp: at.resolveApp, statePath });
+  restored.command("layout", { visible: true, bounds: { x: 0, y: 0, width: 800, height: 600 } });
+  const state = restored.command("state");
+  assert.equal(JSON.stringify(state.tabs.map(tab => tab.url)), JSON.stringify(["app:sales-dashboard"]));
+  const shown = restored.views[restored.views.length - 1];
+  assert.match(shown.options.webPreferences.partition, /^persist:mia-app-/);
+  assert.match(shown.webContents.loads[0], /^mia-app:\/\/app-/);
+  restored.window.emit("closed");
+
+  fs.rmSync(at.root, { recursive: true, force: true });
+  const gone = harness({ resolveApp: at.resolveApp, statePath });
+  gone.command("layout", { visible: true, bounds: { x: 0, y: 0, width: 800, height: 600 } });
+  const after = gone.command("state");
+  assert.equal(JSON.stringify(after.tabs.map(tab => tab.url)), JSON.stringify(["app:sales-dashboard"]));
+  assert.match(after.tabs[0].error, /No app named "sales-dashboard" is on this computer/);
+  gone.window.emit("closed");
+});
+
+test("company chat tools carry the host workspace and fresh native credential only after Mia actor verification", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mia-company-read-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const workspace = "hub_" + "c".repeat(32);
+  let actor = { kind: "mia", workspace }, tokenReads = 0;
+  const requests = [];
+  let onFetch;
+  const main = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
+  const request = vm.runInNewContext(main.slice(main.indexOf("async function desktopAppRequest("),
+    main.indexOf("// Mia in a web page (no desktop shell)")) + "\ndesktopAppRequest", {
+    URL, AbortSignal, backendUrl: "http://localhost:1234", desktopAuth: { getSessionToken: async () => "fixture-" + ++tokenReads },
+  });
+  const window = { isDestroyed: () => false, webContents: { session: { fetch: async (url, options) => {
+    requests.push({ url, ...options });
+    onFetch?.();
+    return Response.json({ result: {} });
+  } } } };
+  const h = harness({ statePath: path.join(directory, "browser.json"), resolveActor: async () => actor,
+    appRequest: (path, options) => request(window, path, options) });
+  t.after(() => h.window.emit("closed"));
+  h.command("workspace", { key: workspace });
+  const call = tool => h.controller.protocol("app_call", { actor_session: "live", tool, teamWorkspace: "untrusted" });
+  for (const tool of ["chat_threads", "chat_read"]) {
+    await call(tool);
+    const sent = requests.at(-1);
+    assert.equal(sent.url, "http://localhost:1234/api/mia-app/call");
+    assert.equal(sent.headers["x-mia-team-workspace"], workspace);
+    assert.equal(sent.headers["x-hub-token"], "fixture-" + requests.length);
+    assert.equal(JSON.parse(sent.body).turn, "live");
+    assert.equal(sent.credentials, "include");
+  }
+  actor = { kind: "bot", botId: "shared", workspace };
+  await assert.rejects(call("chat_read"), { code: "FORBIDDEN_FOR_ACTOR" });
+  actor = { kind: "mia", workspace: "solo" };
+  await assert.rejects(call("chat_threads"), { code: "BROWSER_OTHER_WORKSPACE" });
+  h.command("workspace", { key: "solo" });
+  await call("chat_threads");
+  assert.equal(requests.at(-1).headers["x-hub-token"], undefined);
+  assert.equal(tokenReads, 2);
+  actor = { kind: "mia", workspace };
+  h.command("workspace", { key: workspace });
+  onFetch = () => h.command("workspace", { key: "solo" });
+  await assert.rejects(call("chat_read"), { code: "BROWSER_OTHER_WORKSPACE" });
 });

@@ -24,6 +24,7 @@ const { createRequire } = require("node:module");
 const { spawn } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
 const { BROWSER_PARTITION, createBrowser } = require("./browser.cjs");
+const { findApp } = require("./app-address.cjs");
 const { APP_PARTITION_PREFIX, APP_SCHEME_PRIVILEGES, appIdentity, createAppPanes, localAppRoot, teamAppIdentity, teamAppPreviewIdentity, teamAppRoot } = require("./app-sandbox.cjs");
 const { createActorDiagnostics } = require("./browser-actor-diagnostics.cjs");
 const { mainWindowLinkAction } = require("./main-navigation.cjs");
@@ -219,7 +220,9 @@ function desktopAuthEnvironment(packaged, environment = process.env) {
 // Set this before Electron creates its native application menu so development
 // runs are branded as Mia too. This must also precede app.getPath("userData"):
 // that path selects the packaged .env.local read by desktopClerkEnvironment.
-app.setName("Mia");
+// A diagnostic dev copy must not ask for the installed app's Keychain item.
+app.setName(!app.isPackaged && process.env.MIA_DEV_CHROME_HANDOFF_TEST === "1"
+  ? "Mia Chrome Handoff Test" : "Mia");
 const CLERK_CONFIG = resolveClerkConfig(desktopClerkEnvironment());
 const CLERK_ISSUER_ORIGIN = CLERK_CONFIG.issuerOrigin;
 const CLERK_OAUTH_CALLBACK_ORIGIN = CLERK_CONFIG.oauthCallbackOrigin;
@@ -292,9 +295,13 @@ const desktopAuth = createDesktopAuth({
 function receiveAuthCallback(value) {
   // An unsolicited/cold-launch URL never creates a sign-in attempt. The
   // in-memory pending flow owns its nonce and state; URLs are never logged.
-  void desktopAuth.acceptCallback(value).then(accepted => {
+  return desktopAuth.acceptCallback(value).then(accepted => {
     if (accepted) activateMainWindow();
-  }).catch(() => desktopLog("Native sign-in callback could not be completed"));
+    return accepted;
+  }).catch(() => {
+    desktopLog("Native sign-in callback could not be completed");
+    return false;
+  });
 }
 const externalLinks = createExternalLinkQueue({ open: url => void openLinkInMiaBrowser(url) });
 // Windows and Linux pass the link on the command line of a cold start. macOS
@@ -340,6 +347,15 @@ function updateMessage(options) {
   return dialog.showMessageBox(window, options);
 }
 
+// Where an update stands, for the page to show while it downloads.
+let updateState = { phase: "idle" };
+let offerUpdateInstall = null;
+let forceUpdateInstall = null;
+function showUpdateState(state) {
+  updateState = state;
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("miaos-update-state", state);
+}
+
 function configureAutoUpdates() {
   if (autoUpdateConfigured) return true;
   // electron-updater covers both desktop targets: signed zip/dmg feeds on
@@ -356,8 +372,10 @@ function configureAutoUpdates() {
   const updateReadiness = attachUpdateReadiness({
     updater: autoUpdater, nativeUpdater: nativeAutoUpdater, platform: process.platform,
     directories: [app.getPath("userData"), app.getPath("temp"), path.dirname(app.getPath("exe"))],
-    notify: updateMessage, log: desktopLog,
+    notify: updateMessage, log: desktopLog, onState: showUpdateState,
   });
+  offerUpdateInstall = updateReadiness.offerInstall;
+  forceUpdateInstall = updateReadiness.forceInstall;
   autoUpdater.on("update-not-available", () => {
     if (!autoUpdateCheckInteractive) return;
     updateMessage({
@@ -412,6 +430,25 @@ function checkForMiaUpdate({ interactive = false } = {}) {
   return autoUpdateCheckInFlight;
 }
 
+// Help → Force Update: fetches the newest release and restarts into it without the
+// "ready to install" question, for when the app itself is too broken to answer it.
+// These are system dialogs, so nothing drawn in the window can cover them.
+async function forceMiaUpdate() {
+  if (!configureAutoUpdates()) return checkForMiaUpdate({ interactive: true });
+  const answer = await updateMessage({
+    type: "warning",
+    title: "Force update",
+    message: "Download the latest Mia and restart?",
+    detail: "Mia will restart by itself as soon as the update is ready. If you already have the latest version, nothing changes.",
+    buttons: ["Force Update", "Cancel"], defaultId: 0, cancelId: 1,
+  });
+  if (answer?.response !== 0) return { status: "cancelled" };
+  desktopLog("force update requested");
+  const status = forceUpdateInstall();
+  if (status === "checking") await checkForMiaUpdate({ interactive: true }).catch(() => {});
+  return { status };
+}
+
 function redactLogValue(value) {
   return String(value ?? "")
     .split(os.homedir()).join("$HOME")
@@ -444,7 +481,7 @@ function runtimeLogPath(name) {
 
 function isAllowedRendererStateKey(key) {
   const normalized = String(key || "");
-  return normalized === "miaBrowserOpen" || normalized === "miaIntroVersion" || normalized === "miaTabsMixed" || /^(miaChatActive|miaAgentChats):[^\r\n]{1,500}$/.test(normalized);
+  return normalized === "miaBrowserOpen" || normalized === "miaIntroVersion" || normalized === "miaTabsMixed" || normalized === "miaClosedPageTabs" || /^(miaChatActive|miaAgentChats):[^\r\n]{1,500}$/.test(normalized);
 }
 
 function readRendererState() {
@@ -993,6 +1030,9 @@ async function startLocalBackend(exactPort = null) {
     // firewall access just because Clerk authentication is enabled.
     MIAOS_BIND_HOST: "127.0.0.1",
     STATIC_DIR: "../frontend",
+    // Bots asked about Mia itself read the code of the version this is.
+    MIAOS_APP_VERSION: app.getVersion(),
+    MIAOS_APP_RESOURCES: app.isPackaged ? process.resourcesPath : path.resolve(BACKEND_ROOT, ".."),
     DB_PATH: databasePath,
     // Install-specific identity and service credentials live beside the
     // user's database, outside the signed/read-only application bundle.
@@ -1602,11 +1642,16 @@ async function syncArtifactSessionCookies(target, destinationSession = configure
   }
 }
 
+const ARTIFACT_OFFSCREEN_GAP = 10000;
+
 function layoutArtifactPanel() {
   if (!mainWindow || !artifactToolbarView || !artifactView) return;
   const [windowWidth, windowHeight] = mainWindow.getContentSize();
   const panelWidth = Math.min(windowWidth, Math.max(520, Math.min(760, Math.floor(windowWidth * 0.55))));
-  const panelX = windowWidth - panelWidth;
+  // A hidden view can still take the mouse on macOS, so the closed panel also
+  // sits off the window, keeping its size. Clicks then only reach what is in
+  // front. Same rule as browser tabs.
+  const panelX = artifactPanelVisible ? windowWidth - panelWidth : -(panelWidth + ARTIFACT_OFFSCREEN_GAP);
 
   artifactToolbarView.setBounds({
     x: panelX,
@@ -1627,10 +1672,8 @@ function setArtifactPanelVisible(visible) {
   if (!artifactToolbarView || !artifactView) return;
   artifactToolbarView.setVisible(artifactPanelVisible);
   artifactView.setVisible(artifactPanelVisible);
-  if (artifactPanelVisible) {
-    layoutArtifactPanel();
-    artifactToolbarView.webContents.focus();
-  }
+  layoutArtifactPanel();
+  if (artifactPanelVisible) artifactToolbarView.webContents.focus();
   sendArtifactState();
 }
 
@@ -1777,6 +1820,7 @@ function createArtifactPanel() {
   mainWindow.contentView.addChildView(artifactToolbarView);
   artifactView.setVisible(false);
   artifactToolbarView.setVisible(false);
+  layoutArtifactPanel();
   artifactView.webContents.loadFile(ARTIFACT_START_ENTRYPOINT).catch((error) => {
     artifactLastError = error.message;
     sendArtifactState();
@@ -2062,6 +2106,10 @@ function createApplicationMenuTemplate() {
         label: "Check for Updates…",
         enabled: ["darwin", "win32"].includes(process.platform),
         click: () => checkForMiaUpdate({ interactive: true }),
+      }, {
+        label: "Force Update…",
+        enabled: ["darwin", "win32"].includes(process.platform),
+        click: () => { forceMiaUpdate().catch(error => desktopLog(`force update failed: ${error && error.message || "unknown error"}`)); },
       }],
     },
   ];
@@ -2163,12 +2211,23 @@ function createWindow() {
       mirrorScriptPath: path.join(ENGINEERING_ROOT, "frontend", "vendor", "rrweb", "rrweb.umd.min.js"),
       safeStorage,
       workspaceRoot: miaosWorkspacePath(),
+      // `app:name` in the address bar or from a bot: the person's own app folders, then the company apps installed here.
+      resolveApp: name => findApp(name, { miaFolder: miaosWorkspacePath(), appsDir: path.join(app.getPath("userData"), "team-apps") }),
+      // Development only: a shorter wait before background tabs sleep.
+      tabSleepAfterMs: app.isPackaged ? undefined : Number(process.env.MIAOS_TAB_SLEEP_MS) || undefined,
       onActorEvent: createActorDiagnostics({
         enabled: !app.isPackaged && process.env.MIAOS_LOCAL_PROFILE === "1" && process.env.MIAOS_BROWSER_ACTOR_DIAGNOSTICS === "1",
         log: desktopLog,
       }),
       resolveActor: sessionId => resolveBrowserActor(window, sessionId),
       appRequest: (pathname, request) => desktopAppRequest(window, pathname, request),
+      onClerkAuthCallback: receiveAuthCallback,
+      // A notification Mia caught from a site the person allowed. For now it
+      // is shown on the desktop under Mia's name; bots do not act on it yet.
+      onSiteNotification: ({ origin, title, body }) => {
+        if (!Notification.isSupported()) return;
+        new Notification({ title: `${new URL(origin).hostname}: ${title || "Notification"}`.slice(0, 120), body: body.slice(0, 240) }).show();
+      },
     },
   );
   const windowNativeBrowser = nativeBrowser;
@@ -2355,11 +2414,22 @@ async function loadMiaOS() {
 // from one session, so a short cache keeps each call off the backend.
 // A call Mia's own Ghost session asked for, sent as the signed-in person. Only
 // the host decides which paths those are; nothing here takes a path from Mia.
-async function desktopAppRequest(window, pathname, { method = "GET", body, timeoutMs = 15000 } = {}) {
+async function desktopAppRequest(window, pathname, { method = "GET", body, timeoutMs = 15000, teamWorkspace } = {}) {
   if (!backendUrl || !window || window.isDestroyed()) throw Object.assign(new Error("The Mia app connection is unavailable."), { code: "APP_UNAVAILABLE" });
-  const response = await window.webContents.session.fetch(new URL(pathname, backendUrl).href, {
+  const endpoint = new URL(pathname, backendUrl);
+  const headers = { Origin: endpoint.origin, ...(body ? { "Content-Type": "application/json" } : {}) };
+  if (teamWorkspace) {
+    if (pathname !== "/api/mia-app/call" || !["chat_threads", "chat_read"].includes(body?.tool)) {
+      throw new Error("Company sign-in is only available for chat reads.");
+    }
+    const token = await desktopAuth.getSessionToken().catch(() => null);
+    if (!token) throw new Error("Sign in to Mia to read company channels.");
+    headers["x-hub-token"] = token;
+    headers["x-mia-team-workspace"] = teamWorkspace;
+  }
+  const response = await window.webContents.session.fetch(endpoint.href, {
     method, credentials: "include", redirect: "error",
-    headers: { Origin: new URL(backendUrl).origin, ...(body ? { "Content-Type": "application/json" } : {}) },
+    headers,
     ...(body ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -2403,7 +2473,12 @@ async function resolveBrowserActor(window, sessionId) {
     if (found && found.kind === "mia" && found.botId == null) actor = { kind: "mia", workspace };
     else if (found && found.kind === "bot" && typeof found.botId === "string"
         && /^[A-Za-z0-9_.:-]{1,120}$/.test(found.botId)) {
-      actor = { kind: "bot", botId: found.botId, name: typeof found.name === "string" ? found.name : "", workspace };
+      // The folders this bot's run works in: the only ones it may show in
+      // the file manager (folder-open.cjs).
+      const folders = Array.isArray(found.folders)
+        ? found.folders.filter(folder => typeof folder === "string" && folder.length <= 4096 && path.isAbsolute(folder)).slice(0, 4)
+        : [];
+      actor = { kind: "bot", botId: found.botId, name: typeof found.name === "string" ? found.name : "", workspace, folders };
     } else throw unavailable();
   } catch (_) {
     throw unavailable();
@@ -2452,6 +2527,12 @@ createDesktopNotifications({
   },
   log: message => desktopLog(message),
 }).register(ipcMain);
+
+ipcMain.handle("miaos-update", (event, action) => {
+  if (!isMainWindowSender(event)) return { phase: "idle" };
+  if (action === "install" && updateState.phase === "ready" && offerUpdateInstall) void offerUpdateInstall();
+  return updateState;
+});
 
 ipcMain.handle("miaos-retry-connection", async (event) => {
   if (!isMainWindowSender(event)) return false;
@@ -2729,6 +2810,28 @@ ipcMain.handle("miaos-app-pane", (event, command = {}) => {
   } catch (_) {
     return { ok: false, error: "That app could not be opened." };
   }
+});
+
+// The sign-in page of an MCP app in Connected apps, opened in the person's
+// default browser. The backend made the proof with this launch's secret, so
+// only an address it got from Hermes's own sign-in opens; any https vendor.
+ipcMain.handle("miaos-mcp-app-auth-open", async (event, value) => {
+  if (!isMainWindowSender(event)) return { ok: false };
+  try {
+    if (!value || typeof value !== "object" || Array.isArray(value)
+        || Object.keys(value).length !== 2 || typeof value.url !== "string"
+        || typeof value.proof !== "string" || value.url.length > 12000
+        || !/^[A-Za-z0-9_-]{43}$/.test(value.proof)) return { ok: false };
+    const expectedProof = crypto.createHmac("sha256", googleAuthOpenSecret).update(value.url).digest();
+    const suppliedProof = Buffer.from(value.proof, "base64url");
+    if (suppliedProof.length !== expectedProof.length || !crypto.timingSafeEqual(suppliedProof, expectedProof)) {
+      return { ok: false };
+    }
+    const url = new URL(value.url);
+    if (url.protocol !== "https:" || url.username || url.password) return { ok: false };
+    await shell.openExternal(url.toString());
+    return { ok: true };
+  } catch (_) { return { ok: false }; }
 });
 
 ipcMain.handle("miaos-google-workspace-auth-open", async (event, value) => {

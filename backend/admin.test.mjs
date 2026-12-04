@@ -204,6 +204,66 @@ async function loginAsBootAdmin(server) {
   return cookie;
 }
 
+test('Mia file list and download belong only to the installation owner in Solo', async (t) => {
+  const workspaceDir = await mkdtemp(path.join(os.tmpdir(), 'mia-files-owner-'));
+  t.after(() => rm(workspaceDir, { recursive: true, force: true }));
+  const member = { email: 'member@example.com', password: 'member-test-password' };
+  const server = await startServer({ seedRows: [member], extraEnv: { MIAOS_WORKSPACE_DIR: workspaceDir } });
+  t.after(() => stopServer(server));
+  fs.mkdirSync(path.join(workspaceDir, 'Mia'), { recursive: true });
+  fs.writeFileSync(path.join(workspaceDir, 'Mia', 'owner.txt'), 'owner only');
+  const ownerCookie = await loginAsBootAdmin(server);
+  const other = await login(server.origin, member.email, member.password);
+  assert.equal(other.response.status, 200);
+  const get = (route, cookie, workspace) => fetch(server.origin + route, {
+    headers: { Cookie: cookie, 'x-miaos-workspace': workspace },
+  });
+  for (const route of ['/api/mia-files', '/api/mia-files/download?name=owner.txt']) {
+    assert.equal((await get(route, other.cookie, 'solo')).status, 404, 'another account cannot read owner files');
+    assert.equal((await get(route, ownerCookie, 'multiplayer_test')).status, 404, 'company context cannot read Solo files');
+  }
+  const list = await get('/api/mia-files', ownerCookie, 'solo');
+  assert.equal(list.status, 200);
+  assert.ok((await list.json()).files.some((file) => file.name === 'owner.txt'));
+  const download = await get('/api/mia-files/download?name=owner.txt', ownerCookie, 'solo');
+  assert.equal(download.status, 200);
+  assert.equal(await download.text(), 'owner only');
+});
+
+test('large valid skill definitions cross only the exact Hub proxy version route', async (t) => {
+  let forwardedBytes = 0;
+  const hub = http.createServer(async (request, response) => {
+    for await (const chunk of request) forwardedBytes += chunk.length;
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end('{"proposal":{"version":1}}');
+  });
+  await new Promise((resolve) => hub.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => hub.close(resolve)));
+  const server = await startServer({ extraEnv: { MIA_HUB_URL: `http://127.0.0.1:${hub.address().port}` } });
+  t.after(() => stopServer(server));
+  const team = 'a'.repeat(32), channel = 'c'.repeat(32), bot = 'b'.repeat(32);
+  const route = `/api/hub/v1/teams/${team}/channels/${channel}/bots/${bot}/versions`;
+  const skills = Array.from({ length: 10 }, (_, i) => ({ name: `Skill ${i}`, body: 'Use the files.',
+    files: Array.from({ length: 5 }, (_, j) => ({ path: `file-${j}.txt`, body: '\u0001'.repeat(50000) })) }));
+  const payload = JSON.stringify({ mode: 'fork', instructions: 'Use the skills.', skills });
+  assert.ok(Buffer.byteLength(payload) > 12 * 1024 * 1024);
+  const headers = { authorization: 'Bearer fixture.token', origin: server.origin, 'content-type': 'application/json' };
+  const accepted = await fetch(server.origin + route, { method: 'POST', headers, body: payload });
+  assert.equal(accepted.status, 200);
+  assert.equal(forwardedBytes, Buffer.byteLength(payload));
+  const rejected = await fetch(server.origin + `/api/hub/v1/teams/${team}/channels`, { method: 'POST', headers, body: payload });
+  assert.equal(rejected.status, 413);
+  assert.equal(forwardedBytes, Buffer.byteLength(payload), 'ordinary routes never forward the oversized body');
+  const shareRoute = server.origin + '/api/hub-bots/share';
+  const shareBody = JSON.stringify({ teamId: team, channelId: channel, localBotId: 'missing', skills });
+  assert.ok(Buffer.byteLength(shareBody) > 12 * 1024 * 1024);
+  const unauthenticated = await fetch(shareRoute, { method: 'POST', headers: { origin: server.origin, 'content-type': 'application/json' }, body: shareBody });
+  assert.equal(unauthenticated.status, 401, 'the large share body is refused before parsing without a session');
+  const cookie = await loginAsBootAdmin(server);
+  const authenticated = await fetch(shareRoute, { method: 'POST', headers: { cookie, origin: server.origin, 'content-type': 'application/json' }, body: shareBody });
+  assert.equal(authenticated.status, 403, 'a valid session reaches the share guard beyond the 12 MiB parser');
+});
+
 test('Mia chat dispatch selects a defined Hermes profile and posts the reply', async () => {
   const preloadScript = `
 const fs = require('node:fs');
@@ -402,6 +462,547 @@ inference.runInferenceViaHermesGateway = async () => ({ text: 'I changed it.\\n<
     assert.equal(stale.status, 409);
     assert.equal((await stale.json()).proposal.status, 'stale');
     assert.equal(fs.readFileSync(path.join(packageDir, 'AGENTS.md'), 'utf8'), 'Newer fixture instructions.\n');
+  } finally {
+    await stopServer(server);
+  }
+});
+
+// The same card route as above, for an automation: the bot is the owner's
+// Solo bot, opened from a company's My Bots, so the app names the company.
+test('a Solo bot\'s automation card can be accepted while a company is open', async () => {
+  const block = JSON.stringify({ schemaVersion: 1, action: 'create', automation: {
+    name: 'Weekly fixture review', goal: 'Review the fixture list', output: 'A short list in this chat',
+    schedule: { frequency: 'weekly', day: 'wednesday', time: '19:00', timezone: 'America/Monterrey' },
+    steps: ['Read the list', 'Post the summary'],
+  } });
+  const preloadScript = `
+const inference = require(${JSON.stringify(path.join(BACKEND_DIR, 'inference.js'))});
+inference.startHermesGatewayRuntime = async () => {};
+inference.closeHermesGatewayRuntime = async () => {};
+inference.runInferenceViaHermesGateway = async () => ({ text: 'Here it is.\\n<MIA_AUTOMATION>' + ${JSON.stringify(block)} + '</MIA_AUTOMATION>' });
+const cronSync = require(${JSON.stringify(path.join(BACKEND_DIR, 'cron-sync.js'))});
+cronSync.syncBotAutomation = async (bot) => ({
+  ...bot,
+  hermesCronJobIds: Object.fromEntries((bot.automations || []).map((automation) => [automation.id, 'fixture-job-' + automation.id])),
+});
+`;
+  const server = await startServer({ preloadScript });
+  try {
+    const cookie = await loginAsBootAdmin(server);
+    const company = `hub_${'b'.repeat(32)}`;
+    const solo = { cookie, 'content-type': 'application/json', 'x-miaos-workspace': 'solo' };
+    const inCompany = { cookie, 'content-type': 'application/json', 'x-miaos-workspace': company };
+    const created = await fetch(`${server.origin}/api/bots`, {
+      method: 'POST', headers: solo,
+      body: JSON.stringify({ name: 'Solo Automation Fixture', instructions: 'Original solo instructions.',
+        model: 'fixture-model', status: 'running', automations: [], departments: [] }),
+    });
+    assert.equal(created.status, 201, await created.clone().text());
+    const createdBody = await created.json();
+    const bot = createdBody.bot || createdBody;
+    assert.equal(bot.workspaceId, 'solo');
+    const database = new Database(server.dbPath, { readonly: true });
+    const chat = database.prepare("SELECT id FROM conversations WHERE type = 'bot' AND metadata LIKE ? LIMIT 1")
+      .get(`%${bot.id}%`);
+    database.close();
+    assert.ok(chat);
+    const sent = await fetch(`${server.origin}/api/conversations/${chat.id}/events?workspace=solo`, {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ content: { text: 'Review the list every Wednesday.' }, clientIdempotencyKey: 'automation-card-company-open' }),
+    });
+    assert.equal(sent.status, 201);
+    let proposalEvent;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const response = await fetch(`${server.origin}/api/conversations/${chat.id}/events?workspace=solo`, { headers: { cookie } });
+      const payload = await response.json();
+      proposalEvent = (payload.events || []).find((event) => event.metadata && event.metadata.automationProposal);
+      if (proposalEvent) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(proposalEvent, `the bot posted a pending automation card: ${server.logs.join('')}`);
+    assert.equal(proposalEvent.metadata.automationProposal.status, 'pending');
+
+    const route = `${server.origin}/api/bots/${bot.id}/automation-proposals/${proposalEvent.id}`;
+    // A card that is not in this bot's chat is refused with a reason, not a field error.
+    const missing = await fetch(`${server.origin}/api/bots/${bot.id}/automation-proposals/evt_missing`, {
+      method: 'POST', headers: inCompany, body: JSON.stringify({ decision: 'accept' }) });
+    assert.equal(missing.status, 404);
+    assert.match((await missing.json()).message, /could not find this card/);
+
+    const accepted = await fetch(route, { method: 'POST', headers: inCompany, body: JSON.stringify({ decision: 'accept' }) });
+    assert.equal(accepted.status, 200, await accepted.clone().text());
+    const body = await accepted.json();
+    assert.equal(body.event.metadata.automationProposal.status, 'accepted');
+    assert.equal(body.event.metadata.automationProposal.schedule, 'scheduled', 'the scheduler was synced');
+    assert.equal(body.bot.workspaceId, 'solo', 'accepting does not move the bot into the company');
+    assert.equal(body.bot.automations.length, 1);
+    assert.equal(body.bot.automations[0].name, 'Weekly fixture review');
+    assert.ok(body.bot.hermesCronJobIds[body.bot.automations[0].id]);
+    assert.equal((await fetch(route, { method: 'POST', headers: inCompany, body: JSON.stringify({ decision: 'accept' }) })).status, 409);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+// Ask-before-do off: the bot's own block is saved at once, no card to
+// confirm, and the chat says what was done. pause then turns it off.
+test('with ask-before-do off a bot builds and pauses its own automation', async () => {
+  const create = JSON.stringify({ schemaVersion: 1, action: 'create', automation: {
+    name: 'Direct fixture check', goal: 'Check the fixture list',
+    schedule: { frequency: 'daily', time: '09:00', timezone: 'America/Monterrey' },
+    steps: ['Read the list', 'Post the summary'],
+  } });
+  const preloadScript = `
+const fs = require('fs');
+const inference = require(${JSON.stringify(path.join(BACKEND_DIR, 'inference.js'))});
+inference.startHermesGatewayRuntime = async () => {};
+inference.closeHermesGatewayRuntime = async () => {};
+let turn = 0;
+inference.runInferenceViaHermesGateway = async (...args) => {
+  turn += 1;
+  if (turn === 1) return { text: 'Done.\\n<MIA_AUTOMATION>' + ${JSON.stringify(create)} + '</MIA_AUTOMATION>' };
+  const text = JSON.stringify(args);
+  const id = (text.match(/id (automation-[0-9a-f-]+): Direct fixture check/) || [])[1] || 'missing';
+  const action = turn === 2 ? 'pause' : 'resume';
+  return { text: 'Done.\\n<MIA_AUTOMATION>{"schemaVersion":1,"action":"' + action + '","automationId":"' + id + '"}</MIA_AUTOMATION>' };
+};
+const cronSync = require(${JSON.stringify(path.join(BACKEND_DIR, 'cron-sync.js'))});
+cronSync.syncBotAutomation = async (bot) => ({
+  ...bot,
+  hermesCronJobIds: Object.fromEntries((bot.automations || []).map((automation) => [automation.id, 'fixture-job-' + automation.id])),
+});
+`;
+  const server = await startServer({ preloadScript });
+  try {
+    const cookie = await loginAsBootAdmin(server);
+    const solo = { cookie, 'content-type': 'application/json', 'x-miaos-workspace': 'solo' };
+    const off = await fetch(`${server.origin}/api/settings/ask-before-do`, { method: 'POST', headers: solo, body: JSON.stringify({ enabled: false }) });
+    assert.equal(off.status, 200, await off.clone().text());
+    const created = await fetch(`${server.origin}/api/bots`, {
+      method: 'POST', headers: solo,
+      body: JSON.stringify({ name: 'Direct Automation Fixture', instructions: 'Fixture.', model: 'fixture-model', status: 'running', automations: [], departments: [] }),
+    });
+    assert.equal(created.status, 201);
+    const createdBody = await created.json();
+    const bot = createdBody.bot || createdBody;
+    const database = new Database(server.dbPath, { readonly: true });
+    const chat = database.prepare("SELECT id FROM conversations WHERE type = 'bot' AND metadata LIKE ? LIMIT 1").get(`%${bot.id}%`);
+    database.close();
+    const say = (text, key) => fetch(`${server.origin}/api/conversations/${chat.id}/events?workspace=solo`, {
+      method: 'POST', headers: solo, body: JSON.stringify({ content: { text }, clientIdempotencyKey: key }) });
+    const waitFor = async (pick) => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const payload = await (await fetch(`${server.origin}/api/conversations/${chat.id}/events?workspace=solo`, { headers: solo })).json();
+        const found = (payload.events || []).find(pick);
+        if (found) return found;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return null;
+    };
+    assert.equal((await say('Check the list every morning.', 'direct-create')).status, 201);
+    const saved = await waitFor((event) => event.metadata && event.metadata.automationProposal);
+    assert.ok(saved, `the bot posted its automation: ${server.logs.join('')}`);
+    const proposal = saved.metadata.automationProposal;
+    assert.equal(proposal.status, 'accepted', 'no card waits for the owner');
+    assert.equal(proposal.appliedByBot, true);
+    assert.equal(proposal.schedule, 'scheduled');
+    let stored = (await (await fetch(`${server.origin}/api/bots/${bot.id}`, { headers: solo })).json());
+    stored = stored.bot || stored.agent || stored;
+    assert.equal(stored.automations.length, 1);
+    assert.equal(stored.automations[0].enabled, true);
+
+    assert.equal((await say('Pause it for now.', 'direct-pause')).status, 201);
+    const paused = await waitFor((event) => event.metadata && event.metadata.automationControl);
+    assert.ok(paused, `the bot posted its pause: ${server.logs.join('')}`);
+    assert.equal(paused.metadata.automationControl.status, 'paused');
+    stored = (await (await fetch(`${server.origin}/api/bots/${bot.id}`, { headers: solo })).json());
+    stored = stored.bot || stored.agent || stored;
+    assert.equal(stored.automations[0].enabled, false);
+
+    const on = await fetch(`${server.origin}/api/settings/ask-before-do`, { method: 'POST', headers: solo, body: JSON.stringify({ enabled: true }) });
+    assert.equal(on.status, 200);
+    assert.equal((await say('Resume it.', 'review-resume')).status, 201);
+    const resumeCard = await waitFor((event) => event.metadata && event.metadata.automationProposal?.action === 'resume');
+    assert.ok(resumeCard, `the bot posted a resume review card: ${server.logs.join('')}`);
+    assert.equal(resumeCard.metadata.automationProposal.status, 'pending');
+    stored = (await (await fetch(`${server.origin}/api/bots/${bot.id}`, { headers: solo })).json());
+    stored = stored.bot || stored.agent || stored;
+    assert.equal(stored.automations[0].enabled, false, 'a model block alone cannot resume recurring work');
+
+    const route = `${server.origin}/api/bots/${bot.id}/automation-proposals/${resumeCard.id}`;
+    const accepted = await fetch(route, { method: 'POST', headers: solo, body: JSON.stringify({ decision: 'accept' }) });
+    assert.equal(accepted.status, 200, await accepted.clone().text());
+    const result = await accepted.json();
+    assert.equal(result.event.metadata.automationProposal.status, 'accepted');
+    assert.equal(result.bot.automations[0].enabled, true);
+    assert.equal((await fetch(route, { method: 'POST', headers: solo, body: JSON.stringify({ decision: 'accept' }) })).status, 409);
+
+    const repaused = { ...result.bot.automations[0], enabled: false };
+    const reset = await fetch(`${server.origin}/api/bots/${bot.id}`, { method: 'PUT', headers: solo,
+      body: JSON.stringify({ automations: [repaused] }) });
+    assert.equal(reset.status, 200, await reset.clone().text());
+    assert.equal((await say('Resume it again.', 'review-resume-stale')).status, 201);
+    const staleCard = await waitFor((event) => event.id !== resumeCard.id && event.metadata?.automationProposal?.action === 'resume');
+    assert.ok(staleCard);
+    const changed = { ...repaused, goal: 'A changed and more sensitive goal' };
+    const edit = await fetch(`${server.origin}/api/bots/${bot.id}`, { method: 'PUT', headers: solo,
+      body: JSON.stringify({ automations: [changed] }) });
+    assert.equal(edit.status, 200, await edit.clone().text());
+    const staleAnswer = await fetch(`${server.origin}/api/bots/${bot.id}/automation-proposals/${staleCard.id}`, {
+      method: 'POST', headers: solo, body: JSON.stringify({ decision: 'accept' }) });
+    assert.equal(staleAnswer.status, 409, 'approval cannot enable a changed recurring job');
+    assert.equal((await staleAnswer.json()).proposal.status, 'stale');
+    stored = (await (await fetch(`${server.origin}/api/bots/${bot.id}`, { headers: solo })).json());
+    stored = stored.bot || stored.agent || stored;
+    assert.equal(stored.automations[0].enabled, false);
+    assert.equal(stored.automations[0].goal, changed.goal);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+// MCP apps: the owner's own bot turn runs in the bots' apps profile and is told
+// which apps it has; its request reaches Mia's chat as a suggestion. Mia does
+// not act until the owner sends a separate message asking for the app.
+test('the owner\'s bot gets the owner\'s MCP apps and can ask Mia for a new one', async () => {
+  const appsRoot = await mkdtemp(path.join(os.tmpdir(), 'miaos-bot-mcp-'));
+  const appsFile = path.join(appsRoot, 'mcp-apps.json');
+  require('./mcp-apps').createMcpAppsStore(appsFile).add({ name: 'Asana', url: 'https://mcp.asana.com/v2/mcp', auth: 'oauth' });
+  const turnsLog = path.join(appsRoot, 'turns.jsonl');
+  const request = JSON.stringify({ schemaVersion: 1, app: 'Attio CRM', why: 'Read deals for the pipeline review', docsUrl: 'https://docs.attio.com/mcp/overview' });
+  const preloadScript = `
+const fs = require('fs');
+const inference = require(${JSON.stringify(path.join(BACKEND_DIR, 'inference.js'))});
+inference.startHermesGatewayRuntime = async () => {};
+inference.closeHermesGatewayRuntime = async () => {};
+inference.runInferenceViaHermesGateway = async (input) => {
+  const options = (input && input.options) || {};
+  fs.appendFileSync(${JSON.stringify(turnsLog)}, JSON.stringify({ bot: options.botWorker === true, profile: options.profile || '', message: String(input && input.message || '') }) + '\\n');
+  if (options.botWorker === true) return { text: 'I asked Mia for Attio.\\n<MIA_MCP_REQUEST>' + ${JSON.stringify(request)} + '</MIA_MCP_REQUEST>' };
+  return { text: 'Here is the app to review.' };
+};
+`;
+  const server = await startServer({ preloadScript, extraEnv: { MIAOS_MCP_APPS_FILE: appsFile } });
+  try {
+    const cookie = await loginAsBootAdmin(server);
+    const solo = { cookie, 'content-type': 'application/json', 'x-miaos-workspace': 'solo' };
+    const mia = await fetch(`${server.origin}/api/conversations`, { method: 'POST', headers: solo,
+      body: JSON.stringify({ type: 'agent', name: 'Mia', metadata: { agentId: 'gateway' } }) });
+    assert.equal(mia.status, 201);
+    const miaChat = (await mia.json()).conversation;
+    const created = await fetch(`${server.origin}/api/bots`, { method: 'POST', headers: solo,
+      body: JSON.stringify({ name: 'CRM Fixture', instructions: 'Fixture.', model: 'fixture-model', status: 'running', automations: [], departments: [] }) });
+    assert.equal(created.status, 201);
+    const createdBody = await created.json();
+    const bot = createdBody.bot || createdBody;
+    const database = new Database(server.dbPath, { readonly: true });
+    const chat = database.prepare("SELECT id FROM conversations WHERE type = 'bot' AND metadata LIKE ? LIMIT 1").get(`%${bot.id}%`);
+    database.close();
+    const events = async (id) => ((await (await fetch(`${server.origin}/api/conversations/${id}/events?workspace=solo`, { headers: solo })).json()).events || []);
+    const waitFor = async (id, pick) => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const found = (await events(id)).find(pick);
+        if (found) return found;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return null;
+    };
+    const said = await fetch(`${server.origin}/api/conversations/${chat.id}/events?workspace=solo`, { method: 'POST', headers: solo,
+      body: JSON.stringify({ content: { text: 'We need Attio for the deals.' }, clientIdempotencyKey: 'bot-mcp-ask' }) });
+    assert.equal(said.status, 201);
+    const reply = await waitFor(chat.id, (event) => event.metadata && event.metadata.mcpAppRequest);
+    assert.ok(reply, `the bot posted its request: ${server.logs.join('')}`);
+    assert.equal(reply.metadata.mcpAppRequest.status, 'sent');
+    assert.equal(reply.metadata.mcpAppRequest.miaConversationId, miaChat.id);
+    assert.equal(/MIA_MCP_REQUEST/.test(JSON.stringify(reply.content)), false, 'the block never shows');
+    const asked = await waitFor(miaChat.id, (event) => event.metadata && event.metadata.requestedByBot);
+    assert.ok(asked, 'the request reached Mia\'s chat');
+    assert.equal(asked.senderType, 'agent');
+    assert.equal(asked.metadata.requestedByBot.id, bot.id);
+    assert.equal(asked.metadata.mcpAppSuggestion.app, 'Attio CRM');
+    assert.match(asked.content.text, /CRM Fixture suggested an MCP app: Attio CRM\./);
+    assert.equal(fs.readFileSync(turnsLog, 'utf8').trim().split('\n').filter((line) => !JSON.parse(line).bot).length, 0,
+      'the bot suggestion alone cannot start a Mia turn');
+    const ownerAsked = await fetch(`${server.origin}/api/conversations/${miaChat.id}/events?workspace=solo`, { method: 'POST', headers: solo,
+      body: JSON.stringify({ content: { text: 'Please find the official MCP server for Attio CRM and show me a card to review.' }, clientIdempotencyKey: 'owner-mcp-ask' }) });
+    assert.equal(ownerAsked.status, 201);
+    const miaReply = await waitFor(miaChat.id, (event) => event.senderType === 'agent' && /app to review/.test(JSON.stringify(event.content)));
+    assert.ok(miaReply, 'Mia answered the request');
+    const turns = fs.readFileSync(turnsLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    const botTurn = turns.find((turn) => turn.bot);
+    assert.equal(botTurn.profile, 'miaos-bot-apps-worker', 'the owner\'s turn has the apps');
+    assert.match(botTurn.message, /MCP apps \(authoritative\):/);
+    assert.match(botTurn.message, /- Asana: added, but its owner still needs to sign in/);
+  } finally {
+    await stopServer(server);
+    fs.rmSync(appsRoot, { recursive: true, force: true });
+  }
+});
+
+test('only the installation owner can read or stop local bot copies', async () => {
+  const server = await startServer({ seedRows: [{ email: 'plain-member@example.com', password: 'another-horse-battery', role: 'member' }] });
+  try {
+    const ownerCookie = await loginAsBootAdmin(server);
+    const member = await login(server.origin, 'plain-member@example.com', 'another-horse-battery');
+    assert.equal(member.response.status, 200);
+    const copy = require('./bot-copies').startCopy(path.dirname(server.dbPath), { bot: 'Owner bot', title: 'Private work' });
+    const list = `${server.origin}/api/bot-copies?bot=Owner%20bot`;
+    const stop = `${server.origin}/api/bot-copies/${copy.id}/stop`;
+    assert.equal((await fetch(list, { headers: { cookie: member.cookie } })).status, 403);
+    assert.equal((await fetch(stop, { method: 'POST', headers: { cookie: member.cookie } })).status, 403);
+    assert.equal((await fetch(list, { headers: { cookie: ownerCookie } })).status, 200);
+    assert.equal((await fetch(stop, { method: 'POST', headers: { cookie: ownerCookie } })).status, 200);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test('a Solo bot\'s instruction card can be accepted while a company is open', async () => {
+  const preloadScript = `
+const inference = require(${JSON.stringify(path.join(BACKEND_DIR, 'inference.js'))});
+inference.startHermesGatewayRuntime = async () => {};
+inference.closeHermesGatewayRuntime = async () => {};
+inference.runInferenceViaHermesGateway = async () => ({ text: 'Done.\\n<MIA_INSTRUCTIONS>Company-open fixture instructions.</MIA_INSTRUCTIONS>' });
+`;
+  const server = await startServer({ preloadScript });
+  try {
+    const cookie = await loginAsBootAdmin(server);
+    const solo = { cookie, 'content-type': 'application/json', 'x-miaos-workspace': 'solo' };
+    const created = await fetch(`${server.origin}/api/bots`, {
+      method: 'POST', headers: solo,
+      body: JSON.stringify({ name: 'Solo Review Fixture', instructions: 'Original solo instructions.',
+        model: 'fixture-model', status: 'draft', automations: [], departments: [] }),
+    });
+    assert.equal(created.status, 201);
+    const createdBody = await created.json();
+    const bot = createdBody.bot || createdBody;
+    assert.equal(bot.workspaceId, 'solo');
+    const database = new Database(server.dbPath, { readonly: true });
+    const chat = database.prepare("SELECT id FROM conversations WHERE type = 'bot' AND metadata LIKE ? LIMIT 1")
+      .get(`%${bot.id}%`);
+    database.close();
+    assert.ok(chat);
+    // The app keeps a company's bot chats with Solo's (localChatWorkspaceKey).
+    const sent = await fetch(`${server.origin}/api/conversations/${chat.id}/events?workspace=solo`, {
+      method: 'POST', headers: solo,
+      body: JSON.stringify({ content: { text: 'Update your instructions.' }, clientIdempotencyKey: 'instruction-review-company-open' }),
+    });
+    assert.equal(sent.status, 201, await sent.clone().text());
+    let proposalEvent;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const response = await fetch(`${server.origin}/api/conversations/${chat.id}/events?workspace=solo`, { headers: solo });
+      const payload = await response.json();
+      proposalEvent = (payload.events || []).find((event) => event.metadata && event.metadata.instructionProposal);
+      if (proposalEvent) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(proposalEvent, 'the bot posted a pending review card');
+    // The card's request carries the open company as its workspace.
+    const accepted = await fetch(`${server.origin}/api/bots/${bot.id}/instruction-proposals/${proposalEvent.id}`, {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-miaos-workspace': `hub_${'a'.repeat(32)}` },
+      body: JSON.stringify({ decision: 'accept' }),
+    });
+    assert.equal(accepted.status, 200, await accepted.clone().text());
+    assert.equal((await accepted.json()).event.metadata.instructionProposal.status, 'accepted');
+    const packageRoot = path.join(server.tempDir, 'bots');
+    const packageDir = fs.readdirSync(packageRoot).map((name) => path.join(packageRoot, name))
+      .find((candidate) => candidate.endsWith(`--${bot.id}`));
+    assert.ok(packageDir);
+    assert.match(fs.readFileSync(path.join(packageDir, 'AGENTS.md'), 'utf8'), /Company-open fixture instructions/);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+// My Bots lists your Solo bots while a company is open, and the app sends the
+// company's name on every one-bot request.
+// A company's My Bots chat is your private chat with your own bot, stored
+// with Solo's chats and tagged with the company. Your Bot Instructions reach
+// it as they reach the same bot's Solo chat, whichever list the bot is in.
+test('your Bot Instructions reach your private bot chats in Solo and in a company', async () => {
+  const preloadScript = `
+const fs = require('node:fs');
+const inference = require(${JSON.stringify(path.join(BACKEND_DIR, 'inference.js'))});
+inference.startHermesGatewayRuntime = async () => {};
+inference.closeHermesGatewayRuntime = async () => {};
+inference.runInferenceViaHermesGateway = async ({ seedMessages }) => {
+  fs.appendFileSync(process.env.MIAOS_TEST_GATE_READY, JSON.stringify(seedMessages[0].content) + '\\n');
+  return { text: 'Fixture bot reply' };
+};
+`;
+  const server = await startServer({ preloadScript });
+  try {
+    const cookie = await loginAsBootAdmin(server);
+    const company = `hub_${'c'.repeat(32)}`;
+    const headers = (workspace) => ({ cookie, 'content-type': 'application/json', 'x-miaos-workspace': workspace });
+    const saved = await fetch(`${server.origin}/api/settings/instructions`, {
+      method: 'POST', headers: headers(company), body: JSON.stringify({ agent: '', bot: 'Answer as the fixture persona.' }),
+    });
+    assert.equal(saved.status, 200, 'the Settings pane saves the same way while a company is open');
+    const makeBot = async (workspace, name) => {
+      const created = await fetch(`${server.origin}/api/bots`, {
+        method: 'POST', headers: headers(workspace),
+        body: JSON.stringify({ name, instructions: 'Fixture brief.', model: 'fixture-model', status: 'draft', automations: [], departments: [] }),
+      });
+      assert.equal(created.status, 201);
+      return (await created.json()).bot;
+    };
+    const soloBot = await makeBot('solo', 'Solo Persona Fixture');
+    const companyBot = await makeBot(company, 'Company Persona Fixture');
+    // The app makes a company chat with a Hub sign-in check this test has no
+    // Hub for, so the chat is made in Solo and tagged here the way the app tags it.
+    const botChat = async (bot) => {
+      const made = await fetch(`${server.origin}/api/conversations?workspace=solo`, {
+        method: 'POST', headers: headers('solo'), body: JSON.stringify({ type: 'bot', name: bot.name, metadata: { botId: bot.id, departments: [] } }),
+      });
+      assert.ok(made.status === 201 || made.status === 200, await made.clone().text());
+      return (await made.json()).conversation.id;
+    };
+    const tagForCompany = (id) => {
+      const database = new Database(server.dbPath);
+      const row = database.prepare('SELECT metadata FROM conversations WHERE id = ?').get(id);
+      const metadata = { ...JSON.parse(row.metadata), teamWorkspace: company, source: 'team-bot-chat' };
+      database.prepare('UPDATE conversations SET metadata = ? WHERE id = ?').run(JSON.stringify(metadata), id);
+      database.close();
+    };
+    const companyChats = [await botChat(soloBot), await botChat(companyBot)];
+    companyChats.forEach(tagForCompany);
+    // With its first chat now the company's, the Solo bot gets a Solo chat again.
+    const soloChat = await botChat(soloBot);
+    assert.ok(!companyChats.includes(soloChat));
+    let sentCount = 0;
+    for (const id of [soloChat, ...companyChats]) {
+      // The app sends a request that names a workspace with that workspace.
+      const sent = await fetch(`${server.origin}/api/conversations/${id}/events?workspace=solo`, {
+        method: 'POST', headers: headers('solo'),
+        body: JSON.stringify({ content: { text: 'Who are you?' }, clientIdempotencyKey: `persona-${id}` }),
+      });
+      assert.equal(sent.status, 201, await sent.clone().text());
+      sentCount += 1;
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const seen = fs.existsSync(server.dispatchReadyPath) ? fs.readFileSync(server.dispatchReadyPath, 'utf8').trim().split('\n').length : 0;
+        if (seen >= sentCount) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+    const prompts = fs.readFileSync(server.dispatchReadyPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(prompts.length, 3, server.logs.join(''));
+    for (const prompt of prompts) {
+      assert.match(prompt, /User-configured Bot Instructions:[\s\S]*Answer as the fixture persona\./);
+    }
+  } finally {
+    await stopServer(server);
+  }
+});
+
+// With "Use the same rules for bots and agents" on, your bot chats get your
+// one set of instructions; turning it off brings your old Bot Instructions back.
+test('shared rules send your instructions to your bots, and turning them off restores the bot text', async () => {
+  const preloadScript = `
+const fs = require('node:fs');
+const inference = require(${JSON.stringify(path.join(BACKEND_DIR, 'inference.js'))});
+inference.startHermesGatewayRuntime = async () => {};
+inference.closeHermesGatewayRuntime = async () => {};
+inference.runInferenceViaHermesGateway = async ({ seedMessages }) => {
+  fs.appendFileSync(process.env.MIAOS_TEST_GATE_READY, JSON.stringify(seedMessages[0].content) + '\\n');
+  return { text: 'Fixture bot reply' };
+};
+`;
+  const server = await startServer({ preloadScript });
+  try {
+    const cookie = await loginAsBootAdmin(server);
+    const headers = { cookie, 'content-type': 'application/json', 'x-miaos-workspace': 'solo' };
+    const save = (body) => fetch(`${server.origin}/api/settings/instructions`, { method: 'POST', headers, body: JSON.stringify(body) });
+    assert.equal((await save({ agent: 'Agent fixture rules.', bot: 'Bot fixture rules.' })).status, 200);
+    assert.equal((await save({ agent: 'Agent fixture rules.', bot: 'Bot fixture rules.', shared: 'yes' })).status, 400);
+    const sharedOn = await save({ agent: 'Agent fixture rules.', bot: 'Bot fixture rules.', shared: true });
+    assert.equal(sharedOn.status, 200);
+    assert.deepEqual((await sharedOn.json()).instructions,
+      { agent: 'Agent fixture rules.', bot: 'Bot fixture rules.', askBeforeDo: true, shared: true });
+
+    const created = await fetch(`${server.origin}/api/bots`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ name: 'Shared Rules Fixture', instructions: 'Fixture brief.', model: 'fixture-model', status: 'draft', automations: [], departments: [] }),
+    });
+    assert.equal(created.status, 201);
+    const bot = (await created.json()).bot;
+    const made = await fetch(`${server.origin}/api/conversations?workspace=solo`, {
+      method: 'POST', headers, body: JSON.stringify({ type: 'bot', name: bot.name, metadata: { botId: bot.id, departments: [] } }),
+    });
+    assert.ok(made.status === 201 || made.status === 200, await made.clone().text());
+    const chatId = (await made.json()).conversation.id;
+    let sentCount = 0;
+    const ask = async () => {
+      const sent = await fetch(`${server.origin}/api/conversations/${chatId}/events?workspace=solo`, {
+        method: 'POST', headers, body: JSON.stringify({ content: { text: 'Who are you?' }, clientIdempotencyKey: `shared-${sentCount}` }),
+      });
+      assert.equal(sent.status, 201, await sent.clone().text());
+      sentCount += 1;
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const seen = fs.existsSync(server.dispatchReadyPath) ? fs.readFileSync(server.dispatchReadyPath, 'utf8').trim().split('\n').length : 0;
+        if (seen >= sentCount) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const prompts = fs.readFileSync(server.dispatchReadyPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      assert.equal(prompts.length, sentCount, server.logs.join(''));
+      return prompts[sentCount - 1];
+    };
+    const sharedPrompt = await ask();
+    assert.match(sharedPrompt, /User-configured Bot Instructions:[\s\S]*Agent fixture rules\./);
+    assert.doesNotMatch(sharedPrompt, /Bot fixture rules\./);
+
+    // Turning it off brings the old bot text back untouched.
+    assert.equal((await save({ agent: 'Agent fixture rules.', bot: 'Bot fixture rules.', shared: false })).status, 200);
+    const settings = await (await fetch(`${server.origin}/api/settings`, { headers })).json();
+    assert.equal(settings.instructions.bot, 'Bot fixture rules.');
+    assert.equal(settings.instructions.shared, false);
+    const separatePrompt = await ask();
+    assert.match(separatePrompt, /User-configured Bot Instructions:[\s\S]*Bot fixture rules\./);
+    assert.doesNotMatch(separatePrompt, /Agent fixture rules\./);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test('your own Solo bot can be changed while a company is open, and no one else\'s', async () => {
+  const server = await startServer({ seedRows: [{ email: 'solo-owner@example.com', password: 'another-horse-battery', role: 'member' }] });
+  try {
+    const owner = await login(server.origin, 'solo-owner@example.com', 'another-horse-battery');
+    assert.equal(owner.response.status, 200);
+    const company = `hub_${'b'.repeat(32)}`;
+    const asOwner = (workspace) => ({ cookie: owner.cookie, 'content-type': 'application/json', 'x-miaos-workspace': workspace });
+    const created = await fetch(`${server.origin}/api/bots`, {
+      method: 'POST', headers: asOwner('solo'),
+      body: JSON.stringify({ name: 'Solo Color Fixture', instructions: 'Solo fixture instructions.',
+        model: 'fixture-model', status: 'draft', automations: [], departments: [] }),
+    });
+    assert.equal(created.status, 201);
+    const createdBody = await created.json();
+    const bot = createdBody.bot || createdBody;
+    assert.equal(bot.workspaceId, 'solo');
+
+    const saved = await fetch(`${server.origin}/api/bots/${bot.id}`, {
+      method: 'PUT', headers: asOwner(company), body: JSON.stringify({ avatarColor: '#2a9d8f' }),
+    });
+    assert.equal(saved.status, 200, await saved.clone().text());
+    const reread = await fetch(`${server.origin}/api/bots/${bot.id}`, { headers: asOwner(company) });
+    assert.equal(reread.status, 200);
+    const stored = (await reread.json()).bot;
+    assert.equal(stored.avatarColor, '#2a9d8f');
+    assert.equal(stored.workspaceId, 'solo', 'saving does not move the bot into the company');
+
+    // The company's list still holds only company bots.
+    const listed = await (await fetch(`${server.origin}/api/bots`, { headers: asOwner(company) })).json();
+    assert.ok(!listed.bots.some((entry) => entry.id === bot.id));
+
+    // Someone else naming a company, even an admin, still cannot see it.
+    const other = { cookie: await loginAsBootAdmin(server), 'content-type': 'application/json', 'x-miaos-workspace': company };
+    assert.equal((await fetch(`${server.origin}/api/bots/${bot.id}`, { headers: other })).status, 404);
+    const refused = await fetch(`${server.origin}/api/bots/${bot.id}`, {
+      method: 'PUT', headers: other, body: JSON.stringify({ avatarColor: '#e76f51' }),
+    });
+    assert.equal(refused.status, 404);
+    assert.equal((await fetch(`${server.origin}/api/bots/${bot.id}`, { method: 'DELETE', headers: other })).status, 404);
   } finally {
     await stopServer(server);
   }

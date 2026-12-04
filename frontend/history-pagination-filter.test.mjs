@@ -98,7 +98,7 @@ function loadRoomContext({ state, api }) {
     Promise, Date, Number, activeWorkspaceKey: 'solo', AGENT_SETUP_ROOM_ID: '__setup__',
     chatRoster: {},
     chatWs: { native: false, nativeSocketConversationId: null, activeRoomId: null, configured: true, byRoom: { 'room-a': state } },
-    setLocalChatTypingActivity() {}, closeMentionPopover() {}, clearChatAttachmentError() {}, clearChatAttention() {}, closeNativeChatSocket() {}, swapChatDraft() {},
+    setLocalChatTypingActivity() {}, closeMentionPopover() {}, clearChatAttachmentError() {}, clearChatAttention() {}, closeNativeChatSocket() {}, swapChatDraft() {}, syncChatThreadPanel() {}, placeChatComposer() {},
     chatModelPicker: null, saveActiveChatLocation() {}, rememberAgentChat() {}, renderChatSidebar() {}, refreshChatMain() {}, loadMentionRoster() {}, loadActiveNativeDispatches() {},
     chatRoomState(roomId) { return context.chatWs.byRoom[roomId]; }, api,
     nativeEventsUrl() { return '/events'; },
@@ -220,11 +220,13 @@ test('native browser visibility owner occludes and restores the live view withou
     hubWorkspace: () => false,
     inHubRoom: () => false,
     teamBotRoom: () => false,
-    scheduled: false, open: true, lastLayout: '', downloadsOpen: false, suggestCovered: false, tabsListOpen: false, followMenuOpen: false, callMenuCovered: false, tipsCovered: false,
+    scheduled: false, staged: null, open: true, lastLayout: '', downloadsOpen: false, suggestCovered: false, tabsListOpen: false, followMenuOpen: false, callMenuCovered: false, tipsCovered: false,
     requestAnimationFrame(callback) { callback(); },
     screen: { getBoundingClientRect() { return { x: 1, y: 2, width: 800, height: 600 }; } },
     overlay: { hidden: false },
-    document: { querySelector: () => dialog, body: { classList: { contains(name) { return classes.has(name); } } } },
+    pip: { hidden: false },
+    pipView: { getBoundingClientRect() { return { x: 820, y: 640, width: 160, height: 90 }; } },
+    document: { elementFromPoint: () => null, querySelector: () => dialog, body: { classList: { contains(name) { return classes.has(name); } } } },
     bridge: { command(payload) { commands.push(payload); return Promise.resolve(); } },
     JSON,
   };
@@ -232,10 +234,13 @@ test('native browser visibility owner occludes and restores the live view withou
   vm.runInContext(nativeBrowserSource.slice(start, end), context);
   context.layout();
   assert.equal(commands.at(-1).visible, true);
+  assert.equal(commands.at(-1).dockVisible, true);
+  assert.equal(commands.at(-1).dock.width, 160);
   dialog = {};
   context.lastLayout = '';
   context.layout();
   assert.equal(commands.at(-1).visible, false, 'an open dialog hides the page that would cover it');
+  assert.equal(commands.at(-1).dockVisible, false, 'and the picture in picture below the chat');
   dialog = null;
   context.lastLayout = '';
   context.layout();

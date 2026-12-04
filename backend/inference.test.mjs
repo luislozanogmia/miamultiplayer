@@ -432,6 +432,9 @@ test('Mia tasks load the app-owned native browser policy', () => {
   assert.match(skill, /on every request[\s\S]*run ghost_instance_create/i);
   assert.match(skill, /macOS.*open.*forbidden/i);
   assert.match(skill, /ghost_file_open/);
+  // Mia may open an existing file anywhere; a bot's policy never says so.
+  assert.match(inference.MIAOS_BROWSER_TURN_POLICY, /existing file anywhere on the computer/);
+  assert.doesNotMatch(inference.appOwnedToolPolicy({ botWorker: true }), /anywhere on the computer/);
   assert.doesNotMatch(skill, /live-status|live-connect|chrome-devtools-mcp/i);
   assert.match(inference.MIAOS_BROWSER_TURN_POLICY, /macOS open command/i);
   assert.match(inference.hermesProcessEnv().PATH, /miaos-hermes-bin/);
@@ -462,6 +465,35 @@ test('full-mode bot workers get a compact local-browser boundary without the ful
   assert.match(policy, /not Google Sheets tabs/);
 });
 
+test('Mia and bots are told to show folders through the app, never through open or xdg-open', async () => {
+  const mia = inference.appOwnedToolPolicy({ botWorker: false });
+  const bot = inference.appOwnedToolPolicy({ botWorker: true });
+  for (const policy of [mia, bot]) {
+    assert.ok(policy.includes(inference.MIAOS_FOLDER_OPEN_POLICY), 'one shared instruction for Mia and every bot');
+    assert.match(policy, /ghost-cli call ghost_folder_open --arguments '\{"instance_id":"miaos","path":/);
+  }
+  assert.match(inference.MIAOS_FOLDER_OPEN_POLICY, /never opened or run/);
+  assert.match(inference.MIAOS_FOLDER_OPEN_POLICY, /Never use open, open -R, explorer, xdg-open or osascript/);
+  // The shell openers stay blocked; their refusal points at the folder command.
+  const { SHELL_GUARD } = (await import('./hermes-bot-profile.js')).default;
+  for (const opener of ['open', 'osascript', 'xdg-open']) assert.match(SHELL_GUARD, new RegExp(`^${opener}\\(\\) \\{ miaos_block_external_browser`, 'm'));
+  assert.match(SHELL_GUARD, /ghost_folder_open/);
+  assert.match(fs.readFileSync(new URL('./miaos-hermes-bin/open', import.meta.url), 'utf8'), /ghost_folder_open/);
+  const windowsGuard = fs.readFileSync(new URL('./miaos-shell-guard.ps1', import.meta.url), 'utf8');
+  assert.match(windowsGuard, /^function explorer \{ miaos_block_external_browser \}$/m);
+  assert.match(windowsGuard, /ghost_folder_open/);
+  assert.match(fs.readFileSync(new URL('./miaos-ghost-cli.py', import.meta.url), 'utf8'), /"ghost_folder_open": "folder_open",/);
+});
+
+test('Mia and bots are told to open an app in the Mia browser by its name', async () => {
+  for (const policy of [inference.appOwnedToolPolicy({ botWorker: false }), inference.appOwnedToolPolicy({ botWorker: true })]) {
+    assert.ok(policy.includes(inference.MIAOS_APP_OPEN_POLICY), 'one shared instruction for Mia and every bot');
+    assert.equal(policy.split(inference.MIAOS_APP_OPEN_POLICY).length, 2, 'said once');
+    assert.match(policy, /ghost-cli call ghost_tab_open --arguments '\{"instance_id":"miaos","url":"app:name-of-the-app"\}'/);
+  }
+  assert.match(inference.MIAOS_APP_OPEN_POLICY, /the error lists the apps that are there/);
+});
+
 test('bot context keeps durable instructions while Hermes owns structured conversation context', () => {
   const prompt = inference.buildBotContext({
     name: 'News briefing',
@@ -478,7 +510,10 @@ test('bot context keeps durable instructions while Hermes owns structured conver
   assert.match(prompt, /Who the user is:\nYou are working for Luis, the authorized user interacting with this bot/);
   assert.match(prompt, /never infer a name from an email address/);
   assert.match(prompt, /Capabilities: answer in chat/);
-  assert.match(prompt, /Keep responses, reasoning, and tool use concise and tight/);
+  // Brevity is for the reply, never the investigation (the shared working method).
+  assert.doesNotMatch(prompt, /concise and tight/);
+  assert.match(prompt, /How you work:\n- Investigate until you have evidence/);
+  assert.match(prompt, /Check the data before the code/);
   assert.match(prompt, /“run it now”/);
   assert.match(prompt, /My news briefing \(daily at 09:00\)/);
   assert.match(prompt, /Task: Create today’s concise news briefing about architecture in Mexico\./);
@@ -512,7 +547,10 @@ test('scheduled bot prompt states bot, Mia, owner, scope, and exact automation t
   assert.match(prompt, /Mia is the user’s primary private AI assistant and the coordinator/);
   assert.match(prompt, /working for the authorized owner of this bot/);
   assert.match(prompt, /never infer a name from an email address/);
-  assert.match(prompt, /Keep responses, reasoning, and tool use concise and tight/);
+  // Brevity is for the reply, never the investigation (the shared working method).
+  assert.doesNotMatch(prompt, /concise and tight/);
+  assert.match(prompt, /How you work:\n- Investigate until you have evidence/);
+  assert.match(prompt, /Check the data before the code/);
   assert.match(prompt, /Automation:\nName: My news briefing\nSchedule: daily at 09:00/);
   assert.match(prompt, /Task:\nCreate today’s concise news briefing about architecture in Mexico\.$/);
 });
@@ -526,7 +564,7 @@ test('scheduled bot prompt runs saved steps one at a time, in order', () => {
     steps: ['Search the web for today’s AI news', '  Pick the 5 that matter most  ', '', 'Post the briefing here'],
   });
   assert.match(prompt, /Task:\nToday’s AI news\.\n\nSteps:\nDo these steps one at a time, in order\./);
-  assert.match(prompt, /If a step cannot be done, stop and say which step failed and why\.\n1\. Search the web for today’s AI news\n2\. Pick the 5 that matter most\n3\. Post the briefing here$/);
+  assert.match(prompt, /If a step cannot be done, say which step failed and why, and go on with the steps that do not depend on it\.\n1\. Search the web for today’s AI news\n2\. Pick the 5 that matter most\n3\. Post the briefing here$/);
   const stepsOnly = inference.buildScheduledBotPrompt(bot, { ...base, steps: ['Only step'] });
   assert.doesNotMatch(stepsOnly, /Task:/);
   assert.match(stepsOnly, /\n1\. Only step$/);
@@ -608,4 +646,11 @@ test('backend shutdown closes and releases its singleton Hermes gateway client',
     HermesGatewayClient.prototype.modelOptions = originalModelOptions;
     HermesGatewayClient.prototype.close = originalClose;
   }
+});
+
+test('Mia, bots and scheduled runs share one working method', () => {
+  const mia = inference.buildContext({ name: 'Mia' }, [], '', '', 'Sam', null);
+  const bot = inference.buildBotContext({ name: 'Helper', instructions: 'Help.' }, [], '', '', 'Sam', null);
+  const scheduled = inference.buildScheduledBotPrompt({ name: 'Helper' }, { name: 'Daily check', prompt: 'Check the disk.', enabled: true, frequency: 'daily' });
+  for (const prompt of [mia, bot, scheduled]) assert.ok(prompt.includes(inference.WORKING_METHOD));
 });

@@ -91,16 +91,34 @@ function hubFileRoute(method, route) {
 // One shared bot version at every limit, and the five the version list returns.
 const HUB_BOT_VERSIONS = /\/channels\/[a-f0-9]{32}\/bots\/[a-f0-9]{32}\/versions$/;
 const HUB_BOT_DEFINITION = /\/channels\/[a-f0-9]{32}\/bots\/[a-f0-9]{32}\/definition$/;
-const BOT_DEFINITION_BYTES = 2 * 1024 * 1024;
+const HUB_BOT_CLAIM = /\/channels\/[a-f0-9]{32}\/bot-dispatches\/[a-f0-9]{32}\/claim$/;
+const HUB_MARKET_LIST = new RegExp(FILE_BASE + '/market/bots$');
+const HUB_MARKET_DETAIL = new RegExp(FILE_BASE + '/market/bots/' + FILE_ID + '(?:/versions/' + APP_VERSION + ')?$');
+const HUB_MARKET_WRITE = new RegExp(FILE_BASE + '/market/bots(?:/' + FILE_ID + '/versions)?$');
+const BOT_DEFINITION_BYTES = 72 * 1024 * 1024;
+// Remote link (a paired phone reaching this computer): sealed frames up to the
+// Hub's own 1 MiB a call each way, and the read for new frames is held open.
+const HUB_REMOTE = /^\/v1\/remote\/hosts\/[a-f0-9]{32}\/(poll|send)$/;
 function hubRouteLimits(method, route) {
   const file = hubFileRoute(method, route);
+  const remote = method === 'POST' && HUB_REMOTE.exec(route);
+  if (remote) return { request: 1024 * 1024, response: 2 * 1024 * 1024, timeout: remote[1] === 'poll' ? 30000 : 15000 };
+  const largeDefinition = (method === 'POST' && (HUB_BOT_VERSIONS.test(route) || HUB_MARKET_WRITE.test(route)))
+    || (method === 'GET' && (HUB_BOT_VERSIONS.test(route) || HUB_BOT_DEFINITION.test(route) || HUB_MARKET_DETAIL.test(route) || HUB_MARKET_LIST.test(route)))
+    || (method === 'POST' && HUB_BOT_CLAIM.test(route));
   return {
     // Finishing a 500 MB upload lists up to 63 parts (an ETag and a hash each).
-    request: method === 'PUT' && /^\/v1\/teams\/[a-f0-9]{32}\/team\/logo$/.test(route) ? 45000 : method === 'POST' && HUB_UPLOAD.test(route) ? 12 * 1024 * 1024 : method === 'POST' && HUB_MESSAGE.test(route) ? 40000
-      : file === 'complete' ? 32768 : method === 'POST' && HUB_WORKFLOW_WRITE.test(route) ? 16384 : method === 'POST' && HUB_BOT_VERSIONS.test(route) ? BOT_DEFINITION_BYTES : 8192,
-    response: method === 'GET' && HUB_DOWNLOAD.test(route) ? 12 * 1024 * 1024 : HUB_WORKFLOW_ROUTE.test(route) ? 4194304 : method === 'GET' && HUB_ADMIN_LIST.test(route) ? 2097152 : method === 'GET' && HUB_BOT_VERSIONS.test(route) ? 5 * BOT_DEFINITION_BYTES + 65536 : method === 'GET' && HUB_BOT_DEFINITION.test(route) ? BOT_DEFINITION_BYTES + 65536 : 131072,
+    // A channel picture is up to 64 KB, sent as base64 JSON.
+    request: method === 'PUT' && /^\/v1\/teams\/[a-f0-9]{32}\/team\/logo$/.test(route) ? 45000
+      : method === 'PUT' && /^\/v1\/teams\/[a-f0-9]{32}\/channels\/[a-f0-9]{32}\/picture$/.test(route) ? 90000 : method === 'POST' && HUB_UPLOAD.test(route) ? 12 * 1024 * 1024 : method === 'POST' && HUB_MESSAGE.test(route) ? 40000
+      : file === 'complete' ? 32768 : method === 'POST' && HUB_WORKFLOW_WRITE.test(route) ? 16384 : method === 'POST' && (HUB_BOT_VERSIONS.test(route) || HUB_MARKET_WRITE.test(route)) ? BOT_DEFINITION_BYTES : 8192,
+    response: method === 'GET' && HUB_DOWNLOAD.test(route) ? 12 * 1024 * 1024 : HUB_WORKFLOW_ROUTE.test(route) ? 4194304 : method === 'GET' && HUB_ADMIN_LIST.test(route) ? 2097152
+      : method === 'GET' && HUB_BOT_VERSIONS.test(route) ? 5 * BOT_DEFINITION_BYTES + 65536
+      : method === 'GET' && HUB_MARKET_LIST.test(route) ? 16 * 1024 * 1024
+      : method === 'GET' && HUB_MARKET_DETAIL.test(route) ? BOT_DEFINITION_BYTES + 512 * 1024
+      : (method === 'GET' && HUB_BOT_DEFINITION.test(route)) || (method === 'POST' && HUB_BOT_CLAIM.test(route)) ? BOT_DEFINITION_BYTES + 65536 : 131072,
     // The Hub joins S3's multipart parts while it completes, which can take a while.
-    timeout: method === 'GET' && HUB_FEED.test(route) ? 30000 : HUB_UPLOAD.test(route) || HUB_DOWNLOAD.test(route) || file === 'complete' ? 30000 : 15000,
+    timeout: largeDefinition ? 60000 : method === 'GET' && HUB_FEED.test(route) ? 30000 : HUB_UPLOAD.test(route) || HUB_DOWNLOAD.test(route) || file === 'complete' ? 30000 : 15000,
   };
 }
 // Decision (review item 18): unlike /api/hub-bots, this proxy does not require
@@ -108,27 +126,48 @@ function hubRouteLimits(method, route) {
 // boundary (Host/Origin), forwards only to the configured Hub, and every call
 // needs a real production Clerk token the Hub verifies, so a caller gains no
 // access it lacks without the proxy. Revisit if a security review flags it.
-function createHubClient({ dataDirectory, fetcher = fetch }) {
+// Channel edits (rename, description, picture) leave one line in the server
+// log with what was sent and how it ended, so a save that seems to do nothing
+// can be traced. Only the method, part, size and result are written: no
+// token, no picture, no Hub address.
+const HUB_CHANNEL_EDIT = /^\/v1\/teams\/[a-f0-9]{32}\/channels\/([a-f0-9]{32})(\/picture)?$/;
+function channelEditNote(method, route, logger) {
+  // Reading the picture back is logged too: the sidebar shows # when it fails.
+  const edit = typeof route === 'string' && HUB_CHANNEL_EDIT.exec(route);
+  if (!edit || (method === 'GET' && !edit[2])) return null;
+  const part = edit[2] ? 'picture' : 'details';
+  return (code, data, detail, bytes) => {
+    const sent = bytes ? ` (${Math.ceil(bytes / 1024)} KB sent)` : '';
+    // Hub error fields and transport details can contain credentials or
+    // private data. The status code is enough to diagnose this edit path.
+    logger.log(`hub channel edit: ${method} ${part} channel ${edit[1].slice(0, 8)}${sent} -> ${code}`);
+  };
+}
+function createHubClient({ dataDirectory, fetcher = fetch, logger = console }) {
   return async (req, res) => {
     const route = req.url;
+    const note = channelEditNote(req.method, route, logger);
+    let sentBytes = 0;
+    const reply = (code, data, detail) => { if (note) note(code, data, detail, sentBytes); return res.status(code).json(data); };
     // PUT pins a channel and PATCH renames it; nothing else is forwarded.
     if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) || typeof route !== 'string'
       || !(/^\/v1\/[A-Za-z0-9_/%.-]+$/.test(route) || (req.method === 'GET' && (HUB_AUDIT.test(route) || HUB_WORKFLOW_QUERY.test(route)))) || route.length > 2048 || route.includes('..') || /%2f|%5c/i.test(route)) {
-      return res.status(404).json({ error: 'not_found' });
+      return reply(404, { error: 'not_found' });
     }
-    if (HUB_FILE_AREA.test(route) && !hubFileRoute(req.method, route)) return res.status(404).json({ error: 'not_found' });
-    if (HUB_APP_AREA.test(route) && !hubAppRoute(req.method, route)) return res.status(404).json({ error: 'not_found' });
-    if (HUB_ADMIN_AREA.test(route) && !hubAdminRoute(req.method, route)) return res.status(404).json({ error: 'not_found' });
+    if (HUB_FILE_AREA.test(route) && !hubFileRoute(req.method, route)) return reply(404, { error: 'not_found' });
+    if (HUB_APP_AREA.test(route) && !hubAppRoute(req.method, route)) return reply(404, { error: 'not_found' });
+    if (HUB_ADMIN_AREA.test(route) && !hubAdminRoute(req.method, route)) return reply(404, { error: 'not_found' });
     const authorization = req.headers.authorization;
     if (typeof authorization !== 'string' || !/^Bearer [A-Za-z0-9_.-]+$/.test(authorization) || authorization.length > 16384) {
-      return res.status(401).json({ error: 'sign_in_required' });
+      return reply(401, { error: 'sign_in_required' });
     }
     try {
       const origin = hubEndpoint(dataDirectory);
-      if (!origin) return res.status(503).json({ error: 'hub_not_configured' });
+      if (!origin) return reply(503, { error: 'hub_not_configured' });
       const limits = hubRouteLimits(req.method, route);
       const body = req.method === 'GET' ? undefined : JSON.stringify(req.body || {});
-      if (body && Buffer.byteLength(body) > limits.request) return res.status(413).json({ error: 'body_too_large' });
+      sentBytes = body ? Buffer.byteLength(body) : 0;
+      if (body && sentBytes > limits.request) return reply(413, { error: 'body_too_large' });
       const response = await fetcher(origin + route, { method: req.method, redirect: 'error',
         headers: { authorization, 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(limits.timeout) });
       let length = 0; const chunks = [];
@@ -136,8 +175,8 @@ function createHubClient({ dataDirectory, fetcher = fetch }) {
         length += chunk.length; if (length > limits.response) throw new Error('Response exceeds limit'); chunks.push(Buffer.from(chunk));
       }
       const result = JSON.parse(Buffer.concat(chunks));
-      return res.status(response.status).json(result);
-    } catch { return res.status(503).json({ error: 'hub_unavailable' }); }
+      return reply(response.status, result);
+    } catch (error) { return reply(503, { error: 'hub_unavailable' }, error && error.message); }
   };
 }
 module.exports = { createHubClient, hubEndpoint, hubRouteLimits, hubFileRoute, hubAppRoute, hubAdminRoute };

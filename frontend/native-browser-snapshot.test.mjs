@@ -196,3 +196,91 @@ test('the follow list opens once its page still is ready, and closing it mid-cap
   assert.equal(h.c.followMenu.hidden, true);
   assert.equal(h.snapshot.hidden, true);
 });
+
+// The page's layout as it reaches the desktop shell, with one dialog open or not.
+function layoutHarness() {
+  const layoutSource = source.slice(source.indexOf('  function layout() {'), source.indexOf('  function render(next) {'));
+  const sent = [], box = () => ({ x: 0, y: 0, width: 700, height: 600 });
+  const c = {
+    JSON, scheduled: false, lastLayout: '', dialog: null, staged: null, onTop: null,
+    requestAnimationFrame: fn => fn(),
+    open: true, overlay: { hidden: false }, screen: { getBoundingClientRect: box },
+    pip: { hidden: true }, pipView: { getBoundingClientRect: box },
+    downloadsOpen: false, suggestCovered: false, tabsListOpen: false, followMenuOpen: false, callMenuCovered: false, tipsCovered: false,
+    bridge: { command(payload) { sent.push(payload); return Promise.resolve(); } },
+  };
+  // The open layer is found only when the page asks for one of its kind.
+  const matches = (selector, className) => selector.split(',').some(part =>
+    part.trim().split('.').filter(Boolean).every(name => className.split(' ').includes(name)));
+  c.document = { body: { classList: { contains: () => false } },
+    elementFromPoint: () => c.onTop,
+    querySelector: selector => c.dialog && matches(selector, c.dialog.className) ? c.dialog : null };
+  vm.createContext(c);
+  vm.runInContext(layoutSource, c);
+  return { c, sent };
+}
+
+test('a dialog over the page hides the live view without pausing what it plays', () => {
+  const h = layoutHarness();
+  h.c.layout();
+  assert.equal(h.sent.at(-1).visible, true);
+  h.c.dialog = { className: 'app-prompt-overlay open' };
+  h.c.layout();
+  assert.equal(h.sent.at(-1).visible, false);
+  assert.equal(h.sent.at(-1).panelOpen, true);
+  assert.equal(h.sent.at(-1).menu, true, 'a dialog covers the page only for a while, like a menu');
+  h.c.dialog = null;
+  h.c.layout();
+  assert.equal(h.sent.at(-1).visible, true);
+  assert.equal(h.sent.at(-1).menu, undefined);
+});
+
+test('a layer the page was never told about, like the Flow intro, hides the live view and gives it back', () => {
+  const h = layoutHarness();
+  h.c.overlay.contains = h.c.pip.contains = node => node === 'own';
+  h.c.onTop = 'own';
+  h.c.layout();
+  assert.equal(h.sent.at(-1).visible, true);
+  h.c.onTop = 'intro';
+  h.c.layout();
+  assert.equal(h.sent.at(-1).visible, false);
+  assert.equal(h.sent.at(-1).panelOpen, true);
+  assert.equal(h.sent.at(-1).menu, true, 'what plays in the page is not paused');
+  const count = h.sent.length;
+  h.c.layout();
+  assert.equal(h.sent.length, count, 'nothing is sent again while nothing changed');
+  h.c.onTop = 'own';
+  h.c.layout();
+  assert.equal(h.sent.at(-1).visible, true);
+  assert.equal(h.sent.at(-1).menu, undefined);
+  h.c.pip.hidden = false;
+  h.c.layout();
+  assert.equal(h.sent.at(-1).dockVisible, true);
+  h.c.onTop = 'intro';
+  h.c.layout();
+  assert.equal(h.sent.at(-1).dockVisible, false, 'the tab docked below the chat steps aside too');
+});
+
+test('an open drawer over the page hides the live view the same way, and it comes back on close', () => {
+  const h = layoutHarness();
+  h.c.layout();
+  assert.equal(h.sent.at(-1).visible, true);
+  for (const className of ['drawer-overlay styled-scrim open', 'drawer-overlay conversation-drawer-overlay open', 'styled-scrim open bot-market-scrim']) {
+    h.c.dialog = { className };
+    h.c.layout();
+    assert.equal(h.sent.at(-1).visible, false, className + ' covers the whole window');
+    assert.equal(h.sent.at(-1).panelOpen, true);
+    assert.equal(h.sent.at(-1).menu, true, 'a drawer covers the page only for a while');
+    h.c.dialog = null;
+    h.c.layout();
+    assert.equal(h.sent.at(-1).visible, true);
+    assert.equal(h.sent.at(-1).menu, undefined);
+  }
+  h.c.dialog = { className: 'drawer-overlay styled-scrim' };
+  h.c.layout();
+  assert.equal(h.sent.at(-1).visible, true, 'a closed drawer leaves the page showing');
+});
+
+test('a drawer opening or closing by a class lays the live page out again', () => {
+  assert.match(source, /matches\('\.drawer-overlay, \.styled-scrim'\)[^\n]*layout\(\);\s*\}\)\.observe\(document\.body, \{ subtree: true, attributes: true, attributeFilter: \['class'\] \}\)/);
+});

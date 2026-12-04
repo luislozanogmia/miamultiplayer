@@ -6,7 +6,36 @@ const path=require('node:path');
 const moduleSource=fs.readFileSync(path.join(__dirname,'../hub-chat.js'),'utf8');
 const source=fs.readFileSync(path.join(__dirname,'../app.js'),'utf8');
 function transport(extra={}){const root={crypto:require('node:crypto').webcrypto,...extra};const context={window:root,TextEncoder};vm.runInNewContext(moduleSource,context);return root.MiaHubChat;}
-function appFunction(name,env){if(env.hubWorkspace&&!('inHubRoom' in env))env.inHubRoom=()=>env.hubWorkspace();const start=source.indexOf('  function '+name+'(');assert.ok(start>=0,name);const first=source.slice(start,source.indexOf('\n',start));const end=/}\s*$/.test(first)?start+first.length:source.indexOf('\n  }\n',start)+4;assert.ok(end>start,name);vm.runInNewContext(source.slice(start,end),env);return env[name];}
+// Helpers a function calls, loaded with it unless the test supplies its own.
+const NEEDS={refreshHubBotState:['hubChannelBots'],applyHubRows:['settleHubMarketReplies'],deliverHubMessage:['hubMentionedMarketBot'],loadCompanyBots:['updateMarketBotCopies']};
+function appFunction(name,env){if(env.hubWorkspace&&!('inHubRoom' in env))env.inHubRoom=()=>env.hubWorkspace();const start=source.indexOf('  function '+name+'(');assert.ok(start>=0,name);const first=source.slice(start,source.indexOf('\n',start));const end=/}\s*$/.test(first)?start+first.length:source.indexOf('\n  }\n',start)+4;assert.ok(end>start,name);vm.runInNewContext(source.slice(start,end),env);for(const need of NEEDS[name]||[])if(!(need in env))appFunction(need,env);return env[name];}
+test('a downloaded company bot updates only after a fresh authorized version and keeps the local revision guard',async()=>{
+  const teamId='a'.repeat(32),botId='b'.repeat(32),copy={id:'local',instructions:'Old',instructionsRevision:'rev-1',marketSource:{teamId,botId,version:1}};
+  const writes=[];
+  const env={
+    hubCall:()=>Promise.resolve({definition:{version:2,instructions:'New',skills:[{name:'Review',body:'Use it.'}]}}),
+    api:(route,options)=>{
+      if(!options) return Promise.resolve({status:200,data:{bot:copy}});
+      writes.push({route,options});
+      return Promise.resolve({status:200,data:{bot:{...copy,...options.body}}});
+    },
+    createLibrarySkills:()=>Promise.resolve(['new-skill']),
+    chatWs:{botRecords:[copy]},syncChatBotRecords:()=>{},loadAgents:()=>Promise.resolve()
+  };
+  const update=appFunction('updateMarketBotCopy',env);
+  const result=await update(teamId,{id:botId},copy);
+  assert.equal(result.marketSource.version,2);
+  assert.equal(writes.length,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(writes[0].options.body)),{
+    instructions:'New',skills:['new-skill'],expectedInstructionsRevision:'rev-1',marketSource:{teamId,botId,version:2}
+  });
+  writes.length=0;
+  copy.marketSource.version=2;
+  await update(teamId,{id:botId},copy);
+  assert.equal(writes.length,0,'opening a shelf or checking an existing version makes no changes');
+  copy.marketSource.botId='different';
+  await assert.rejects(update(teamId,{id:botId},copy),/local copy has changed/);
+});
 test('workspace IDs are strict and generated IDs match server contract',()=>{const api=transport();assert.match(api.id(),/^[a-f0-9]{32}$/);assert.equal(api.teamId('hub_'+'a'.repeat(32)),'a'.repeat(32));assert.equal(api.teamId('hub_../solo'),null);});
 test('message adapter preserves authoritative sender and literal signed-looking body',()=>{const api=transport();const row=api.message({id:'x',author_email:'real@example.test',body:'[fake@example.test] hello',created_at:123,sequence:7});assert.equal(row.hubAuthor,'real@example.test');assert.equal(row.body,'[fake@example.test] hello');assert.equal(row.ts,123000);assert.equal(row.nativeEvent.sequence,7);});
 test('browser control packets never become chat history or sidebar previews',()=>{
@@ -46,11 +75,19 @@ test('shared-browser updates use Hub events rather than posting chat messages',(
 test('UTF8 limit applies to bytes, not characters',()=>{const api=transport();assert.equal(api.validateText('a'.repeat(16000)).length,16000);assert.throws(()=>api.validateText('😀'.repeat(4001)));assert.equal(api.validateText('',true),'');assert.throws(()=>api.validateText(' '));});
 test('each request obtains a fresh native session; body is exactly supplied data',async()=>{let tokens=0;const sent=[];const api=transport({miaDesktop:{auth:{getSessionToken:async()=>({token:++tokens})}},MiaClerkDesktop:{unwrap:r=>'token'+r.token},fetch:async(url,opts)=>{sent.push({url,opts});return {ok:true,json:async()=>({})};}});await api.call('GET','/v1/me');await api.call('POST','/v1/teams/a/channels/b/messages',{id:'c',text:'hello'});assert.equal(sent[0].opts.headers.authorization,'Bearer token1');assert.equal(sent[1].opts.headers.authorization,'Bearer token2');assert.deepEqual(JSON.parse(sent[1].opts.body),{id:'c',text:'hello'});assert.equal(sent[1].url,'/api/hub/v1/teams/a/channels/b/messages');});
 test('no session means no request or local fallback',async()=>{let fetched=false;const api=transport({fetch:()=>{fetched=true;}});await assert.rejects(api.call('GET','/v1/me'),/Sign in/);assert.equal(fetched,false);});
-test('Hub channels cannot start local conversation/socket or typing transports',async()=>{for(const name of ['connectNativeChatSocket','connectNativeWatchSocket','pollLiveState']){const env={hubWorkspace:()=>true};const fn=appFunction(name,env);await fn();}});
+test('Hub channels cannot start a local chat socket; a company polls only its own automation runs',async()=>{
+  await appFunction('connectNativeChatSocket',{hubWorkspace:()=>true})('room-1');
+  // Your bots' chats and automations stay live in a company, as in Solo.
+  assert.equal(appFunction('localChatsLive',{hubWorkspace:()=>true,chatWs:{native:false}})(),true);
+  const calls=[];
+  appFunction('pollLiveState',{hubWorkspace:()=>true,loadActiveAutomationRuns:()=>calls.push('runs'),refreshAutomationRunCards:()=>calls.push('cards'),api:()=>{calls.push('state');return Promise.resolve({});}})();
+  assert.deepEqual(calls,['runs','cards'],'the company\'s channels and people come from the Hub, not local state');
+});
 test('a team loads only its own bot chats, from Solo storage on this computer',async()=>{
   const key=appFunction('localChatWorkspaceKey',{hubWorkspace:()=>true,activeWorkspaceKey:'hub_a'});
   assert.equal(key(),'solo');
-  const inView=appFunction('nativeConversationInView',{hubWorkspace:()=>true,activeWorkspaceKey:'hub_a'});
+  const miaEnv={hubWorkspace:()=>true,activeWorkspaceKey:'hub_a'};appFunction('isNativeMiaConversation',miaEnv);
+  const inView=appFunction('nativeConversationInView',miaEnv);
   assert.equal(inView({type:'bot',metadata:{teamWorkspace:'hub_a'}}),true);
   assert.equal(inView({type:'bot',metadata:{teamWorkspace:'hub_b'}}),false);
   assert.equal(inView({type:'bot',metadata:{}}),false);
@@ -112,8 +149,8 @@ test('mention typing respects roster throttle and cannot trigger execution polli
   env.refreshHubBotState=appFunction('refreshHubBotState',env);
   const load=appFunction('loadMentionRoster',env);
   for(let n=0;n<20;n++)await load('channel');
-  // Channel bots, channel members and the whole team, once.
-  assert.equal(reads,3);assert.equal(executes,0);
+  // Channel bots (the two lists), channel members and the whole team, once.
+  assert.equal(reads,4);assert.equal(executes,0);
 });
 
 test('revoked roster response cannot repopulate bot identities',async()=>{
@@ -143,18 +180,18 @@ test('unshared Hub bot selection requires sharing confirmation instead of insert
 
 test('sharing a bot always gives the team its own copy, with no linked choice',async()=>{
  const shared=[];
- const env={Promise,Number,Object,chatWs:{configured:true,activeRoomId:'room',navigationGeneration:1},chatMention:{confirmEntry:{kind:'agent',id:'local',label:'Helper'}},activeWorkspaceKey:'hub_a',hubWorkspace:()=>true,renderMentionPopover:()=>{},shareBotToHubChannel:async(...args)=>{shared.push(args);return false;},refreshHubBotState:async()=>{},insertMentionText:()=>{},closeMentionPopover:()=>{},cancelMentionConfirm:()=>{},showBenchToast:()=>{},hubBotJoinedMessage:()=>''};
+ const env={Promise,Number,Object,chatWs:{configured:true,activeRoomId:'room',navigationGeneration:1},chatMention:{confirmEntry:{kind:'agent',id:'local',label:'Helper'}},activeWorkspaceKey:'hub_a',hubWorkspace:()=>true,renderMentionPopover:()=>{},shareBotToHubChannel:async(...args)=>{shared.push(args);return true;},refreshHubBotState:async()=>{},insertMentionText:()=>{},closeMentionPopover:()=>{},cancelMentionConfirm:()=>{},showBenchToast:()=>{},hubBotJoinedMessage:()=>''};
  appFunction('confirmMentionAdd',env)();await new Promise(r=>setImmediate(r));
- assert.deepEqual(shared,[['a','room','local']]);
+ assert.deepEqual(shared,[['a','room','local',null]]);
  const notice=appFunction('hubShareNotice',{})('Coder','Company A');
- assert.match(notice,/Company A gets|with Company A\?/);assert.match(notice,/no longer linked to your Solo Coder/);assert.match(notice,/Skills, automations and memories stay with you/);
+ assert.match(notice,/bringing Coder to Company A/);assert.match(notice,/sees its instructions and skills/);assert.match(notice,/Automations and memories stay with you/);
 });
 
 test('shared roster refreshes on the next four-second poll after another participant adds a bot',async()=>{
   const state={hubBotsAt:Date.now()-4001};let requests=0;
-  const env={Promise,Date,Number,window:{MiaHubChat:{localCall:async()=>({bots:[]})}},hubWorkspace:()=>true,activeWorkspaceKey:'hub_a',chatWs:{configured:true,activeRoomId:'channel',navigationGeneration:1},chatRoomState:()=>state,hubPath:()=>'/team',hubCall:async(method,path)=>{requests++;return path.endsWith('/bots')?{bots:[{id:'one',name:'One'},{id:'two',name:'Two'}]}:{members:[]};},chatMention:{open:false},hubChat:{},chatInfo:{},hubMentionHumans:appFunction('hubMentionHumans',{mergeUserProfile:()=>{}}),renderChatHeaderBar:()=>{},renderChatThread:()=>{},renderMentionPopover:()=>{}};
+  const env={Promise,Date,Number,window:{MiaHubChat:{localCall:async()=>({bots:[]})}},hubWorkspace:()=>true,activeWorkspaceKey:'hub_a',chatWs:{configured:true,activeRoomId:'channel',navigationGeneration:1},chatRoomState:()=>state,hubPath:()=>'/team',hubCall:async(method,path)=>{requests++;return path.endsWith('/bots')?{bots:[{id:'one',name:'One',published:1},{id:'two',name:'Two',published:1}]}:{members:[]};},chatMention:{open:false},hubChat:{},chatInfo:{},hubMentionHumans:appFunction('hubMentionHumans',{mergeUserProfile:()=>{}}),renderChatHeaderBar:()=>{},renderChatThread:()=>{},renderMentionPopover:()=>{}};
   await appFunction('refreshHubBotState',env)('channel',false);
-  assert.equal(requests,3);assert.equal(state.hubBots.length,2);
+  assert.equal(requests,4);assert.equal(state.hubBots.length,2);
 });
 test('server system notices render as inert system rows',()=>{
   const row=transport().message({id:'joined',sequence:9,author_type:'system',author_id:'system:bot-joined',author_email:'',body:'Helper joined the chat.',created_at:100});
@@ -165,7 +202,7 @@ test('frequent roster refresh reuses the membership directory to preserve reques
  const state={hubBotsAt:Date.now()-4001,hubDirectoryAt:Date.now(),hubMembers:[{email:'member@example.test'}],hubAvailableBots:[]};const paths=[];
  const env={Promise,Date,Number,window:{MiaHubChat:{localCall:async()=>{throw Error('directory must be cached');}}},hubWorkspace:()=>true,activeWorkspaceKey:'hub_a',chatWs:{configured:true,activeRoomId:'channel',navigationGeneration:1},chatRoomState:()=>state,hubPath:()=>'/team',hubCall:async(method,path)=>{paths.push(path);return {bots:[{id:'two',name:'Two'}]};},chatMention:{open:false},hubChat:{},chatInfo:{},hubMentionHumans:appFunction('hubMentionHumans',{mergeUserProfile:()=>{}}),renderChatHeaderBar:()=>{},renderChatThread:()=>{},renderMentionPopover:()=>{}};
  await appFunction('refreshHubBotState',env)('channel',false);
- assert.deepEqual(paths,['/team/channels/channel/bots']);assert.equal(state.mentionRoster.humans[0].email,'member@example.test');
+ assert.deepEqual(paths,['/team/channels/channel/bots','/team/channels/channel/market-bots']);assert.equal(state.mentionRoster.humans[0].email,'member@example.test');
 });
 
 // The header only counts live bots; its chip opens People and bots, the one
@@ -190,21 +227,6 @@ test('history skips pages holding only hidden shared-session messages',async()=>
  assert.deepEqual(asked,[30,20,10]);assert.equal(state.messages.length,1);assert.equal(state.historyCursor,5);assert.equal(state.historyLoading,false);
 });
 
-test('administrator approval button is visible without expanding instruction details',async()=>{
- class Element{constructor(tag){this.tag=tag;this.children=[];this.style={};this.isConnected=true;}append(n){this.children.push(n);n.parent=this;}setAttribute(){}replaceChildren(){this.children=[];}showModal(){}remove(){this.isConnected=false;}close(){}}
- const document={querySelector:()=>null,createElement:tag=>new Element(tag),body:new Element('body')};
- const window={MiaHubChat:{localCall:async()=>({pending:[]}),call:async(method,path)=>{
-   if(path.endsWith('/bots'))return {bots:[{id:'bot',name:'Pod'}]};
-   if(path.endsWith('/definition'))return {mode:'linked',definition:null,isAdmin:true};
-   if(path.endsWith('/versions'))return {versions:[{version:1,instructions:'Shared instruction'}]};
-   return {members:[]};
- }}};
- vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../hub-bot-manager.js'),'utf8'),{window,document});
- await window.MiaHubBots.open({teamId:'team',channelId:'channel',refresh:async()=>{}});
- const all=[];function visit(n){all.push(n);n.children.forEach(visit);}visit(document.body);
- const button=all.find(n=>n.tag==='button' && n.textContent==='Approve version 1');
- assert.ok(button);assert.equal(button.parent.tag,'section');
-});
 
 // Shared environment for the live-feed client functions.
 function hubEnv(overrides={}){
@@ -214,8 +236,8 @@ function hubEnv(overrides={}){
     chatWs:{configured:true,activeRoomId:'room',navigationGeneration:1,byRoom},
     chatRoomState:id=>byRoom[id]||(byRoom[id]={messages:[]}),hubPath:()=>'/team',appInForeground:()=>true,
     renderChatSidebar:()=>{},renderChatThread:()=>{},renderDeptAgentSelector:()=>{},renderChatHeaderBar:()=>{},refreshChatMain:()=>{},
-    showBenchToast:()=>{},showDesktopNotification:()=>{},notifyDesktopChatMessage:()=>{},pollHubBots:()=>{},refreshHubBotState:()=>{},refreshHubChannels:()=>Promise.resolve(),
-    startChatThinking:()=>{},stopChatThinking:()=>{},hubCall:async()=>({messages:[],hasMore:false}),hubRememberPeople:()=>{},hubMember:()=>null,mergeUserProfile:()=>{},loadHubTeams:()=>Promise.resolve(),...overrides};
+    showBenchToast:()=>{},showDesktopNotification:()=>{},notifyDesktopChatMessage:()=>{},aiModeHubReport:()=>{},pollHubBots:()=>{},refreshHubBotState:()=>{},refreshHubChannels:()=>Promise.resolve(),
+    startChatThinking:()=>{},stopChatThinking:()=>{},renderComposerTaskControl:()=>{},hubCall:async()=>({messages:[],hasMore:false}),hubRememberPeople:()=>{},hubMember:()=>null,mergeUserProfile:()=>{},loadHubTeams:()=>Promise.resolve(),...overrides};
   for(const name of ['hubChannel','hubSequence','hubOwnMessage','hubLatestSequence','applyHubRows','markHubRead','loadHubRoom','loadOlderHubMessages','sendHubMessage','deliverHubMessage','hubMessageDeletable','deleteHubMessage','applyHubEvents','trackHubDispatch','hubRoomThinking','hubUnreachable','hubFeedback','stopHubFeed'])
     if(!(name in overrides))env[name]=appFunction(name,env);
   return env;
@@ -297,11 +319,12 @@ test('messages from others raise unread on closed channels and mark the open cha
   assert.equal(env.hubChannel('side').unread,0);
 });
 test('a pending bot request from this member starts on this computer right away',()=>{
-  let polls=0;const env=hubEnv({pollHubBots:()=>polls++});
+  let polls=0,stopButtons=0;const env=hubEnv({pollHubBots:()=>polls++,renderComposerTaskControl:()=>stopButtons++});
   env.applyHubEvents([{kind:'dispatch',channel_id:'room',dispatch:{id:'d1',state:'pending',executor_id:'user_other',requester_id:'user_other'}}]);
   assert.equal(polls,0);
   env.applyHubEvents([{kind:'dispatch',channel_id:'room',dispatch:{id:'d2',state:'pending',executor_id:'user_self',requester_id:'user_self'}}]);
   assert.equal(polls,1);
+  assert.ok(stopButtons>0,'a reply starting in the open channel shows Stop');
 });
 test('only the author or an admin can delete; deleted messages stay as a marker',async()=>{
   const env=hubEnv({hubCall:async()=>({})});
@@ -359,13 +382,13 @@ test('an offline send says it is offline instead of a sign-in or keyring message
   const local=env.chatRoomState('room').messages[0];
   assert.equal(local.sendFailed,true);assert.equal(local.sendError,'Not delivered. You are offline.');
 });
-test('team channels offer Attach, Google Drive and the model menu, and keep dictation hidden',()=>{
+test('team channels offer Attach, Google Drive, the model menu and dictation, as in Solo',()=>{
   const nodes={};['#ccPlusBtn','#ccDriveBtn','#ccModelBtn','#ccMicBtn','#ccInput'].forEach(s=>{nodes[s]={style:{display:'none'},disabled:true};});
   let open={kind:'channel',name:'general'};
   const env={hubWorkspace:()=>true,chatWs:{activeRoomId:'room'},el:s=>nodes[s],setComposerBoundState:()=>{},setComposerBlocked:()=>{},hubDmWithFormerMember:()=>false,hubChannel:()=>open,hubChannelTitle:()=>'ana',hubPrivateConversation:c=>!!c&&(c.kind==='dm'||c.kind==='group'),};
   appFunction('renderDeptAgentSelector',env)();
   assert.equal(nodes['#ccPlusBtn'].style.display,'');assert.equal(nodes['#ccModelBtn'].style.display,'');
-  assert.equal(nodes['#ccDriveBtn'].style.display,'');assert.equal(nodes['#ccDriveBtn'].disabled,false);assert.equal(nodes['#ccMicBtn'].style.display,'none');
+  assert.equal(nodes['#ccDriveBtn'].style.display,'');assert.equal(nodes['#ccDriveBtn'].disabled,false);assert.equal(nodes['#ccMicBtn'].style.display,'');
   assert.equal(nodes['#ccInput'].placeholder,'Message this shared channel');
   open={kind:'dm'};env.renderDeptAgentSelector();assert.equal(nodes['#ccInput'].placeholder,'Message ana');
 });
@@ -403,10 +426,15 @@ test('a shared channel alert names the sender and channel, not "replied"',()=>{
   assert.deepEqual(shown.map(s=>[s.title,s.body]),[['ana in #general','hello team'],['Helper in #general','New message'],['ana in #general','Sent an image'],
     ['ana in #general','see this'],['ana in #general','Shared a Google Drive file']]);
 });
-test('Edit says the edited text is sent as a new message',()=>{
+test('Edit and resend deletes the original, then sends the edited text',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../index.html'),'utf8');
   assert.match(html,/id="chatCtxEdit">&#9998; Edit and resend</);
-  assert.match(source,/appPrompt\(original, \{title: 'Edit and resend', message: 'Your edited text is sent as a new message\. The original stays\.', submitLabel: 'Send'\}\)/);
+  assert.match(source,/appPrompt\(original, \{title: 'Edit and resend', message: 'Your edited text replaces this message\.', submitLabel: 'Send'\}\)/);
+  // From a bot's reply it is the request that goes, never the reply.
+  assert.match(source,/var originalId = asked && asked\.hubReplyTo \? asked\.hubReplyTo : eventId;[\s\S]{0,160}?Promise\.resolve\(removeChatMessage\(roomId, originalId\)\)\.then\(function\(\)\{\n\s+if\(chatWs\.activeRoomId === roomId\) sendActiveRoomMessage\(result\.text\.trim\(\)\);/);
+  // Delete and Edit share one deletion path, for company channels and Solo.
+  assert.match(source,/function removeChatMessage\(roomId, eventId\)\{\n\s+if\(inHubRoom\(roomId\)\) return deleteHubMessage\(roomId, eventId\);/);
+  assert.match(source,/appConfirm\('Delete this message\?'\)\.then\(function\(ok\)\{\n\s+if\(ok\) removeChatMessage\(roomId, eventId\);/);
 });
 test('a shared channel shows placeholder bars, not "No messages yet", before its history arrives',()=>{
   // The placeholder comes first; a company bot chat's intro, then the empty state, only once history is in.
@@ -442,7 +470,7 @@ test('the team People and bots panel shows the channel, not Solo, data',()=>{
   const render=role=>{
     const pane={innerHTML:'',attrs:{},classList:{add(){},remove(){}},setAttribute(k,v){this.attrs[k]=v;}};
     const state={hubMembers:[{clerk_user_id:'user_other',email:'ana@example.test',role:'member'},{clerk_user_id:'user_self',email:'self@example.test',role}],
-      hubBots:[{id:'b1',name:'Helper',owner_id:'user_self',published:true},{id:'b2',name:'Writer',owner_id:'user_other',published:false,admission:{status:'pending'}}],
+      hubBots:[{id:'b1',name:'Helper',owner_id:'user_self',published:true},{id:'b2',name:'Writer',owner_id:'user_other',published:true,market:true}],
       hubAvailableBots:[{id:'l1',name:'Helper'},{id:'l2',name:'Scheduler'}]};
     const env={chatWs:{activeRoomId:'room'},hubChat:{membership:{clerk_user_id:'user_self',role}},chatRoomState:()=>state,hubChannel:()=>({name:'general'}),
       workspaceLabel:()=>'Acme',displayNameForEmail:e=>e.split('@')[0],humanAvatarInitialsHtml:()=>'',agentAvatarHtml:()=>'',String,
@@ -453,11 +481,11 @@ test('the team People and bots panel shows the channel, not Solo, data',()=>{
   assert.equal(admin.attrs['aria-label'],'People and bots');
   assert.match(member,/Acme · #general/);assert.match(member,/People in this channel/);
   assert.ok(member.indexOf('self (you)')<member.indexOf('ana<'),'you are listed first');
-  assert.match(member,/by you · live/);assert.match(member,/by ana · waiting for approval/);
+  assert.match(member,/by you</);assert.match(member,/by ana</);assert.doesNotMatch(member,/live|waiting for approval/);
   assert.equal((member.match(/data-hub-panel-remove=/g)||[]).length,1,'members remove only their own bot');
   assert.doesNotMatch(member,/data-hub-panel-review|hubPanelInvite/);
   assert.equal((admin.innerHTML.match(/data-hub-panel-remove=/g)||[]).length,2);
-  assert.match(admin.innerHTML,/data-hub-panel-review/);assert.match(admin.innerHTML,/Invite people/);
+  assert.doesNotMatch(admin.innerHTML,/data-hub-panel-review/);assert.match(admin.innerHTML,/Invite people/);
   assert.match(member,/Your bots not in this channel/);assert.match(member,/data-hub-panel-add="l2"/);assert.doesNotMatch(member,/data-hub-panel-add="l1"/);
   assert.doesNotMatch(member,/Users|Agent<|Archived/);
 });
@@ -465,16 +493,19 @@ test('the People button opens the team panel in a shared team',()=>{
   assert.match(source,/function renderManageAgentsPane\(pane\)\{\n    if\(inHubRoom\(\)\) return renderHubPeoplePane\(pane\);/);
 });
 test('team channel menu follows the Hub permissions',()=>{
-  const menu=role=>{const env={hubChat:{membership:{clerk_user_id:'me',role}}};appFunction('hubPrivateConversation',env);return appFunction('hubChannelActions',env);};
+  const menu=role=>{const env={hubChat:{membership:{clerk_user_id:'me',role}},chatNeedsAttention:()=>false,hubRowHidden:()=>false};appFunction('hubPrivateConversation',env);return appFunction('hubChannelActions',env);};
   const actions=(role,channel)=>Array.from(menu(role)(channel),a=>a.id);
-  assert.deepEqual(actions('member',{kind:'channel',created_by:'other'}),['pin','leave']);
-  assert.deepEqual(actions('member',{kind:'channel',created_by:'me'}),['pin','invite','rename','leave']);
-  assert.deepEqual(actions('admin',{kind:'channel',created_by:'other'}),['pin','invite','rename','leave','archive']);
-  assert.deepEqual(actions('admin',{kind:'dm',created_by:'me'}),['pin','close'],'a direct message can only be pinned or closed');
-  assert.deepEqual(actions('member',{kind:'group',created_by:'me'}),['pin','invite','leave','close'],'a group is never renamed or archived here');
-  assert.deepEqual(actions('member',{kind:'group',created_by:'other'}),['pin','leave','close']);
-  assert.equal(menu('member')({kind:'group'})[1].label,'Leave group');
+  assert.deepEqual(actions('member',{kind:'channel',created_by:'other'}),['pin','hide','unread','people','copy','leave']);
+  assert.deepEqual(actions('member',{kind:'channel',created_by:'me'}),['pin','hide','unread','invite','rename','people','copy','leave']);
+  assert.deepEqual(actions('admin',{kind:'channel',created_by:'other'}),['pin','hide','unread','invite','rename','people','copy','leave','archive']);
+  assert.deepEqual(actions('admin',{kind:'dm',created_by:'me'}),['pin','unread','copy','close'],'a direct message is never edited, left or archived');
+  assert.deepEqual(actions('member',{kind:'group',created_by:'me'}),['pin','unread','invite','people','copy','leave','close'],'a group is never renamed or archived here');
+  assert.deepEqual(actions('member',{kind:'group',created_by:'other'}),['pin','unread','people','copy','leave','close']);
+  assert.deepEqual(actions('member',{kind:'bot'}),['pin','unread','copy'],'a private bot chat');
+  assert.equal(menu('member')({kind:'group'}).filter(a=>a.id==='leave')[0].label,'Leave group');
   assert.equal(menu('member')({kind:'channel',pinned:true})[0].label,'Unpin');
+  assert.equal(menu('admin')({kind:'channel'}).filter(a=>a.id==='rename')[0].label,'Edit channel…');
+  assert.deepEqual(Array.from(menu('admin')({kind:'channel'}),a=>a.group),[0,0,0,0,1,1,1,2,2],'own actions, then the channel, then leave and archive');
 });
 test('a direct message shows the other person, never its internal name',()=>{
   const env={hubChat:{membership:{clerk_user_id:'me'},members:[{clerk_user_id:'me',email:'self@example.test'},{clerk_user_id:'ana',email:'ana@example.test'}]},displayNameForEmail:e=>e.split('@')[0],hubKnownPeople:()=>({})};
@@ -620,8 +651,40 @@ test('a group starts once two teammates are picked and adds them all at once',as
   assert.equal(opened.join(),'g');
   assert.match(source,/label:'New group…',run:function\(\)\{openHubGroupPicker\(\);return 'close';\}/);
 });
-test('renaming a channel uses a one-line box that submits on Enter',()=>{
-  assert.match(source,/inputLabel:'Channel name',submitLabel:'Rename',singleLine:true\}/);
+test('Edit channel sets its name, description and picture, saving only what changed',()=>{
+  assert.match(source,/if\(id==='rename'\)return openEditHubChannel\(channel\);/);
+  const body=source.slice(source.indexOf('  function openEditHubChannel('),source.indexOf('  function runHubChannelAction('));
+  assert.match(body,/if\(name!==channel\.name\) patch\.name=name;/);
+  assert.match(body,/if\(description!==\(channel\.description\|\|''\)\) patch\.description=description;/);
+  assert.match(body,/hubCall\('PUT',base\+'\/picture',picture\)/);
+  assert.match(body,/hubCall\('DELETE',base\+'\/picture'\)/);
+  assert.match(body,/if\(!steps\.length\) return close\(\);/);
+  // Any photo works: it is cropped square and shrunk under the Hub's 64 KB.
+  assert.match(source,/var HUB_CHANNEL_PICTURE_BYTES=64\*1024;/);
+});
+test('a channel picture must be an image',async()=>{
+  const make=appFunction('hubChannelPictureFrom',{HUB_CHANNEL_PICTURE_BYTES:65536});
+  await assert.rejects(make({type:'application/pdf'}),/PNG, JPEG or WebP/);
+  await assert.rejects(make(null),/PNG, JPEG or WebP/);
+});
+test('a channel row shows its picture once the Hub has one, fetched once per change',async()=>{
+  const calls=[];let renders=0;
+  const env={hubChannelPictures:{},hubPath:()=>'/t',renderChatSidebar:()=>{renders++;},
+    hubCall:(m,p)=>{calls.push([m,p]);return Promise.resolve({mime:'image/webp',data:'AAAA'});}};
+  const src=appFunction('hubChannelPictureSrc',env);
+  const mark=appFunction('hubChannelMark',{hubPrivateConversation:()=>false,hubChannelPictureSrc:src,esc:s=>s});
+  assert.match(mark({id:'c',name:'feedback'}),/chat-row-mark channel[^>]*>#</);
+  assert.equal(calls.length,0,'no picture set, nothing fetched');
+  const channel={id:'c',name:'feedback',picture_at:100};
+  assert.match(mark(channel),/>#</,'the # tile stays until the picture arrives');
+  await new Promise(r=>setImmediate(r));
+  assert.equal(renders,1);
+  assert.match(mark(channel),/<img alt="" src="data:image\/webp;base64,AAAA" \/>/);
+  assert.equal(JSON.stringify(calls),JSON.stringify([['GET','/t/channels/c/picture']]));
+  channel.picture_at=200; mark(channel);
+  assert.equal(calls.length,2,'a new picture is fetched again');
+});
+test('the one-line prompt box submits on Enter',()=>{
   const body=source.slice(source.indexOf('  function appPrompt('),source.indexOf('\n  }\n',source.indexOf('  function appPrompt(')));
   assert.match(body,/document\.createElement\(options\.singleLine \? 'input' : 'textarea'\)/);
   assert.match(body,/options\.singleLine && event\.key === 'Enter'/);
@@ -635,31 +698,42 @@ test('a group picker says when the team is too small for a group',async()=>{
   assert.equal(dialog.primary().label,'Needs 2+ colleagues');assert.equal(dialog.primary().disabled,true);
   assert.match(source,/renderPrimary\(\); filter\.focus\(\); load\(\);/);
 });
-// Adding an existing bot and creating a new one share one path: an admin's
-// bot is published at once, anyone else's waits for an admin.
-test('adding a bot to a channel publishes it only when you are an admin',async()=>{
-  const run=async role=>{const calls=[];
-    const env={hubChat:{membership:{role}},hubPath:()=>'/v1/teams/t',refreshCompanyBots(){},
-      window:{MiaHubChat:{localCall:(m,p,b)=>{calls.push([m,p,b]);return Promise.resolve({bot:{id:'bot1'},proposal:{version:2}});}}},
-      hubCall:(m,p)=>{calls.push([m,p]);return Promise.resolve({});}};
-    const published=await appFunction('shareBotToHubChannel',env)('t','chan','local7');
-    return {published,calls};};
-  const admin=await run('admin');
-  assert.equal(admin.published,true);
-  assert.deepEqual(JSON.parse(JSON.stringify(admin.calls)),[['POST','/share',{teamId:'t',channelId:'chan',localBotId:'local7'}],
-    ['POST','/v1/teams/t/channels/chan/bots/bot1/versions/2/approve']]);
-  const member=await run('member');
-  assert.equal(member.published,false);assert.equal(member.calls.length,1);
-  // A copy for another company uses your role there, not in the team on screen.
-  const copyEnv={hubChat:{membership:{role:'member'}},refreshCompanyBots(){},calls:[],
-    window:{MiaHubChat:{localCall:(m,p,b)=>{copyEnv.calls.push([m,p,b]);return Promise.resolve({bot:{id:'bot9'},proposal:{version:1}});}}},
-    hubCall:(m,p)=>{copyEnv.calls.push([m,p]);return Promise.resolve({});}};
-  const skills=[{name:'Report',description:'',body:'Write it.'}];
-  assert.equal(await appFunction('shareBotToHubChannel',copyEnv)('other','room','local8',{skills,role:'admin'}),true);
-  assert.deepEqual(JSON.parse(JSON.stringify(copyEnv.calls)),[['POST','/share',{teamId:'other',channelId:'room',localBotId:'local8',skills}],
-    ['POST','/v1/teams/other/channels/room/bots/bot9/versions/1/approve']]);
+test('an edit made inside a company updates its copy for everyone, and an edit in Solo does not',async()=>{
+  const run=async(workspace,updated,code)=>{const calls=[],toasts=[];let refreshed=0;
+    const env={activeWorkspaceKey:workspace,refreshCompanyBots(){refreshed++;},showBenchToast:text=>toasts.push(text),Promise,String,
+      window:{MiaHubChat:{localCall:(m,p,b)=>{calls.push([m,p,b]);return updated?Promise.resolve({updated}):Promise.reject(Object.assign(new Error('offline'),{code}));}}}};
+    await appFunction('publishCompanyBotEdit',env)('local7');
+    return {calls:JSON.parse(JSON.stringify(calls)),toasts,refreshed};};
+  assert.deepEqual((await run('solo',[{botId:'bot1',version:3}])).calls,[],'a Solo edit leaves the company copy alone');
+  const edited=await run('hub_t',[{botId:'bot1',version:3}]);
+  assert.deepEqual(edited.calls,[['POST','/update',{teamId:'t',localBotId:'local7'}]],'no approval follows');
+  assert.match(edited.toasts[0],/updated for everyone/);assert.equal(edited.refreshed,1);
+  const same=await run('hub_t',[]);
+  assert.equal(same.calls.length,1);assert.deepEqual(same.toasts,[]);
+  assert.match((await run('hub_t',null)).toasts[0],/didn’t update/);
+  assert.match((await run('hub_t',null,'bot_name_taken')).toasts[0],/already has a bot with that name/);
+  const source=require('node:fs').readFileSync(require('node:path').join(__dirname,'..','app.js'),'utf8');
+  for(const caller of ['function saveEditCinema(','function answerInstructionCard(']){
+    const start=source.indexOf(caller);assert.match(source.slice(start,start+3200),/publishCompanyBotEdit\(/);
+  }
+});
+// Adding an existing bot and creating a new one share one path, and anyone
+// in the company can do it: the bot is live at once, with no approval.
+test('adding a bot to a channel puts it live for any member',async()=>{
+  const run=async(args)=>{const calls=[];let refreshed=0;
+    const env={refreshCompanyBots(){refreshed++;},
+      window:{MiaHubChat:{localCall:(m,p,b)=>{calls.push([m,p,b]);return Promise.resolve({bot:{id:'bot1'}});}}}};
+    const live=await appFunction('shareBotToHubChannel',env)(...args);
+    return {live,refreshed,calls:JSON.parse(JSON.stringify(calls))};};
+  const plain=await run(['t','chan','local7']);
+  assert.equal(plain.live,true);assert.equal(plain.refreshed,1);
+  assert.deepEqual(plain.calls,[['POST','/share',{teamId:'t',channelId:'chan',localBotId:'local7'}]]);
+  // What the person chose on the way in travels with the share.
+  const skills=[{name:'Report',description:'',body:'Write it.'}],access={kind:'teams',team_ids:['sales']};
+  assert.deepEqual((await run(['other','room','local8',{skills,access}])).calls,[['POST','/share',{teamId:'other',channelId:'room',localBotId:'local8',skills,access}]]);
   const source=require('node:fs').readFileSync(require('node:path').join(__dirname,'..','app.js'),'utf8');
   assert.equal((source.match(/localCall\('POST', ?'\/share'/g)||[]).length,1,'only shareBotToHubChannel shares a bot');
+  assert.doesNotMatch(source,/\/approve'|approveHubBotVersion/);
   for(const caller of ['function addCreatedBotToTeam(','function confirmMentionAdd(']){
     const start=source.indexOf(caller);assert.match(source.slice(start,start+2500),/shareBotToHubChannel\(/);
   }
@@ -706,16 +780,9 @@ test('Solo Retry, delete and composer hand-off cover undelivered messages',()=>{
   assert.match(source,/if\(m\.sendFailed\) return true; \/\/ an undelivered copy exists only here/);
   assert.match(source,/result\.status === 201 \|\| result\.undelivered/);
 });
-test('team sidebar splits My Bots from Company bots',()=>{
-  const body=source.slice(source.indexOf('  function renderHubSidebar(){'),source.indexOf('  function hubInviteRow('));
-  assert.match(body,/section\('bots','My Bots','New bot',function\(\)\{ runToolsAction\('new-bot'\); \}\)/);
-  assert.match(body,/section\('company-bots','Company bots','',null\)/);
-  assert.match(source,/window\.MiaHubChat\.teamBots\(workspace\.slice\(4\)\)/,'the sidebar uses the shared team bot loader');
-  assert.match(require('fs').readFileSync(require('path').join(__dirname,'..','admin.js'),'utf8'),/win\.MiaHubChat\.teamBots\(team\.id\)/,'the Bot Roster uses the same loader');
-});
 test('a company bot shows once, by name, with every channel it is in',()=>{
   const start=source.indexOf('  function companyBotsFromChannels(');
-  const merge=new Function('normalizeAgentAvatarColor',source.slice(start,source.indexOf('  function loadCompanyBots(')) + 'return companyBotsFromChannels;')(color=>color||null);
+  const merge=new Function('normalizeAgentAvatarColor','marketBotRecords',source.slice(start,source.indexOf('  function loadCompanyBots(')) + 'return companyBotsFromChannels;')(color=>color||null,()=>[]);
   const ux={id:'a',name:'ux-test'}, gtm={id:'b',name:'GTM'};
   const list=merge([
     {channel:ux,bots:[{id:'1',name:'Web Research Agent',published:true},{id:'2',name:'Draft',published:false}]},
@@ -724,17 +791,25 @@ test('a company bot shows once, by name, with every channel it is in',()=>{
   assert.deepEqual(list.map(bot=>bot.name),['AI News Tracker','Web Research Agent']);
   assert.deepEqual(list[1].channels,[ux,gtm]);
 });
-test('bot pins are kept per workspace and toggle on and off',()=>{
-  const start=source.indexOf('  function teamBotPins(');
-  const store={};
-  const api=new Function('localStorage','renderChatSidebar',source.slice(start,source.indexOf('  // A bot row\'s')) + 'return {teamBotPins,toggleTeamBotPin};')(
-    {getItem:k=>store[k]??null,setItem:(k,v)=>{store[k]=v;}},()=>{});
-  api.toggleTeamBotPin('hub_a','company:web');
-  api.toggleTeamBotPin('hub_a','mine:7');
-  assert.deepEqual(api.teamBotPins('hub_a'),['company:web','mine:7']);
-  assert.deepEqual(api.teamBotPins('hub_b'),[],'another workspace has its own pins');
-  api.toggleTeamBotPin('hub_a','company:web');
-  assert.deepEqual(api.teamBotPins('hub_a'),['mine:7']);
+test('a renamed company bot shows its new name and color in the sidebar',()=>{
+  // The per-channel list keeps the name a bot was first added under.
+  const start=source.indexOf('  function companyBotsFromChannels(');
+  const merge=new Function('normalizeAgentAvatarColor','marketBotRecords',source.slice(start,source.indexOf('  function loadCompanyBots(')) + 'return companyBotsFromChannels;')(color=>color||null,()=>[{id:'7',name:'GTM',avatarColor:'#bac8de'}]);
+  const list=merge([{channel:{id:'a',name:'gtm'},bots:[{id:'7',name:'GTM 2',published:true}]}]);
+  assert.deepEqual(list.map(bot=>[bot.name,bot.avatarColor]),[['GTM','#bac8de']]);
+});
+test('bot pins live with every other pinned chat, per workspace, and old bot pins move over once',()=>{
+  const store={'miaPinnedTeamBots':JSON.stringify({hub_a:['company:web'],hub_b:['mine:9']})};
+  const env={localStorage:{getItem:k=>store[k]??null,setItem:(k,v)=>{store[k]=v;}},currentUser:'self@example.test',activeWorkspaceKey:'hub_a',chatPinnedKeys:{},renderChatSidebar:()=>{},api:()=>Promise.resolve()};
+  for(const name of ['chatPinnedStorageKey','loadChatPinned','saveChatPinned','isChatPinned','setChatPinned','adoptOldTeamBotPins'])env[name]=appFunction(name,env);
+  env.adoptOldTeamBotPins();
+  assert.equal(env.isChatPinned('bot:company:web'),true,'an old bot pin is kept');
+  assert.deepEqual(JSON.parse(store.miaPinnedTeamBots),{hub_b:['mine:9']},'moved once; other workspaces wait for their turn');
+  env.setChatPinned('bot:mine:7',true);
+  env.setChatPinned('bot:company:web',false);
+  assert.deepEqual(JSON.parse(store['miaChatPinned:self@example.test:hub_a']),{'bot:mine:7':true});
+  env.activeWorkspaceKey='hub_b';env.loadChatPinned();
+  assert.equal(env.isChatPinned('bot:mine:7'),false,'another workspace has its own pins');
 });
 
 function hubFetch(routes){
@@ -782,17 +857,6 @@ test('a bot reply shows its run label apart from the text; people cannot post on
   assert.equal(person.hubRunLabel,'');assert.match(person.body,/Ran on Tom/);
 });
 
-function companyRowEnv(activeRoomId){
-  return {document:{createElement:()=>({className:'',innerHTML:'',setAttribute(){},addEventListener(){}})},
-    companyBotPlace:()=>({action:'open',channel:{id:'c1'}}),hubChannel:()=>({id:'c1'}),chatWs:{activeRoomId},
-    companyBotWhere:()=>'ux-test',agentAvatarHtml:()=>'',esc:String,openCompanyBot(){},wireTeamBotPin(){},companyBotCanRemove:()=>false,hubChat:{membership:{role:'member'}},companyBotChat:()=>null};
-}
-test('a company bot row never lights up: the open channel is the channel row\'s to show',()=>{
-  const row=appFunction('companyBotRow',companyRowEnv('c1'));
-  const bot={key:'web',name:'Web',channels:[{id:'c1'}]};
-  assert.doesNotMatch(row(bot,false).className,/\bactive\b/);
-  assert.doesNotMatch(row(bot,true).className,/\bactive\b/,'a pinned row is the same');
-});
 test('the company bot list refreshes once after a burst of bot changes, only for the team still open',()=>{
   const timers=[];let loads=0;
   const env={hubWorkspace:()=>env.activeWorkspaceKey.indexOf('hub_')===0,activeWorkspaceKey:'hub_a',hubChat:{},loadCompanyBots(){loads+=1;},
@@ -811,7 +875,7 @@ test('the company bot list refreshes once after a burst of bot changes, only for
 });
 test('an older company bot answer cannot overwrite a newer one',async()=>{
   const answers=[];let renders=0;
-  const env={activeWorkspaceKey:'hub_a',hubChat:{},renderChatSidebar(){renders+=1;},companyBotsFromChannels:(list)=>list,sharedSoloBots:()=>({}),Promise,
+  const env={activeWorkspaceKey:'hub_a',hubChat:{},updateMarketBotCopies(){},renderChatSidebar(){renders+=1;},companyBotsFromChannels:(list)=>list,sharedSoloBots:()=>({}),Promise,
     window:{MiaHubChat:{teamBots:()=>new Promise((resolve)=>answers.push(resolve)),localCall:()=>Promise.resolve({bots:[]})}}};
   const load=appFunction('loadCompanyBots',env);
   const first=load(),second=load();
@@ -823,14 +887,11 @@ test('an older company bot answer cannot overwrite a newer one',async()=>{
 test('every bot change refreshes the company bot list',()=>{
   assert.match(source,/kind==='bots'\)\{\s*refreshCompanyBots\(\);/,'a channel event says the bots changed');
   const share=source.slice(source.indexOf('  function shareBotToHubChannel('),source.indexOf('  function hubBotJoinedMessage('));
-  assert.match(share,/refreshCompanyBots\(\)/,'adding a bot, and approving it');
+  assert.match(share,/refreshCompanyBots\(\)/,'adding a bot');
   const after=source.slice(source.indexOf('  function hubBotsChanged('));
   assert.match(after.slice(0,200),/refreshCompanyBots\(\);\s*return refreshHubBotState\(roomId,\s*true\)/);
-  assert.match(source,/data-hub-panel-remove'\)\)\s*\.then\(function\(\)\{ return hubBotsChanged\(roomId\); \}\)/,'removing a bot');
-  assert.doesNotMatch(source,/refresh:function\(\)\{\s*return refreshHubBotState\(/,'accepting, rejecting and approving go through the dialogs\' refresh');
-  assert.match(source,/chatWs\.activeRoomId===roomId\)return hubBotsChanged\(roomId\);/,'the admission card');
-  const manager=require('fs').readFileSync(require('path').join(__dirname,'..','hub-bot-manager.js'),'utf8');
-  assert.match(manager,/await scope\.refresh\(\)/,'the dialogs call the refresh they were given');
+  assert.match(source,/\(market \? '\/market-bots\/' : '\/bots\/'\) \+ id\)\s*\.then\(function\(\)\{ return hubBotsChanged\(roomId\); \}\)/,'removing a bot');
+  assert.match(source,/event\.kind==='market_bot_updated'\)\{\s*refreshCompanyBots\(\);/,'a new version of a company bot');
 });
 test('a version an admin\'s delete cleared reads plainly',async()=>{
   const source=require('fs').readFileSync(require('path').join(__dirname,'..','hub-chat.js'),'utf8');
@@ -850,7 +911,7 @@ test('a channel reopened during startup still gets its bot count from the reopen
   pending[0]({bots:[{id:'stale',name:'Stale',published:1}]});await first;
   assert.equal(state.hubBotRequest!==null&&state.hubBotRequest!==undefined,true,'the old request ending leaves the new one in place');
   pending[1]({bots:[{id:'deal-desk',name:'Deal Desk',published:1}]});await second;
-  assert.deepEqual(state.hubBots.map(bot=>bot.id),['deal-desk']);
+  assert.deepEqual(Array.from(state.hubBots,bot=>bot.id),['deal-desk']);
 });
 test('the @ menu names people, never an account id or email',()=>{
   const profiles={'me@example.test':{displayName:'Ana Ruiz'},'local-user@localhost':{displayName:'Local User'}};
@@ -867,38 +928,21 @@ test('the demo link reads MP with demo below it',()=>{
   const html=require('fs').readFileSync(require('path').join(__dirname,'..','index.html'),'utf8');
   assert.match(html,/id="workspaceRailDemo"[^>]*>\s*<span class="workspace-rail-mark" aria-hidden="true">MP<\/span><small class="workspace-rail-note">demo<\/small>/);
 });
-test('an admin can remove a company bot from every channel it is in, from its row',async()=>{
-  const merge=new Function('normalizeAgentAvatarColor',source.slice(source.indexOf('  function companyBotsFromChannels('),source.indexOf('  function loadCompanyBots(')) + 'return companyBotsFromChannels;')(color=>color||null);
-  const [bot]=merge([{channel:{id:'c1'},bots:[{id:'b1',name:'Disk Manager',published:true,owner_id:'u_owner'}]},{channel:{id:'c2'},bots:[{id:'b2',name:'Disk Manager',published:true,owner_id:'u_owner'}]}]);
-  assert.deepEqual(bot.places,[{channelId:'c1',botId:'b1',ownerId:'u_owner'},{channelId:'c2',botId:'b2',ownerId:'u_owner'}]);
-  const can=me=>appFunction('companyBotCanRemove',{hubChat:{membership:me}})(bot);
-  assert.equal(can({role:'admin',clerk_user_id:'u_admin'}),true);
-  assert.equal(can({role:'member',clerk_user_id:'u_owner'}),true,'whoever added it');
-  assert.equal(can({role:'member',clerk_user_id:'u_other'}),false);
-  const calls=[],toasts=[];
-  const remove=appFunction('removeCompanyBot',{appConfirm:()=>Promise.resolve(true),activeWorkspaceKey:'hub_t',hubPath:()=>'/v1/teams/t',
-    hubCall:(method,path)=>{calls.push(method+' '+path);return Promise.resolve({});},refreshCompanyBots:()=>calls.push('refresh'),refreshHubBotState:()=>{},showBenchToast:t=>toasts.push(t),Promise});
-  await remove(bot);
-  assert.deepEqual(calls,['DELETE /v1/teams/t/channels/c1/bots/b1','DELETE /v1/teams/t/channels/c2/bots/b2','refresh']);
-  assert.deepEqual(toasts,['Disk Manager was removed from the company.']);
-  assert.match(source,/if\(companyBotCanRemove\(bot\)\)items\.push\(\['Remove from company'/);
-});
-test('anyone can copy a company bot to another company, through Mia\'s clean copy and their approval',()=>{
-  assert.match(source,/var items=\(hubChat\.membership\|\|\{\}\)\.role==='admin' \? \[\['Copy to another company…',function\(\)\{ copyCompanyBotToCompany\(bot\); \}\]\] : \[\];/,'only admins see Copy to another company');
-  assert.match(source,/if\(!place \|\| \(hubChat\.membership\|\|\{\}\)\.role!=='admin'\)return;/,'and the copy itself refuses anyone else');
-  const flow=source.slice(source.indexOf('  function copyCompanyBotToCompany('),source.indexOf('  function companyBotRow('));
-  assert.match(flow,/hubPath\(\)\+'\/channels\/'\+place\.channelId\+'\/bots\/'\+place\.botId\+'\/definition'/,'the copy starts from the approved definition');
-  assert.match(flow,/api\('\/api\/bots\/generic-copy'/);
-  // Nothing reaches the other company until the person presses Add.
-  assert.ok(flow.indexOf('shareBotToHubChannel(')>flow.indexOf('function add()'),'sharing happens only in add');
-  assert.match(flow,/shareBotToHubChannel\(target\.teamId,room\.id,createdId,\{skills:copy\.skills,role:target\.role\}\)/);
-  assert.match(flow,/if\(createdId\)api\('\/api\/bots\/'\+encodeURIComponent\(createdId\),\{method:'DELETE'\}\)/);
+test('a cross-company copy preserves reviewed file content and refuses an unreviewed file',()=>{
+ const copy={skills:[{name:'Review',body:'Use the scorer.'}]};
+ const source=[{files:[{path:'score.py',body:'print(1)'}],folder:'/private/local/skill'}];
+ const withFiles=appFunction('companyCopyWithFiles',{})(copy,source);
+ assert.deepEqual(JSON.parse(JSON.stringify(withFiles.skills[0].files)),[{path:'score.py',body:'print(1)'}]);
+ assert.equal(JSON.stringify(withFiles).includes('/private/local/skill'),false);
+ const reviewed=appFunction('companyCopyFilesReviewed',{});
+ assert.equal(reviewed(withFiles,{}),false);
+ assert.equal(reviewed(withFiles,{'0:0':true}),true);
 });
 test('a team offers New bot like Solo: in Start something, on My Bots, and through the same setup',()=>{
   assert.match(source,/\.concat\(\[\{id:'new-bot', name:'New bot'\}\]\)/);
   assert.doesNotMatch(source,/hubWorkspace\(\) \? \[\] : \[\{id:'new-bot'/);
   assert.match(source,/section\('bots','My Bots','New bot',function\(\)\{ runToolsAction\('new-bot'\); \}\)/);
-  assert.match(source,/var sharedView = [^;]*action === 'new-bot';/);
+  assert.match(source,/var sharedView = [^;]*action === 'new-bot'/);
   assert.match(source,/else if\(action === 'new-bot'\) startAgentSetupChat\(\);/);
 });
 test('a bot named with @ in a message, and a bot joining a company channel, show its Mote',()=>{
@@ -931,48 +975,6 @@ test('a direct message or group can be closed, and comes back when someone write
   appFunction('openHubChannel',Object.assign({setHubConversationClosed:set},env))(dm);
   assert.equal(closed(dm),false,'opening it clears the close');
   assert.match(source,/hubPrivateConversation\(channel\) && channel\.kind!=='bot' && !hubConversationClosed\(channel\)/);
-});
-test('a Solo bot shared with this company is greyed in My Bots until reactivated',()=>{
-  const shared=appFunction('sharedSoloBots',{})(
-    [{id:'solo-admin',sharedAs:[{teamId:'t1',registrationId:'r1'}]},{id:'solo-old',sharedAs:[{teamId:'t1',registrationId:'gone'}]},
-     {id:'solo-other',sharedAs:[{teamId:'t2',registrationId:'r9'}]},{id:'solo-plain'}],
-    't1',[{name:'Admin Bot',botIds:['r1']}]);
-  assert.deepEqual(JSON.parse(JSON.stringify(shared)),{'solo-admin':'Admin Bot'},'only copies still in this company count');
-  const store={};const localStorage={getItem:k=>store[k]??null,setItem:(k,v)=>{store[k]=v;}};
-  const env={localStorage,JSON,REACTIVATED_SOLO_BOTS_KEY:'miaReactivatedSoloBots',activeWorkspaceKey:'hub_t1'};
-  const isOn=appFunction('soloBotReactivated',Object.assign({},env));
-  assert.equal(isOn('solo-admin'),false);
-  appFunction('reactivateSoloBot',Object.assign({},env))('solo-admin');
-  assert.equal(isOn('solo-admin'),true);
-  assert.equal(appFunction('soloBotReactivated',Object.assign({},env,{activeWorkspaceKey:'hub_t2'}))('solo-admin'),false,'per company');
-  assert.match(source,/function soloBotSharedAway\(bot\)\{ return !!\(hubChat\.sharedSoloBots\|\|\{\}\)\[bot\.id\] && !soloBotReactivated\(bot\.id\); \}/);
-  assert.match(source,/var sharedAway=soloBotSharedAway\(bot\);/);
-  // They sit folded in a Hidden group at the end of My Bots, closed until opened.
-  assert.match(source,/var hiddenOpen=hubHiddenBotsOpen\[activeWorkspaceKey\]===true;/);
-  assert.match(source,/function initHubChat\(\)\{\n\s*hubHiddenBotsOpen\[activeWorkspaceKey\]=false;/,'folded every time the company opens');
-  assert.match(source,/if\(hiddenOpen\)hiddenBots\.forEach\(function\(bot\)\{ myBotSection\.list\.appendChild\(teamBotRow\(bot\)\); \}\);/);
-  assert.match(source,/if\(sharedAway\)openSharedSoloBotNotice\(bot\); else openTeamBotChat\(bot\);/);
-});
-test('a company bot opens your private chat with it on the Hub, and falls back to its channel on an older Hub',async()=>{
-  const calls=[];let refreshed=0;
-  const bot={key:'admin bot',name:'Admin Bot',botIds:['src1'],places:[{channelId:'c1',botId:'src1'}],channels:[{id:'c1'}]};
-  const chat={id:'chat1',kind:'bot',bot:{id:'cb1',source_bot_id:'src1',name:'Admin Bot'}};
-  const env=(channels,answer)=>{const hubChat={channels:channels.slice()};const e={hubChat,activeWorkspaceKey:'hub_t',hubPath:()=>'/v1/teams/t',Promise,
-    hubCall:(m,p,b)=>{calls.push([m,p,b]);return answer();},
-    refreshHubChannels:()=>{refreshed++;hubChat.channels.push(chat);return Promise.resolve();},
-    hubChannel:id=>hubChat.channels.filter(c=>c.id===id)[0],openHubChannel:c=>calls.push(['open',c.id]),
-    openCompanyBot:b=>calls.push(['channel',b.name]),showBenchToast:t=>calls.push(['toast',t]),hubActionError:(e,f)=>f};
-    e.companyBotChat=appFunction('companyBotChat',e);return e;};
-  await appFunction('openCompanyBotChat',env([chat],()=>Promise.reject(new Error('no call'))))(bot);
-  assert.deepEqual(calls.splice(0),[['open','chat1']],'an existing chat just opens');
-  await appFunction('openCompanyBotChat',env([],()=>Promise.resolve({channel:{id:'chat1'}})))(bot);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.splice(0))),[['POST','/v1/teams/t/bot-chats',{botId:'src1'}],['open','chat1']]);
-  await appFunction('openCompanyBotChat',env([],()=>Promise.reject(Object.assign(new Error('missing'),{status:404}))))(bot);
-  assert.deepEqual(calls.splice(-1),[['channel','Admin Bot']],'a Hub without bot chats keeps the channel behavior');
-  const title=appFunction('hubChannelTitle',{hubPrivateConversation:c=>c.kind==='bot'});
-  assert.equal(title(chat),'Admin Bot');
-  assert.match(source,/channel\.kind!=='bot' && !hubConversationClosed/,'a bot chat is not listed under Direct messages');
-  assert.match(source,/if\(chat && chatWs\.activeRoomId===chat\.id\)button\.className\+=' active';/,'its company bot row lights up while it is open');
 });
 test('company messages carry their Hub reactions and can be reacted to like Solo ones',async()=>{
   const api=transport();
@@ -1032,23 +1034,26 @@ test('a company bot reply shows the provider as a chip with its mark, or plain t
   assert.equal(marks.markFor('Mia Router'),null);
   assert.doesNotMatch(fs.readFileSync(path.join(__dirname,'../styles.css'),'utf8').match(/\.chat-msg-run\{[^}]*\}/)[0],/animation/,'no pop-in animation in the app');
 });
-test('connection trouble shows the Offline pill and leaves the status line quiet; a refusal still says why',()=>{
-  const footer={style:{},textContent:'',classList:{on:{},toggle(name,value){this.on[name]=!!value;}},setAttribute(){}};
-  const pills=[];
-  const env={el:sel=>sel==='#chatSyncFooter'?footer:null,hubChat:{typing:[],feedStatus:'live',error:'',errorIsConnection:false},chatWs:{activeRoomId:'room',configured:true},
-    displayNameForEmail:e=>e,hubWorkspace:()=>true,renderOfflinePill:()=>pills.push(1)};
+test('the sidebar line says Online with a green dot, Offline with a red one, and a refusal says why',()=>{
+  const cls=()=>({on:{},toggle(name,value){this.on[name]=!!value;},remove(name){this.on[name]=false;}});
+  const footer={style:{},textContent:'',classList:cls(),setAttribute(){}}, dot={classList:cls()};
+  const env={el:sel=>sel==='#chatSyncFooter'?footer:sel==='#chatSyncDot'?dot:null,hubChat:{typing:[{channel_id:'room',email:'a@example.test'}],feedStatus:'live',error:'',errorIsConnection:false},chatWs:{activeRoomId:'room',configured:true},
+    hubWorkspace:()=>true,browserOffline:()=>false};
   env.hubConnectionTrouble=appFunction('hubConnectionTrouble',env);
   const render=appFunction('renderHubStatus',env);
+  render();
+  assert.equal(footer.textContent,'Online','no typing text in the line');assert.equal(dot.classList.on.offline,false);assert.equal(footer.classList.on['chat-sync-fail'],false);
   env.hubChat.error='Sign-in could not be completed. Check your connection and system keyring, then try again.';env.hubChat.errorIsConnection=true;
   render();
-  assert.equal(footer.textContent,'','no red sign-in text for a lost connection');assert.equal(footer.classList.on['chat-sync-fail'],false);
-  assert.equal(env.hubConnectionTrouble(),true,'the pill shows instead');
+  assert.equal(footer.textContent,'Offline','a lost connection is just Offline');assert.equal(dot.classList.on.offline,true);
   env.hubChat.error='This team, channel or item is no longer available to you.';env.hubChat.errorIsConnection=false;
   render();
   assert.match(footer.textContent,/no longer available/);assert.equal(footer.classList.on['chat-sync-fail'],true);
   env.hubChat.error='';env.hubChat.feedStatus='offline';
-  render();assert.equal(footer.textContent,'');assert.equal(env.hubConnectionTrouble(),true,'a reconnecting feed is the pill too');
-  assert.ok(pills.length>=3,'every status render keeps the pill in step');
+  render();assert.equal(footer.textContent,'Offline','a reconnecting feed is Offline too');
+  env.hubChat.feedStatus='live';env.browserOffline=()=>true;
+  render();assert.equal(footer.textContent,'Offline','no network at all is Offline');
+  assert.doesNotMatch(fs.readFileSync(path.join(__dirname,'../app.js'),'utf8'),/miaOfflinePill/,'no Offline popup any more');
   const unreachable=appFunction('hubUnreachable',{});
   assert.equal(unreachable({message:'Check your connection'}),true,'no HTTP status: a connection problem');
   assert.equal(unreachable({status:403,message:'denied'}),false);
@@ -1064,4 +1069,87 @@ test('a person named with @ in a company message shows their picture or initials
     humanMentionName:u=>u.email==='me@example.test'?'You':u.displayName});
   assert.deepEqual(JSON.parse(JSON.stringify(people())),[{email:'asr@example.test',name:'Ana Sofia Reyes'}],'members under the @ menu name, never you');
   assert.equal(appFunction('roomMentionPeople',{hubWorkspace:()=>false})().length,0,'Solo has no one else to name');
+});
+test('a bot row has one menu in Solo and companies: its own actions, the chat\'s, then the careful ones',()=>{
+  const env={findBenchAgentByServerId:id=>id==='b1'?{id:'bench1'}:null,chatWs:{nativeConversations:[{id:'r1'}]},chatNeedsAttention:()=>false,
+    isChatPinned:()=>false,activeBotTabsAvailable:()=>true,hubWorkspace:()=>false,Promise,
+    showActiveBotTabs(){},openActiveBotSettings(){},createFreshConversationForActiveBot(){}};
+  const groups=appFunction('botRowMenuGroups',env);
+  const labels=bot=>Array.from(groups(bot),group=>Array.from(group,item=>item.label));
+  const mine={name:'Ada',agent:{id:'b1'},roomId:'r1',pinned:false,hidden:false,open(){}};
+  assert.deepEqual(labels(mine),[
+    ['Pin to top','Hide bot','Share bot…','Mark as unread'],
+    ['Copy conversation ID','Bookmark conversation','Show this bot\'s tabs','History','New conversation','Bot settings','Duplicate bot'],
+    ['Restart conversation','Archive bot']]);
+  env.hubWorkspace=()=>true;
+  assert.deepEqual(labels(mine)[2],['Restart conversation'],'a company never archives your Solo bot');
+  assert.deepEqual(labels({name:'Web',agent:null,roomId:null,pinned:true,hidden:true,open(){},extra:[{label:'Copy to another company…'}],danger:[{label:'Remove from company'}]}),
+    [['Unpin','Show bot','Copy to another company…'],[],['Remove from company']],'a company bot you don\'t own');
+});
+test('in a company, Mia is your own 1:1 chat at the top, apart from Solo\'s, and never in the @ menu',()=>{
+  const env={hubWorkspace:()=>true,activeWorkspaceKey:'hub_'+'a'.repeat(32)};
+  appFunction('isNativeMiaConversation',env);
+  const inView=appFunction('nativeConversationInView',env);
+  const mia=team=>({type:'agent',metadata:{agentId:'gateway',...(team?{teamWorkspace:team}:{})}});
+  assert.equal(inView(mia('hub_'+'a'.repeat(32))),true,'this company\'s Mia chat');
+  assert.equal(inView(mia('hub_'+'b'.repeat(32))),false,'another company\'s');
+  assert.equal(inView(mia(null)),false,'Solo\'s Mia chat stays in Solo');
+  env.hubWorkspace=()=>false;
+  assert.equal(appFunction('nativeConversationInView',env)(mia('hub_'+'a'.repeat(32))),false,'and a company\'s stays out of Solo');
+  assert.match(source,/all\.appendChild\(teamMiaRow\(\)\);\s*var channelSection=section\('channels'/);
+  assert.match(source,/agent\.id==='gateway' \? openTeamMiaChat\(\) : openTeamBotChat\(agent\)/);
+  assert.match(source,/metadata:\{agentId:'gateway',teamWorkspace:workspace,source:'team-mia-chat'\}/);
+  // The @ menu in a company lists the channel's bots from the Hub; Mia is never one.
+  assert.doesNotMatch(source.slice(source.indexOf('  function roomMentionBots('),source.indexOf('  function roomMentionPeople(')),/gateway'\s*\?\s*true|gatewayAgent/);
+});
+test('a company sidebar has My Bots and no Company bots: shared bots are your bots, found in the marketplace',()=>{
+  assert.doesNotMatch(source,/section\('company-bots'/);
+  assert.doesNotMatch(source,/function companyBotRow\(|function soloBotSharedAway\(|function copyCompanyBotToCompany\(/);
+  assert.match(source,/var hiddenBots=myBots\.filter\(function\(bot\)\{ return hubRowHidden\('bot:mine:'\+bot\.id\) && !botPinned\('mine:'\+bot\.id\); \}\);/,'only bots you hid are hidden');
+  assert.match(source,/button\.addEventListener\('click',function\(\)\{ openTeamBotChat\(bot\); \}\);/);
+});
+test('the chat header dots open the channel menu right under them',()=>{
+  assert.match(source,/openHubChannelMenu\(channel,rect\.right,rect\.bottom\+4,'here'\);/);
+  assert.match(source,/at==='here' \? Math\.max\(8,Math\.min\(x-menu\.offsetWidth,window\.innerWidth-menu\.offsetWidth-8\)\) : sidebarMenuLeft\(x,menu\.offsetWidth\)/);
+});
+test('while a team bot run is going, Mia sends a fresh sign-in token every 20 seconds, whatever room is open',async()=>{
+  const calls=[];let tick=null;const answers=[{running:1},{running:0}];
+  const env={window:{MiaHubChat:{localCall:(method,route,body)=>{calls.push([method,route]);return Promise.resolve(answers.shift());}}},
+    setInterval:(fn,ms)=>{assert.equal(ms,20000);tick=fn;return 1;},clearInterval:()=>{tick=null;}};
+  vm.runInNewContext(source.slice(source.indexOf('  var HUB_RUN_TOKEN_MS'),source.indexOf('  function pollHubBots(')),env);
+  env.keepHubRunTokensFresh();env.keepHubRunTokensFresh();
+  tick();await new Promise(r=>setImmediate(r));
+  assert.ok(tick,'still running, so it keeps sending');
+  tick();await new Promise(r=>setImmediate(r));
+  assert.equal(tick,null,'no run left: it stops');
+  assert.deepEqual(calls,[['POST','/token'],['POST','/token']]);
+  assert.match(source,/state\.hubPendingRuns=result\.pending\|\|\[\];if\(result\.running\)keepHubRunTokensFresh\(\);/);
+});
+// A channel lists the company's bots placed in it. Bots from before the
+// marketplace stay only while they are live, and never twice.
+test('a channel lists marketplace bots first and keeps only live older bots',()=>{
+  const bots=appFunction('hubChannelBots',{Object})(
+    [{id:'old',name:'Old',published:1},{id:'waiting',name:'Waiting',published:0},{id:'m1',name:'Dup',published:1}],
+    [{id:'m1',name:'Market',shared_by:'user_a'}]);
+  assert.deepEqual(JSON.parse(JSON.stringify(bots)),[{id:'m1',name:'Market',shared_by:'user_a',published:true,market:true,owner_id:'user_a'},{id:'old',name:'Old',published:1}]);
+  assert.deepEqual(Array.from(appFunction('hubChannelBots',{Object})(null,null)),[]);
+});
+// Everyone's copy of a company bot follows the company's latest version
+// without a click; your own edit is already on your computer.
+test('copies of company bots update themselves when the company has a newer version',async()=>{
+  const updates=[],paths=[];
+  const env={Promise,Number,chatWs:{botRecords:[
+      {id:'behind',marketSource:{teamId:'t',botId:'b1',version:1}},{id:'current',marketSource:{teamId:'t',botId:'b2',version:4}},
+      {id:'mine',marketSource:{teamId:'t',botId:'b3',version:1}},{id:'elsewhere',marketSource:{teamId:'other',botId:'b1',version:1}},{id:'solo'}]},
+    hubChat:{membership:{clerk_user_id:'me'}},
+    hubCall:async(method,path)=>{paths.push(method+' '+path);return {bots:[{id:'b1',latest_version:3,published_by:'ana'},{id:'b2',latest_version:4,published_by:'ana'},{id:'b3',latest_version:2,published_by:'me'}]};},
+    updateMarketBotCopy:async(teamId,latest,copy)=>{updates.push([teamId,latest.id,copy.id]);}};
+  const update=appFunction('updateMarketBotCopies',env);
+  await update('t');
+  assert.deepEqual(paths,['GET /v1/teams/t/market/bots']);
+  assert.deepEqual(updates,[['t','b1','behind']]);
+  await update('none');
+  assert.equal(paths.length,1,'no copies from that company, no request');
+  env.hubCall=async()=>{throw new Error('offline');};
+  await update('t');
 });

@@ -133,6 +133,8 @@
     view.hidden = !open;
     tile.classList.toggle('active', open);
     document.body.classList.toggle('workspace-demo-open', open);
+    // Only one tile is marked: the demo while it is open, else the workspace.
+    renderWorkspaceSwitcher();
   }
   function wireDemoView(){
     var rail = el('#workspaceSwitcherMenu');
@@ -150,8 +152,9 @@
     if(companyName) companyName.textContent = workspace.switcherLabel || workspace.label;
     els('[data-workspace-key]').forEach(function(option){
       var active = option.getAttribute('data-workspace-key') === activeWorkspaceKey;
-      option.classList.toggle('active', active);
-      option.setAttribute('aria-current', active ? 'true' : 'false');
+      var marked = active && !document.body.classList.contains('workspace-demo-open');
+      option.classList.toggle('active', marked);
+      option.setAttribute('aria-current', marked ? 'true' : 'false');
       // Multiplayer Test gave way to the Multiplayer Demo tile. Its local data
       // is kept, so a workspace already open there still shows where it is.
       if(option.getAttribute('data-workspace-key') === 'multiplayer_test') option.hidden = !active;
@@ -432,7 +435,8 @@
       confirm.className = 'btn app-confirm-danger';
       confirm.textContent = confirmLabel || 'Delete';
 
-      actions.appendChild(cancel);
+      if(options.infoOnly) confirm.className = 'btn';
+      else actions.appendChild(cancel);
       actions.appendChild(confirm);
       card.appendChild(copy);
       card.appendChild(actions);
@@ -458,7 +462,7 @@
       confirm.addEventListener('click', function(){ finish(true); });
       overlay.addEventListener('click', function(event){ if(event.target === overlay) finish(false); });
       document.addEventListener('keydown', onKeydown);
-      (options.fileList ? cancel : confirm).focus();
+      (options.fileList && !options.infoOnly ? cancel : confirm).focus();
     });
   }
   function appPrompt(initialText, options){
@@ -1373,9 +1377,10 @@
     return 'mia.chat-model-selection.v1:' + owner + ':' + workspace + (chatScope ? ':' + encodeURIComponent(chatScope) : '');
   }
 
-  function readCachedChatModelSelection(){
+  // With no scope given this is the open chat's choice; '' asks for the one Mia and every non-bot room share.
+  function readCachedChatModelSelection(scope){
     try {
-      var cached = JSON.parse(localStorage.getItem(chatModelSelectionCacheKey()) || 'null');
+      var cached = JSON.parse(localStorage.getItem(chatModelSelectionCacheKey(undefined, scope)) || 'null');
       if(!cached || cached.version !== CHAT_MODEL_SELECTION_CACHE_VERSION) return null;
       if(!cached.provider || !cached.model) return null;
       return {
@@ -1685,7 +1690,10 @@
 
   // Hoisted so both the boot-time /api/settings load and the drawer's change
   // handler (defined much later in this module) share one renderer.
+  // Normal user (saved as 'concise', the default) or Power user ('verbose'):
+  // a power user also sees how things work, like progress and skill files.
   var chatOutputMode = 'concise';
+  function powerUser(){ return chatOutputMode === 'verbose'; }
   function renderOutputSetting(mode){
     chatOutputMode = mode;
     renderChatActivityPanel();
@@ -1694,8 +1702,8 @@
     var verbose = mode === 'verbose';
     if(select) select.value = verbose ? 'verbose' : 'concise';
     if(note) note.textContent = verbose
-      ? 'Detailed activity is selected — replies include additional execution progress.'
-      : 'Concise is selected — replies show only the final answer.';
+      ? 'Power user — replies include execution progress, and settings show how things work, like skill files.'
+      : 'Normal user — replies show only the final answer, and settings stay simple.';
   }
 
   function renderInstructionSettings(value){
@@ -1706,6 +1714,24 @@
     if(bot) bot.value = String(instructions.bot || '');
     var askBeforeDo = el('#settingsAskBeforeDo');
     if(askBeforeDo) askBeforeDo.checked = instructions.askBeforeDo !== false;
+    var shared = el('#settingsInstructionsShared');
+    if(shared) shared.checked = instructions.shared === true;
+    applyInstructionsShared(instructions.shared === true);
+  }
+
+  // Shared rules show one box, the agent text, which bots receive too. The bot
+  // box is only hidden, so its text (saved or not) comes back when turned off.
+  function applyInstructionsShared(on){
+    var label = el('#settingsAgentInstructionsLabel');
+    var desc = el('#settingsAgentInstructionsDesc');
+    var agent = el('#settingsAgentInstructions');
+    if(label) label.textContent = on ? 'Instructions' : 'Agent Instructions';
+    if(desc) desc.textContent = on ? 'Applied to Mia and to every bot' : 'Applied to Mia and general agent conversations, like custom instructions in ChatGPT or Claude';
+    if(agent) agent.setAttribute('aria-label', on ? 'Instructions' : 'Agent Instructions');
+    ['#settingsAgentInstructionsGroup', '#settingsBotInstructionsGroup', '#settingsBotInstructionsCard'].forEach(function(selector){
+      var node = el(selector);
+      if(node) node.hidden = !!on;
+    });
   }
 
   function loadHarnessSettings(showFirstRun){
@@ -1861,14 +1887,32 @@
     var card = decision && decision.closest('[data-mia-app-card]');
     if(!card) return;
     var eventId = card.getAttribute('data-mia-app-card');
+    // One answer per card: a second click while the first is on its way does nothing.
+    if(miaAppCardStates[eventId] && miaAppCardStates[eventId].busy) return;
     var state = miaAppCardStates[eventId] = {busy: true, error: ''};
     renderChatThread();
-    api('/api/mia-app/proposals/' + encodeURIComponent(eventId), {method: 'POST', body: {decision: decision.getAttribute('data-mia-app-decision')}}).then(function(res){
+    // The card lives in the chat's own store: in a company, your Mia chat is kept in Solo's.
+    // The chat's model goes along, so Mia carries on with it after the answer.
+    var answerBody = {decision: decision.getAttribute('data-mia-app-decision')};
+    var answerModel = chatModelSelectionMetadata();
+    if(answerModel) answerBody.chatModelSelection = answerModel;
+    api('/api/mia-app/proposals/' + encodeURIComponent(eventId) + '?workspace=' + encodeURIComponent(localChatWorkspaceKey()), {method: 'POST', body: answerBody}).then(function(res){
       state.busy = false;
       if(res.data && res.data.result && res.data.result.clientAction === 'installTeamApp'){
         installTeamVersion(res.data.result.teamId, res.data.result.appId, res.data.result.version, false).catch(function(){ showBenchToast('That app could not be installed.'); });
       }
-      if(res.data && res.data.event){ delete miaAppCardStates[eventId]; applyNativeEvent(res.data.event); return; }
+      // An app that signs you in itself: its sign-in page opens in your browser now.
+      if(res.data && res.data.result && res.data.result.status === 'needs_sign_in' && res.data.result.app_id && window.MiaMcpAppsUI){
+        window.MiaMcpAppsUI.signIn(res.data.result.app_id).then(function(problem){
+          if(problem) showBenchToast(problem + ' The Sign in button is in Connected apps.');
+        });
+      }
+      if(res.data && res.data.event){
+        delete miaAppCardStates[eventId];
+        applyNativeEvent(res.data.event);
+        applyMiaAppAnswerNote(res.data.note);
+        return;
+      }
       state.error = (res.data && res.data.error) || 'That didn’t work. Try again.';
       renderChatThread();
     }, function(){
@@ -1877,6 +1921,23 @@
       renderChatThread();
     });
   });
+  // After an answer to a card Mia was waiting on, the server tells her in a
+  // system line (miaAppNote) that starts her turn; show it and her working
+  // state as a sent message would.
+  function applyMiaAppAnswerNote(note){
+    if(!note || !note.event) return;
+    var roomId = note.event.conversationId;
+    var busyBefore = chatWs.activeRoomId === roomId && !!activeRoomTask();
+    applyNativeEvent(note.event);
+    var dispatches = note.dispatch && Array.isArray(note.dispatch.dispatches) ? note.dispatch.dispatches : [];
+    if(!dispatches.length || busyBefore) return;
+    chatRoomState(roomId).thinkingAgentName = nativeThinkingAgentName(roomId, '', null) || 'Mia';
+    startChatThinking(roomId);
+    setRoomNativeDispatches(roomId, dispatches);
+    renderComposerTaskControl();
+    renderChatSidebar();
+    if(chatWs.activeRoomId === roomId) renderChatThread();
+  }
   function renderSettingsAccount(){
     var avatar = el('#settingsAcctAvatar'), name = el('#settingsAcctName'), email = el('#settingsAcctEmail');
     if(!avatar || !currentUser) return;
@@ -1908,6 +1969,7 @@
     Promise.resolve(window.miaDesktop.defaultBrowser.get()).then(renderSettingsDefaultBrowserState).catch(function(){ row.hidden = true; });
   }
   if(window.miaDesktop && window.miaDesktop.onOpenSettings) window.miaDesktop.onOpenSettings(function(){ openSettingsDrawer(); });
+  MiaUpdateCue.mount(el('#miaUpdateCue'), window.miaDesktop && window.miaDesktop.updates);
   function openSettingsDrawer(pane){
     // Same constraint as openHarnessOnboarding: the native browser view
     // covers HTML overlays, so close its panel before showing the sheet.
@@ -2310,6 +2372,9 @@
     }
     var title = el('#harnessOnboardingTitle');
     if(title) title.textContent = 'Connect your AI';
+    // Mia cannot work without a model, so first setup has no close button.
+    var closeButton = el('#harnessOnboardingClose');
+    if(closeButton) closeButton.hidden = !harnessSettingsCache.onboardingComplete;
     renderHarnessConnectionActions();
     renderHarnessFooterActions();
   }
@@ -2803,16 +2868,22 @@
       settingsAskBeforeDo.disabled = false;
     });
   });
+  var settingsInstructionsShared = el('#settingsInstructionsShared');
+  if(settingsInstructionsShared) settingsInstructionsShared.addEventListener('change', function(){
+    applyInstructionsShared(settingsInstructionsShared.checked);
+  });
   var settingsInstructionsSave = el('#settingsInstructionsSave');
   if(settingsInstructionsSave) settingsInstructionsSave.addEventListener('click', function(){
     var agent = el('#settingsAgentInstructions');
     var bot = el('#settingsBotInstructions');
+    var shared = el('#settingsInstructionsShared');
     var saved = el('#settingsInstructionsSaved');
     settingsInstructionsSave.disabled = true;
     if(saved) saved.classList.remove('visible');
     api('/api/settings/instructions', {method:'POST', body:{
       agent: agent ? agent.value : '',
-      bot: bot ? bot.value : ''
+      bot: bot ? bot.value : '',
+      shared: !!(shared && shared.checked)
     }}).then(function(res){
       if(res.status !== 200 || !res.data) throw new Error(res.data && res.data.error || 'Could not save instructions.');
       renderInstructionSettings(res.data.instructions);
@@ -3075,6 +3146,14 @@
   function moteSrcFor(name, isStatic){
     return 'assets/mote/mote-' + moteVariantFor(name) + moteSmileFor(name) + (isStatic ? '-static' : '') + '.svg';
   }
+  // One look for a bot everywhere: AI mode draws its bots with the same art and color.
+  window.MiaBots = {
+    art: function(name){
+      return { src: moteSrcFor(name, true), filter: moteColorFilterFor(name, agentAvatarColorFor(name, '')) };
+    },
+    // The bots as the chat list has them, in its order.
+    list: function(){ return sidebarBotRows.slice(); }
+  };
   function isMiaOrchestrator(name, agentId){
     var lower = String(name || '').trim().toLowerCase();
     return agentId === 'gateway' || lower === 'mia' || lower === 'mia os';
@@ -3139,7 +3218,7 @@
       : (a.department ? [a.department] : guessDepartmentsFor(a.instructions));
     return {
       id: a.id, name: a.name, brief: excerpt(a.instructions, 120),
-      state: stateMap[a.status] || 'watch', model: a.model, isBuiltin: a.builtin === true,
+      state: stateMap[a.status] || 'watch', model: a.model, modelProvider: a.modelProvider || '', isBuiltin: a.builtin === true,
       agentId: a.builtin === true ? a.id : null,
       updatedAt: a.updatedAt, createdAt: a.createdAt,
       runs: '—', last: 'never run', instructions: a.instructions, skills: a.skills,
@@ -3153,6 +3232,8 @@
     var existing = Array.isArray(chatWs.allAgents) ? chatWs.allAgents : [];
     var previousRecords = chatWs.botRecords || [];
     chatWs.botRecords = records.slice();
+    // In a company, My Bots is this same list: one list of your bots.
+    if(hubWorkspace()) chatWs.myBotRecords = chatWs.botRecords;
     scheduleNeedsYouRender();
     chatWs.botRecordsLoaded = true;
     chatWs.allAgents = records.map(function(record){
@@ -3180,11 +3261,18 @@
     renderChatHeaderBar();
     renderChatThread();
   }
+  // Your bots, the same list in Solo and in a company: there it is My Bots,
+  // your Solo bots plus the ones made in that company.
   function loadAgents(){
-    return api('/api/bots').then(function(res){
-      var agents = ((res.data && res.data.bots) || []).filter(function(agent){
+    var lists = hubWorkspace()
+      ? Promise.all([api('/api/bots?workspace=solo'), api('/api/bots')])
+      : api('/api/bots').then(function(res){ return [res]; });
+    return lists.then(function(results){
+      var seen = {};
+      var agents = results.reduce(function(all, res){ return all.concat((res.data && res.data.bots) || []); }, []).filter(function(agent){
         var status = String(agent.status || '').toLowerCase();
-        return status !== 'paused';
+        if(status === 'paused' || seen[agent.id]) return false;
+        return seen[agent.id] = true;
       });
       // Native conversation hydration projects bots down to room identity
       // fields in chatWs.allAgents. Keep the complete API records separately
@@ -3970,8 +4058,12 @@
         '' +
       '</div>' +
       '<div class="styled-agent-edit-body">' +
-        '<section class="styled-agent-edit-section"><div class="styled-agent-edit-label-row"><span class="styled-agent-edit-section-label">BRIEF</span><span class="styled-agent-edit-info-wrap"><button type="button" class="styled-agent-edit-info" data-agent-info-trigger aria-expanded="false" aria-controls="styledAgentEditBriefInfo" aria-label="Brief information" title="Brief information">i</button><span class="styled-agent-edit-info-popover" id="styledAgentEditBriefInfo" role="tooltip">Describe what this bot should do and when it should flag something for a human.</span></span></div><textarea id="styledAgentEditInstructions" class="styled-agent-edit-textarea" aria-label="Bot brief"></textarea></section>' +
-        '<section class="styled-agent-edit-section"><div class="styled-agent-edit-label-row"><span class="styled-agent-edit-section-label">SKILLS</span></div>' + skillPickerHtml('styledAgentEditSkills', editState.skills) + '</section>' +
+        '<section class="styled-agent-edit-section"><div class="styled-agent-edit-label-row"><span class="styled-agent-edit-section-label">INSTRUCTIONS</span><span class="styled-agent-edit-info-wrap"><button type="button" class="styled-agent-edit-info" data-agent-info-trigger aria-expanded="false" aria-controls="styledAgentEditBriefInfo" aria-label="About instructions" title="About instructions">i</button><span class="styled-agent-edit-info-popover" id="styledAgentEditBriefInfo" role="tooltip">Describe what this bot should do and when it should flag something for a human.</span></span></div><textarea id="styledAgentEditInstructions" class="styled-agent-edit-textarea" aria-label="Bot instructions"></textarea></section>' +
+        // A normal user ticks skills; a power user sees them as folders.
+        '<section class="styled-agent-edit-section"><div class="styled-agent-edit-label-row"><span class="styled-agent-edit-section-label">SKILLS</span></div>' +
+          (powerUser() ? '<div class="styled-agent-edit-skill-folders" id="styledAgentEditSkillFolders"></div><div class="styled-agent-edit-skill-add" id="styledAgentEditSkillAdd"></div>'
+            : skillPickerHtml('styledAgentEditSkills', editState.skills)) + '</section>' +
+        styledAgentSharedFolderMarkup(a) +
         styledAgentAutomationMarkup(a) +
         '<section class="styled-agent-edit-section"><div class="styled-agent-edit-label-row"><span class="styled-agent-edit-section-label">WORKPLACES</span><span class="styled-agent-edit-info-wrap"><button type="button" class="styled-agent-edit-info" data-agent-info-trigger aria-expanded="false" aria-controls="styledAgentEditWorkplacesInfo" aria-label="Workplaces information" title="Workplaces information">i</button><span class="styled-agent-edit-info-popover" id="styledAgentEditWorkplacesInfo" role="tooltip">The workplace this bot belongs to. In multiplayer you can share it with the people in your workplace.</span></span></div><div class="styled-agent-edit-select styled-agent-edit-workspace" id="styledAgentEditWorkspace">' + esc(workspaceLabel()) + '</div></section>' +
         '<section class="styled-agent-edit-section"><div class="styled-agent-edit-label-row"><span class="styled-agent-edit-section-label">AVATAR COLOR</span><span class="styled-agent-edit-info-wrap"><button type="button" class="styled-agent-edit-info" data-agent-info-trigger aria-expanded="false" aria-controls="styledAgentEditAvatarInfo" aria-label="Avatar color information" title="Avatar color information">i</button><span class="styled-agent-edit-info-popover" id="styledAgentEditAvatarInfo" role="tooltip">Automatic follows the bot identity.</span></span></div><div class="styled-agent-edit-color-control"><div class="styled-agent-color-options" id="styledAgentEditColorOptions" role="group" aria-label="Bot avatar color">' + colorMarkup + '</div></div></section>' +
@@ -3980,6 +4072,13 @@
     '</div>';
   }
 
+  // The hex color a bot shows right now, saved or worked out from its name.
+  function frozenAgentAvatarColor(a){
+    var saved = normalizeAgentAvatarColor(a && a.avatarColor) || agentAvatarColorFor(a && a.name, a && (a.isBuiltin ? a.agentId : a.id));
+    if(saved) return saved;
+    var hue = MOTE_COLOR_PALETTE[moteColorSlotFor(a && a.name)];
+    return newSetupBotColor(function(){ return (Math.round(hue) + 0.5) / 360; });
+  }
   function renderStyledAgentEditColorControls(){
     var options = el('#styledAgentEditColorOptions');
     if(!options) return;
@@ -4013,9 +4112,13 @@
     });
     var colors = el('#styledAgentEditColorOptions', pane);
     if(name) name.addEventListener('input', function(e){
+      var a = findBenchAgent(editState.agentId);
+      // An automatic color comes from the name, so renaming would repaint the
+      // bot on every keystroke. Keep the color it has now: a rename is still
+      // the same bot.
+      if(a && !normalizeAgentAvatarColor(editState.avatarColor)) editState.avatarColor = frozenAgentAvatarColor(a);
       editState.name = e.target.value;
       var avatar = el('#styledAgentEditAvatar', pane);
-      var a = findBenchAgent(editState.agentId);
       if(avatar && a) avatar.innerHTML = agentAvatarHtml(editState.name || a.name, a.isBuiltin ? a.agentId : a.id, 42, null, editState.avatarColor);
     });
     if(instructions) instructions.addEventListener('input', function(e){ editState.instructions = e.target.value; });
@@ -4071,7 +4174,115 @@
       var remove = el('#styledAgentEditDelete', pane);
       if(remove) remove.style.display = (a.isBuiltin && !a.agentId) ? 'none' : '';
       wireStyledAgentEditControls(pane);
+      renderEditSkillFolders();
+      wireSharedFolderSection(pane, a);
     }
+  }
+  // A power user sees a marketplace bot's shared folder: the files everyone
+  // who uses the bot shares, synced around each run. Owners and admins turn it
+  // on or off; the Hub checks that.
+  function editBotRecord(a){
+    return (chatWs.botRecords || []).filter(function(record){ return String(record.id) === String(a.agentId || a.id); })[0] || null;
+  }
+  function styledAgentSharedFolderMarkup(a){
+    var record = editBotRecord(a), source = record && record.marketSource;
+    if(!powerUser() || !source || !source.teamId) return '';
+    return '<section class="styled-agent-edit-section" id="styledAgentEditSharedFolder"><div class="styled-agent-edit-label-row"><span class="styled-agent-edit-section-label">SHARED FOLDER</span></div>' +
+      '<p class="styled-agent-edit-folder-note">The <code>shared</code> folder in this bot\u2019s working folder, the same for everyone who uses it. It syncs before and after each run; the rest stays on this computer.</p>' +
+      '<div class="styled-agent-edit-folder-row"><span class="styled-agent-edit-folder-status" data-folder-status>' + (source.folder ? 'On' : 'Off') + '</span>' +
+      '<button type="button" class="styled-settings-pill-btn" data-folder-toggle>' + (source.folder ? 'Turn off' : 'Share its folder') + '</button>' +
+      (source.folder ? '<button type="button" class="styled-settings-pill-btn" data-folder-sync>Sync now</button>' : '') + '</div>' +
+      '<div class="bot-market-error" role="alert" data-folder-error></div></section>';
+  }
+  function wireSharedFolderSection(pane, a){
+    var box = el('#styledAgentEditSharedFolder', pane);
+    if(!box) return;
+    var record = editBotRecord(a), source = record.marketSource;
+    var status = el('[data-folder-status]', box), error = el('[data-folder-error]', box);
+    function redraw(){ box.outerHTML = styledAgentSharedFolderMarkup(a); wireSharedFolderSection(pane, a); }
+    var toggle = el('[data-folder-toggle]', box), sync = el('[data-folder-sync]', box);
+    toggle.addEventListener('click', function(){
+      var on = !source.folder;
+      toggle.disabled = true;
+      hubCall('PUT', '/v1/teams/' + source.teamId + '/market/bots/' + encodeURIComponent(source.botId) + '/folder', {enabled: on}).then(function(){
+        return api('/api/bots/' + encodeURIComponent(record.id), {method: 'PUT', body: {marketSource: Object.assign({}, source, {folder: on})}});
+      }).then(function(res){
+        if(res.status !== 200) throw new Error(res.data && res.data.message || 'That didn\u2019t save.');
+        record.marketSource = Object.assign({}, source, {folder: on});
+        redraw();
+      }).catch(function(err){
+        toggle.disabled = false;
+        error.textContent = err && err.status === 404 ? 'Only this bot\u2019s owners and admins can change its shared folder, once the company\u2019s marketplace has folders.' : (err && err.message || 'That didn\u2019t save. Try again.');
+      });
+    });
+    if(sync) sync.addEventListener('click', function(){
+      var engine = sharedFolderSync();
+      if(!engine) return;
+      sync.disabled = true; status.textContent = 'Syncing\u2026'; error.textContent = '';
+      engine.pull(record).then(function(){ return engine.push(record); }).then(function(result){
+        status.textContent = 'On \u00b7 synced' + (result && result.copies && result.copies.length ? ', kept both copies of ' + result.copies.length + ' file' + (result.copies.length === 1 ? '' : 's') : '');
+      }, function(err){ status.textContent = 'On'; error.textContent = err && err.message || 'It didn\u2019t sync. Try again.'; }).then(function(){ sync.disabled = false; });
+    });
+  }
+  // For a power user, the skills the bot carries as folders whose files edit
+  // in place. Remove takes one off and + Add skill puts one on; the bot keeps
+  // it after Save changes.
+  var editSkillFolders = {ids: '', skills: []};
+  function setEditSkills(ids){
+    editState.skills = ids;
+    renderEditSkillFolders();
+  }
+  function renderEditSkillAdd(){
+    var box = el('#styledAgentEditSkillAdd');
+    if(!box) return;
+    var carried = editState.skills || [];
+    var others = (skillsLibrary && skillsLibrary.skills || []).filter(function(skill){ return carried.indexOf(skill.id) < 0; });
+    var full = carried.length >= (skillsLibrary && skillsLibrary.limits ? skillsLibrary.limits.perBot : 10);
+    box.innerHTML = '<details class="styled-agent-edit-skill-choose"' + (box.querySelector('details[open]') ? ' open' : '') + '><summary>+ Add skill</summary><div class="styled-agent-edit-skill-options">'
+      + (full ? '<p class="bot-market-empty">A bot can carry up to 10 skills.</p>' : others.map(function(skill){
+        return '<button type="button" class="styled-agent-edit-skill-option" data-add-skill="' + esc(skill.id) + '"><strong>' + esc(skill.name) + '</strong>' + (skill.description ? '<span>' + esc(skill.description) + '</span>' : '') + '</button>';
+      }).join(''))
+      + '<button type="button" class="bot-market-link add" data-new-skill>New skill…</button></div></details>';
+    els('[data-add-skill]', box).forEach(function(button){
+      button.addEventListener('click', function(){ setEditSkills(carried.concat([button.getAttribute('data-add-skill')])); });
+    });
+    el('[data-new-skill]', box).addEventListener('click', function(){ openBotStorePane('skills'); });
+  }
+  function renderEditSkillFolders(){
+    var box = el('#styledAgentEditSkillFolders');
+    if(!box || !window.MiaBotMarketplace) return;
+    var ids = Array.isArray(editState.skills) ? editState.skills.slice() : [];
+    var key = ids.join(',');
+    function draw(){
+      if(!box.isConnected || editSkillFolders.ids !== key) return;
+      box.innerHTML = editSkillFolders.skills.length
+        ? window.MiaBotMarketplace.skillFoldersHtml(editSkillFolders.skills, {esc: esc}, true)
+        : '<p class="bot-market-empty">No skills yet.</p>';
+      els('.bot-market-skill', box).forEach(function(folder, index){
+        var skill = editSkillFolders.skills[index], summary = folder.querySelector('summary');
+        if(!skill || !summary) return;
+        summary.insertAdjacentHTML('beforeend', '<button type="button" class="bot-market-link" data-remove-skill title="Take this skill off the bot. It stays in your skills.">Remove</button>');
+        summary.lastChild.addEventListener('click', function(event){
+          event.preventDefault(); event.stopPropagation();
+          setEditSkills((editState.skills || []).filter(function(id){ return id !== skill.id; }));
+        });
+      });
+      renderEditSkillAdd();
+      els('[data-card-edit]', box).forEach(function(target){
+        target.addEventListener('click', function(){ beginSkillFileEdit(target, editSkillFolders.skills, draw); });
+        target.addEventListener('keydown', function(event){ if(event.key === 'Enter'){ event.preventDefault(); beginSkillFileEdit(target, editSkillFolders.skills, draw); } });
+      });
+    }
+    if(editSkillFolders.ids === key && editSkillFolders.skills.length === ids.length) return draw();
+    editSkillFolders = {ids: key, skills: []};
+    box.innerHTML = ids.length ? '<p class="bot-market-empty">Loading…</p>' : '';
+    Promise.all(ids.map(function(id){
+      return api('/api/skills/' + encodeURIComponent(id)).then(function(res){ return res.status === 200 && res.data ? res.data.skill : null; }, function(){ return null; });
+    })).then(function(skills){
+      if(editSkillFolders.ids !== key) return;
+      editSkillFolders.skills = skills.filter(Boolean);
+      draw();
+    });
   }
 
   function openCinema(origin){
@@ -4164,14 +4375,13 @@
   function openEditCinema(id){
     var a = findBenchAgent(id);
     if(!a) return;
-    var text = a.instructions || (a.isBuiltin ? a.brief : '') || '';
-    text = String(text).replace(/\n?\s*Automation:\s*[^\n]*$/i, '').trim();
+    var text = editInstructionsText(a.instructions || (a.isBuiltin ? a.brief : '') || '');
     var modelIx = BENCH_MODELS.indexOf(a.model);
     var k = matchBenchKind(text) || BENCH_FALLBACK_KIND;
     var currentDepts = agentDepartments(a);
     editState = {
       agentId: id, isBuiltin: a.isBuiltin, name: a.name,
-      instructions: text, skills: Array.isArray(a.skills) ? a.skills.slice() : [], instructionsRevision: a.instructionsRevision, model: a.model || selectedConnectedBotModel(), modelIx: modelIx === -1 ? 0 : modelIx,
+      instructions: text, loadedInstructions: text, skills: Array.isArray(a.skills) ? a.skills.slice() : [], instructionsRevision: a.instructionsRevision, model: a.model || selectedConnectedBotModel(), modelIx: modelIx === -1 ? 0 : modelIx,
       departments: currentDepts.length ? currentDepts.slice() : guessDepartmentsFor(text),
       avatarColor: normalizeAgentAvatarColor(a.avatarColor),
       suggestion: suggestedInstructionsFor(text), suggestDismissed: false,
@@ -4179,6 +4389,7 @@
     };
     editState.testRuns.push(buildTestRun(k, k.sample.task, editState.testScopes));
     cinema.mode = 'edit';
+    refreshEditCinemaInstructions();
     if(styledAgentEditPaneAvailable()){
       prepareChatUtilityPane('agent-edit');
       renderChatInfoPane();
@@ -4196,7 +4407,50 @@
     el('#benchEditTextarea').focus();
   }
 
+  // The editor shows a bot's instructions without the old trailing
+  // "Automation:" line; automations are edited on their own.
+  function editInstructionsText(value){
+    return String(value || '').replace(/\n?\s*Automation:\s*[^\n]*$/i, '').trim();
+  }
+  function editInstructionsChanged(){
+    return typeof editState.loadedInstructions !== 'string'
+      || String(editState.instructions || '').trim() !== editState.loadedInstructions.trim();
+  }
+  // A bot's instructions can change on disk while the bot list still holds an
+  // older copy: the bot rewrites its own when its owner accepts the change in
+  // chat, and Mia can rewrite them too. Read the bot again so the editor holds
+  // the current text and revision. Text the person already edited is left as
+  // it is; saving it then meets the conflict resolveEditInstructionsConflict handles.
+  // -> the bot as read, or null
+  function refreshEditCinemaInstructions(){
+    var agentId = editState.agentId;
+    var a = findBenchAgent(agentId);
+    var targetId = a && (a.isBuiltin ? a.agentId : a.id);
+    if(!targetId) return Promise.resolve(null);
+    return api('/api/bots/' + encodeURIComponent(targetId)).then(function(res){
+      var bot = res.status === 200 && res.data && res.data.bot;
+      if(!bot || cinema.mode !== 'edit' || editState.agentId !== agentId) return null;
+      if(!editInstructionsChanged() && bot.instructionsRevision){
+        var text = editInstructionsText(bot.instructions);
+        editState.instructions = text;
+        editState.loadedInstructions = text;
+        editState.instructionsRevision = bot.instructionsRevision;
+        var field = el('#styledAgentEditInstructions') || el('#benchEditTextarea');
+        if(field && field.value !== text) field.value = text;
+      }
+      return bot;
+    }).catch(function(){ return null; });
+  }
+  // A bot's files changed (the bot list was read again): keep an open editor current.
+  if(typeof window !== 'undefined' && window.addEventListener) window.addEventListener('mia-bots-changed', function(){
+    if(cinema.mode === 'edit' && editState.agentId) refreshEditCinemaInstructions();
+  });
+
   function saveEditCinema(){
+    submitEditCinema(false);
+  }
+  // retried: this is the one automatic second try after a revision conflict.
+  function submitEditCinema(retried){
     var a = findBenchAgent(editState.agentId);
     if(!a) return;
     var instructions = editState.instructions.trim();
@@ -4221,21 +4475,49 @@
     // Profile edits leave model selection to chat. Omit it so a stale editor
     // cannot overwrite the current model or require a connected provider.
     var body = {name: name, instructions: instructions, expectedInstructionsRevision: editState.instructionsRevision, avatarColor: editState.avatarColor || null};
+    // Instructions the person left alone are not sent, so a newer copy on
+    // disk stays as it is and only the other fields save.
+    if(!editInstructionsChanged()){ delete body.instructions; delete body.expectedInstructionsRevision; }
     if(!styledEditOpen) body.model = model;
     if(skillsLibrary) body.skills = (editState.skills || []).filter(function(id){ return skillsLibrary.skills.some(function(skill){ return skill.id === id; }); });
     api('/api/bots/' + targetId, {method:'PUT', body:body}).then(function(res){
-      if(res.status === 200) reopenAndClose();
-      else if(res.status === 409) showBenchToast('Instructions changed on disk. Reload the bot before saving.');
-    }).catch(function(){});
+      if(res.status === 200){ reopenAndClose(); publishCompanyBotEdit(targetId); }
+      else if(res.status === 409) resolveEditInstructionsConflict(!retried);
+      // Any other answer leaves the editor open, so say the save failed.
+      else showBenchToast((res.data && res.data.message) || 'That didn’t save. Try again.');
+    }).catch(function(){ showBenchToast('That didn’t save. Try again.'); });
+  }
+  // The save named an older revision of the instructions than the one on
+  // disk. The check is there so an editor opened earlier never silently
+  // replaces a newer version, such as one the bot wrote after its owner
+  // accepted it in chat. Read the bot again, then:
+  // - nothing on disk is lost by saving (the file still holds what the person
+  //   opened, or already holds their text): save again at once;
+  // - the file holds other new text: say so, and save the person's version
+  //   with one click (or with Save, which now names the current revision).
+  // autoRetry is false after the one automatic retry, so this never loops.
+  function resolveEditInstructionsConflict(autoRetry){
+    var opened = String(editState.loadedInstructions || '').trim();
+    var agentId = editState.agentId;
+    return refreshEditCinemaInstructions().then(function(bot){
+      if(editState.agentId !== agentId) return;
+      if(!bot || !bot.instructionsRevision){ showBenchToast('That didn’t save. Try again.'); return; }
+      var latest = editInstructionsText(bot.instructions);
+      var mine = String(editState.instructions || '').trim();
+      editState.instructionsRevision = bot.instructionsRevision;
+      editState.loadedInstructions = latest;
+      if(autoRetry && (latest === opened || latest === mine)){ submitEditCinema(true); return; }
+      showBenchToast('These instructions changed while you were editing. Click to save yours instead.', function(){ submitEditCinema(true); });
+    });
   }
 
   // Shared swatch-grid markup for the Edit-agent cinema and compact Manage
   // Agents menu. The palette and data attributes stay identical so both
   // surfaces use the same validated color values.
-  function agentColorSwatchesHtml(currentColor, colorInputId, classPrefix){
+  function agentColorSwatchesHtml(currentColor, colorInputId, classPrefix, noAutomatic){
     classPrefix = classPrefix || 'bench-agent-color';
     var current = normalizeAgentAvatarColor(currentColor);
-    var html = '<button type="button" class="' + classPrefix + '-swatch automatic' + (!current ? ' selected' : '') + '" data-agent-color="" aria-label="Use automatic color" aria-pressed="' + (!current ? 'true' : 'false') + '" title="Automatic color">' +
+    var html = noAutomatic ? '' : '<button type="button" class="' + classPrefix + '-swatch automatic' + (!current ? ' selected' : '') + '" data-agent-color="" aria-label="Use automatic color" aria-pressed="' + (!current ? 'true' : 'false') + '" title="Automatic color">' +
       '<span class="' + classPrefix + '-auto-mark">A</span></button>';
     html += AGENT_COLOR_OPTIONS.map(function(option){
       var selected = current === option.value;
@@ -4947,6 +5229,26 @@
   // The requester's own Mia runs their bot requests right away, on their own
   // computer and subscription, exactly as Solo does. `immediate` skips the
   // background throttle; a request arriving mid-poll runs once more after it.
+  // A sign-in token lasts about a minute and a bot run can take many, so
+  // while any of this person's runs is going Mia hands the backend a fresh
+  // token every 20 seconds, whatever room is open. It stops when none is left.
+  var HUB_RUN_TOKEN_MS=20000, hubRunTokenTimer=null;
+  function keepHubRunTokensFresh(){
+    if(hubRunTokenTimer || !window.MiaHubChat)return;
+    hubRunTokenTimer=setInterval(function(){
+      window.MiaHubChat.localCall('POST','/token',{}).then(function(result){
+        if(!result || !result.running){clearInterval(hubRunTokenTimer);hubRunTokenTimer=null;}
+      },function(error){
+        if(error && error.status===403){clearInterval(hubRunTokenTimer);hubRunTokenTimer=null;}
+      });
+    },HUB_RUN_TOKEN_MS);
+  }
+  // The page open in the Mia browser, so a company bot asked from here can
+  // read it as it does in its own chat.
+  function hubOpenPage(){
+    var page=window.miaNativeBrowser && window.miaNativeBrowser.currentPage ? window.miaNativeBrowser.currentPage() : null;
+    return page ? {browserContext:page} : {};
+  }
   function pollHubBots(roomId,immediate){
     if(!inHubRoom(roomId) || !roomId || chatWs.configured===false)return Promise.resolve();
     var state=chatRoomState(roomId),workspace=activeWorkspaceKey;
@@ -4954,14 +5256,63 @@
     if(!immediate && Date.now()-Number(state.hubExecutionAt||0)<15000)return Promise.resolve();
     state.hubExecutionAt=Date.now();
     var selection=chatModelSelectionMetadata();
-    state.hubExecutionRequest=window.MiaHubChat.localCall('POST','/poll',Object.assign({teamId:workspace.slice(4),channelId:roomId},selection?{modelSelection:selection}:{}))
-      .then(function(result){state.hubPendingRuns=result.pending||[];if(chatWs.activeRoomId===roomId)renderChatHeaderBar();})
+    state.hubExecutionRequest=window.MiaHubChat.localCall('POST','/poll',Object.assign({teamId:workspace.slice(4),channelId:roomId},selection?{modelSelection:selection}:{},hubOpenPage()))
+      .then(function(result){state.hubPendingRuns=result.pending||[];if(result.running)keepHubRunTokensFresh();if(chatWs.activeRoomId===roomId)renderChatHeaderBar();})
       .catch(function(){/* Own requests authorize local execution; handoffs await local acceptance. */})
       .finally(function(){
         state.hubExecutionRequest=null;
         if(state.hubExecutionAgain && workspace===activeWorkspaceKey){state.hubExecutionAgain=false;pollHubBots(roomId,true);}
       });
     return state.hubExecutionRequest;
+  }
+  // The bots of a channel: the company's bots placed in it, then any bot from
+  // before the company had its own list that is live. A bot is usable as soon
+  // as it is added; nothing waits for an admin.
+  function hubChannelBots(legacy,market){
+    var seen={};
+    var bots=(market||[]).map(function(bot){seen[bot.id]=true;return Object.assign({},bot,{published:true,market:true,owner_id:bot.shared_by});});
+    (legacy||[]).forEach(function(bot){if(bot.published && !seen[bot.id])bots.push(bot);});
+    return bots;
+  }
+  // The company bot a message asks: the first one it @mentions by name.
+  function hubMentionedMarketBot(bots,text){
+    var lower=String(text||'').toLowerCase(),found=null,at=-1;
+    (bots||[]).forEach(function(bot){
+      if(!bot.market || !bot.name)return;
+      var mention='@'+String(bot.name).toLowerCase(),index=lower.indexOf(mention);
+      while(index>=0 && /[a-z0-9_]/.test(lower.charAt(index+mention.length)))index=lower.indexOf(mention,index+1);
+      if(index>=0 && (at<0 || index<at || index===at && bot.name.length>found.name.length)){found=bot;at=index;}
+    });
+    return found;
+  }
+  // Your own Mia answers for a company bot you asked, with the company's
+  // latest version of it. The reply shows as working until it is done.
+  function askHubMarketBot(roomId,bot,sequence){
+    var replyId=window.MiaHubChat.id(),selection=chatModelSelectionMetadata(),me=hubChat.membership && hubChat.membership.clerk_user_id;
+    var folderBot=companyBotFolder(bot),ask={teamId:activeWorkspaceKey.slice(4),channelId:roomId,botId:bot.id,replyId:replyId,triggerSequence:sequence};
+    var job={id:replyId,channel_id:roomId,bot_name:bot.name,state:'claimed',market:true,requester_id:me,executor_id:me,created_at:Date.now()/1000,folderBot:folderBot};
+    trackHubDispatch(job);
+    // A reply the live feed never closes stops showing as working by itself.
+    setTimeout(function(){settleHubMarketReplies([{id:replyId,status:'failed'}]);},HUB_MARKET_RUN_MS);
+    // The bot's memory, as everyone left it, before the run reads it.
+    return pullSharedFolder(folderBot).then(function(){
+      return window.MiaHubChat.localCall('POST','/ask',Object.assign(ask,selection?{modelSelection:selection}:{},hubOpenPage()));
+    }).then(function(){keepHubRunTokensFresh();})
+      .catch(function(error){
+        trackHubDispatch(Object.assign({},job,{state:'failed'}));
+        showBenchToast(bot.name+' couldn’t start: '+hubActionError(error,'try again.'));
+      });
+  }
+  var HUB_MARKET_RUN_MS=10*60*1000;
+  // A company bot's reply that is no longer "working" ends its run here.
+  function settleHubMarketReplies(rows){
+    (rows||[]).forEach(function(row){
+      var job=row && hubChat.dispatches && hubChat.dispatches[row.id];
+      if(!job || !job.market || row.status==='working')return;
+      trackHubDispatch(Object.assign({},job,{state:row.status==='failed'?'failed':'done'}));
+      // What the run learned goes back to everyone who uses the bot.
+      if(job.folderBot)pushSharedFolder(job.folderBot);
+    });
   }
   function refreshHubBotState(roomId,force){
     if(!inHubRoom(roomId) || !roomId || chatWs.configured===false)return Promise.resolve();
@@ -4974,7 +5325,9 @@
     var refreshDirectory=force || !state.hubDirectoryAt || Date.now()-state.hubDirectoryAt>=60000;
     state.hubBotRequestGeneration=generation;
     var request=state.hubBotRequest=Promise.all([
-      hubCall('GET',hubPath()+'/channels/'+roomId+'/bots'),
+      Promise.all([hubCall('GET',hubPath()+'/channels/'+roomId+'/bots').catch(function(){return {bots:[]};}),
+        hubCall('GET',hubPath()+'/channels/'+roomId+'/market-bots').catch(function(){return {bots:[]};})])
+        .then(function(lists){return {bots:hubChannelBots(lists[0].bots,lists[1].bots)};}),
       // The channel's own members; a Hub without per-channel membership
       // answers 404 here, and then every team member is in every channel.
       refreshDirectory ? hubCall('GET',hubPath()+'/channels/'+roomId+'/members').catch(function(error){
@@ -4985,7 +5338,6 @@
       refreshDirectory ? hubCall('GET',hubPath()+'/members').catch(function(){return {members:hubChat.members||[]};}) : Promise.resolve({members:hubChat.members||[]})
     ]).then(function(results){
       if(workspace!==activeWorkspaceKey || roomId!==chatWs.activeRoomId || generation!==chatWs.navigationGeneration || chatWs.configured===false)return;
-      var previousAdmissions=JSON.stringify((state.hubBots||[]).map(function(b){return b.admission;}));
       state.hubBots=results[0].bots||[];
       // A channel with no member list of its own is open to the whole team.
       if(refreshDirectory && !(results[1].members||[]).length)results[1].members=results[3].members||[];
@@ -4994,7 +5346,7 @@
       state.mentionRoster={humans:hubMentionHumans(results[1].members||[],results[3].members||[]),
         agents:state.hubBots.filter(function(bot){return !!bot.published;}).map(function(bot){return {id:bot.id,name:bot.name,principalType:'bot',inChat:true};}),
         privateAgents:[],notInChatAgents:(results[2].bots||[]).filter(function(bot){return !names[bot.name.toLowerCase()];}),loading:false};
-      renderChatHeaderBar();if(previousAdmissions!==JSON.stringify(state.hubBots.map(function(b){return b.admission;})))renderChatThread();if(chatMention.open)renderMentionPopover();
+      renderChatHeaderBar();if(chatMention.open)renderMentionPopover();
       if(chatInfo.open && chatInfo.mode==='agents')renderChatInfoPane();
     }).catch(function(){/* Human transport reports its own access/connectivity state. */}).finally(function(){if(state.hubBotRequest===request)state.hubBotRequest=null;});
     return request;
@@ -5196,6 +5548,18 @@
   // name; a group without its own name shows its members' names.
   // A bot chat is one person's private conversation with a company bot.
   function hubPrivateConversation(channel){ return !!channel && (channel.kind==='dm' || channel.kind==='group' || channel.kind==='bot'); }
+  // Mia's agent runtime sleeps after a quiet while. Typing a message starts it
+  // again, so it is ready by the time the message is sent. A chat between
+  // people needs no agent.
+  var agentWakeAt = 0;
+  function wakeAgentForTyping(){
+    var channel = hubChannel(chatWs.activeRoomId);
+    if(channel && (channel.kind==='dm' || channel.kind==='group')) return;
+    if(Date.now() - agentWakeAt < 60000) return;
+    agentWakeAt = Date.now();
+    api('/api/agent/wake', {method:'POST'}).catch(function(){});
+  }
+  document.addEventListener('input', function(e){ if(e.target && e.target.id==='ccInput') wakeAgentForTyping(); });
   // Teammates' emails are remembered per team, from the member list and from
   // their messages, so a conversation keeps their name after they leave.
   var HUB_PEOPLE_STORAGE_KEY = 'miaHubPeople';
@@ -5254,9 +5618,14 @@
     return names[0] || 'Former colleague';
   }
   // Team rows use the same 40px mark column as solo rows: a # tile for a
-  // channel, the teammate's avatar for a direct message, initials for a group.
+  // channel (its picture once it has one), the teammate's avatar for a
+  // direct message, initials for a group.
   function hubChannelMark(channel){
-    if(!hubPrivateConversation(channel))return '<span class="chat-row-mark channel" aria-hidden="true">#</span>';
+    if(!hubPrivateConversation(channel)){
+      var picture=channel.picture_at && hubChannelPictureSrc(channel);
+      return picture ? '<span class="chat-row-mark tile" aria-hidden="true"><img alt="" src="'+esc(picture)+'" /></span>'
+        : '<span class="chat-row-mark channel" aria-hidden="true">#</span>';
+    }
     if(channel.kind==='bot'){
       var bot=channel.bot||{};
       return '<span class="chat-row-mark tile" aria-hidden="true">'+agentAvatarHtml(bot.name||'Bot',String(bot.source_bot_id||bot.id||channel.id),40,null,normalizeAgentAvatarColor(bot.avatar_color),true)+'</span>';
@@ -5264,6 +5633,22 @@
     var others=hubOtherMemberIds(channel).map(hubPersonEmail).filter(Boolean);
     if(channel.kind==='dm' && others.length===1)return '<span class="chat-row-mark tile human" aria-hidden="true">'+humanAvatarContent(others[0])+'</span>';
     return '<span class="chat-row-mark tile human" aria-hidden="true">'+esc(benchMark(hubChannelTitle(channel)))+'</span>';
+  }
+  // The channel list only says when a picture was set (picture_at); the
+  // picture is its own Hub call. Fetched once per channel and picture_at,
+  // then the sidebar draws again. -> data URL, or null until it arrives
+  var hubChannelPictures={};
+  function hubChannelPictureSrc(channel){
+    var key=channel.id+':'+channel.picture_at;
+    if(key in hubChannelPictures) return hubChannelPictures[key];
+    hubChannelPictures[key]=null;
+    hubCall('GET',hubPath()+'/channels/'+channel.id+'/picture').then(function(res){
+      if(!res || !res.data){ delete hubChannelPictures[key]; return; }
+      hubChannelPictures[key]='data:'+res.mime+';base64,'+res.data;
+      renderChatSidebar();
+    // A read that failed is asked again the next time the list is drawn.
+    }).catch(function(){ delete hubChannelPictures[key]; });
+    return null;
   }
   function hubChannelLabel(channel){ return !channel ? '' : hubPrivateConversation(channel) ? hubChannelTitle(channel) : '# '+channel.name; }
   function hubRoom(channel){ var title=hubChannelTitle(channel); return {id:channel.id,roomId:channel.id,conversationId:channel.id,kind:'group',roomType:'group',name:title,roomName:title,members:[]}; }
@@ -5327,28 +5712,31 @@
     showBenchToast('Describe the bot for ' + target.label + '. It joins the channel when you activate it.');
   }
   // The one way a bot joins a shared channel, whether it already existed or
-  // was just created: it is shared into the channel and, when you are a team
-  // admin, published right away. Anyone else's bot waits for an admin.
-  // -> Promise<true when published>
-  // A copy for another company (see copyCompanyBotToCompany) brings its
-  // reviewed skills and your role in that company.
+  // was just created: it goes into the company's bots and into the channel,
+  // live at once. `copy` carries what the person chose when adding it: who
+  // can use it, and for a copy to another company its reviewed skills.
+  // -> Promise<true>
   function shareBotToHubChannel(teamId, channelId, localBotId, copy){
     var body = {teamId: teamId, channelId: channelId, localBotId: String(localBotId)};
-    if(copy) body.skills = copy.skills;
-    return window.MiaHubChat.localCall('POST', '/share', body).then(function(result){
-      var version = result && result.proposal && result.proposal.version, bot = result && result.bot;
+    if(copy && copy.skills) body.skills = copy.skills;
+    if(copy && copy.access) body.access = copy.access;
+    return window.MiaHubChat.localCall('POST', '/share', body).then(function(){ refreshCompanyBots(); return true; });
+  }
+  // An edit made inside a company updates that company's copy of the bot for
+  // everyone who uses it, at once. The same edit made in Solo leaves the copy alone.
+  function publishCompanyBotEdit(localBotId){
+    if(activeWorkspaceKey.indexOf('hub_') !== 0 || !window.MiaHubChat) return Promise.resolve();
+    return window.MiaHubChat.localCall('POST', '/update', {teamId: activeWorkspaceKey.slice(4), localBotId: String(localBotId)}).then(function(result){
+      if(!(result && result.updated || []).length) return;
       refreshCompanyBots();
-      var role = copy ? copy.role : hubChat.membership && hubChat.membership.role;
-      if(role !== 'admin' || !version || !bot) return false;
-      // A copy is already in the other company once shared; if approving
-      // fails, an admin there approves it as for anyone's bot.
-      return hubCall('POST', '/v1/teams/' + teamId + '/channels/' + channelId + '/bots/' + bot.id + '/versions/' + version + '/approve', {}).then(function(){ refreshCompanyBots(); return true; },
-        function(error){ if(copy) return false; throw error; });
+      showBenchToast('Saved and updated for everyone in the company');
+    }).catch(function(error){
+      showBenchToast(error && error.code === 'bot_name_taken' ? 'Saved on this computer. The company already has a bot with that name, so its copy keeps the old one.'
+        : 'Saved on this computer, but the company copy didn’t update. Save again to retry.');
     });
   }
-  function hubBotJoinedMessage(name, label, published){
-    return published ? name + ' joined ' + label + '. Mention @' + name + ' to use it.'
-      : name + ' was added to ' + label + '. A company admin must approve it in Bot versions & runs before it can reply.';
+  function hubBotJoinedMessage(name, label){
+    return name + ' joined ' + label + '. Mention @' + name + ' to use it.';
   }
   function addCreatedBotToTeam(created, conversation, target){
     var name = String(created.name || 'Bot');
@@ -5357,7 +5745,7 @@
       var channel = hubChannel(target.channelId);
       if(channel) openHubChannel(channel);
       refreshHubBotState(target.channelId, true);
-      showBenchToast(hubBotJoinedMessage(name, target.label, published));
+      showBenchToast(hubBotJoinedMessage(name, target.label));
     }).catch(function(error){
       showBenchToast(name + ' was created, but it could not join ' + target.label + ': ' + (error && error.message || 'add it from People and bots in the channel.'));
       loadChatRoom(conversation.id, 'agent', created.name);
@@ -5367,48 +5755,134 @@
   // Bots section empty; channels still load.
   function loadTeamBotChats(){
     var workspace=activeWorkspaceKey;
-    return Promise.all([
-      api('/api/bots?workspace=solo').then(function(res){ return res.status===200 && res.data && res.data.bots || []; }),
-      loadNativeConversations(),
-      api('/api/bots').then(function(res){ return res.status===200 && res.data && res.data.bots || []; })
-    ]).then(function(results){
+    return Promise.all([loadAgents(), loadNativeConversations()]).then(function(results){
       if(activeWorkspaceKey!==workspace)return;
-      // botRecords also takes this workspace's own list later, so My Bots keeps its own:
-      // your Solo bots plus any bot made while in this team.
-      var seen={}, myBots=results[0].concat(results[2]).filter(function(bot){
-        if(seen[bot.id] || String(bot.status||'').toLowerCase()==='paused')return false;
-        return seen[bot.id]=true;
-      });
-      chatWs.myBotRecords=myBots;
-      syncChatBotRecords(myBots);
       applyNativeConversationList(results[1]);
     }).catch(function(){});
   }
-  // The chat you last had open with a bot in this team, else its main chat,
+  // The bot's chat in this team with the newest message (teamBotChat),
   // made the first time you open it.
   function openTeamBotChat(bot){
-    var lastChat=rememberedAgentChats()[bot.id];
-    var botChats=(chatWs.nativeConversations||[]).filter(function(conversation){
-      return (conversation.metadata||{}).botId===bot.id;
-    });
-    var existing=botChats.filter(function(conversation){ return conversation.id===lastChat; })[0]
-      || botChats.filter(function(conversation){ return (conversation.metadata||{}).conversationMode!=='fresh'; })[0];
+    var existing=teamBotChat(bot);
     if(existing)return loadChatRoom(existing.id,'agent',bot.name);
     var workspace=activeWorkspaceKey;
-    return window.MiaHubChat.sessionToken().then(function(token){
-      return api('/api/conversations?workspace=solo',{method:'POST',headers:{'x-hub-token':token},body:{type:'bot',name:bot.name,
-        metadata:{botId:bot.id,teamWorkspace:workspace,departments:Array.isArray(bot.departments)?bot.departments:[],source:'team-bot-chat'}}});
-    }).then(function(res){
-      var conversation=res.data && res.data.conversation;
-      if((res.status!==201 && res.status!==200) || !conversation)throw new Error('team bot chat');
+    // Same chat bot setup makes (createNativeAgentConversation), so a bot
+    // never ends up with two.
+    return createNativeAgentConversation(bot).then(function(conversation){
       if(activeWorkspaceKey!==workspace)return;
       if(!(chatWs.nativeConversations||[]).some(function(item){return item.id===conversation.id;}))chatWs.nativeConversations.push(conversation);
       applyNativeConversationList(chatWs.nativeConversations);
       return loadChatRoom(conversation.id,'agent',bot.name);
     }).catch(function(){ showBenchToast('Couldn\'t open a chat with '+bot.name+'. Try again.'); });
   }
+  // In a company, Mia is your own 1:1 chat, never in a channel and never
+  // @-mentioned. Each company has its own Mia chat, apart from Solo's.
+  function teamMiaChat(){
+    return latestOwnerConversation('gateway');
+  }
+  function openTeamMiaChat(){
+    var existing=teamMiaChat();
+    if(existing)return loadChatRoom(existing.id,'agent','Mia');
+    var workspace=activeWorkspaceKey;
+    return window.MiaHubChat.sessionToken().then(function(token){
+      return api('/api/conversations?workspace=solo',{method:'POST',headers:{'x-hub-token':token},body:{type:'agent',name:'Mia',
+        metadata:{agentId:'gateway',teamWorkspace:workspace,source:'team-mia-chat'}}});
+    }).then(function(res){
+      var conversation=res.data && res.data.conversation;
+      if((res.status!==201 && res.status!==200) || !conversation)throw new Error('team mia chat');
+      if(activeWorkspaceKey!==workspace)return;
+      if(!(chatWs.nativeConversations||[]).some(function(item){return item.id===conversation.id;}))chatWs.nativeConversations.push(conversation);
+      applyNativeConversationList(chatWs.nativeConversations);
+      return loadChatRoom(conversation.id,'agent','Mia');
+    }).catch(function(){ showBenchToast('Couldn\'t open your chat with Mia. Try again.'); });
+  }
+  function teamMiaRow(){
+    var chat=teamMiaChat(), state=chat && chatWs.byRoom[chat.id];
+    var button=document.createElement('button'); button.type='button';
+    button.className='chat-recent-row hub-channel-row hub-mia-row'+(chat && chatWs.activeRoomId===chat.id?' active':'');
+    button.setAttribute('data-team-mia','');
+    button.title='Your own chat with Mia. She can manage your bots here.';
+    button.innerHTML='<span class="chat-row-mark tile">'+miaAvatarHtml(40,'mia-avatar-mark--static','static')+'</span>'
+      +sidebarRowText('Mia',chat ? chat.id : null,!!(state && state.thinking));
+    button.addEventListener('click',function(){ openTeamMiaChat(); });
+    return button;
+  }
+  // A shared bot's shared folder (bot-folder-sync.js): the same files for
+  // everyone who uses the bot, pulled before your message reaches it and
+  // pushed after its reply. A failed sync never blocks the chat.
+  var botFolderSync = null, sharedFolderPushes = {};
+  function sharedFolderSync(){
+    if(!botFolderSync && window.MiaBotFolderSync && window.MiaTeamFiles){
+      botFolderSync = window.MiaBotFolderSync.createSync({api: api, hubCall: hubCall, teamFiles: window.MiaTeamFiles,
+        who: String(displayNameForEmail(currentUser) || '').split(/\s+/)[0]});
+    }
+    return botFolderSync;
+  }
+  function sharedFolderBot(roomId){
+    var conversation = (chatWs.nativeConversations || []).filter(function(item){ return item.id === roomId; })[0];
+    var botId = conversation && conversation.metadata && conversation.metadata.botId;
+    var bot = botId && (chatWs.botRecords || []).filter(function(record){ return String(record.id) === String(botId); })[0];
+    return bot && bot.marketSource && bot.marketSource.folder === true ? bot : null;
+  }
+  // A company bot asked in a channel: one shared folder for the whole
+  // company, kept in the bot's work folder for that company on this computer,
+  // whether or not the person has their own copy of the bot. Most company
+  // bots have no shared folder, so a sync that can't happen says nothing.
+  function companyBotFolder(bot){
+    var teamId = activeWorkspaceKey.slice(4);
+    return {id: 'hub:' + teamId + ':' + bot.id, name: bot.name, marketSource: {teamId: teamId, botId: bot.id, folder: true}, quietSync: true};
+  }
+  function pullSharedFolderBeforeSend(roomId){ return pullSharedFolder(sharedFolderBot(roomId)); }
+  function pushSharedFolderAfterRun(roomId){ pushSharedFolder(sharedFolderBot(roomId)); }
+  function pullSharedFolder(bot){
+    var sync = bot && sharedFolderSync();
+    if(!sync) return Promise.resolve();
+    var controller = new AbortController(), timer;
+    var timeout = new Promise(function(resolve){ timer = setTimeout(function(){ controller.abort(); resolve(); }, 60000); });
+    return Promise.race([sync.pull(bot, controller.signal), timeout]).then(function(result){
+      if(result && result.skipped && result.skipped.length) showBenchToast(bot.name + '\u2019s shared folder skipped files with unsupported names or sizes: ' + result.skipped.slice(0, 3).join(', ') + (result.skipped.length > 3 ? ' and more.' : '.'));
+    }).catch(function(error){
+      if(bot.quietSync) return;
+      showBenchToast('Couldn\u2019t get ' + bot.name + '\u2019s latest shared files: ' + (error && error.message || 'try again.') + ' It works from the ones on this computer.');
+    }).finally(function(){ clearTimeout(timer); });
+  }
+  function pushSharedFolder(bot){
+    var sync = bot && sharedFolderSync();
+    if(!sync || sharedFolderPushes[bot.id]) return;
+    sharedFolderPushes[bot.id] = sync.push(bot).then(function(result){
+      if(result && result.skipped && result.skipped.length) showBenchToast(bot.name + '\u2019s shared folder skipped files with unsupported names or sizes: ' + result.skipped.slice(0, 3).join(', ') + (result.skipped.length > 3 ? ' and more.' : '.'));
+      if(result && result.copies && result.copies.length) showBenchToast('Someone changed the same shared file meanwhile; ' + bot.name + ' kept both: ' + result.copies.join(', ') + '.');
+    }, function(error){
+      if(bot.quietSync) return;
+      showBenchToast(bot.name + '\u2019s shared files didn\u2019t sync: ' + (error && error.message || 'try again.') + ' They stay on this computer and sync after the next run.');
+    }).then(function(){ delete sharedFolderPushes[bot.id]; });
+  }
+  // The one-time card about bots sharing what they learn (bot-memory-intro.js):
+  // the person's bots that keep a company memory and have a chat with them here.
+  function botsWithCompanyMemory(){
+    var seen = {};
+    return (chatWs.nativeConversations || []).map(function(conversation){
+      var bot = sharedFolderBot(conversation.id);
+      if(!bot || seen[bot.id]) return null;
+      seen[bot.id] = true;
+      return {bot: bot, roomId: conversation.id};
+    }).filter(Boolean);
+  }
+  function showBotMemoryIntro(){
+    if(window.MiaBotMemoryIntro) window.MiaBotMemoryIntro.showOnce({api: api, bots: botsWithCompanyMemory, start: addLearnedToBotMemory});
+  }
+  // Each bot is asked in its own chat, one after another, with the company's
+  // memory pulled first; its reply pushes the memory back like any other run.
+  var BOT_MEMORY_INTRO_ASK = 'Your memory is now shared with everyone in the company who uses you. Go over this chat and save what you learned working with me as lessons in your memory. Keep lessons about the work only; leave my messages, files and personal details out. When you are done, tell me in one line how many lessons you saved.';
+  function addLearnedToBotMemory(list){
+    list.reduce(function(done, item){
+      return done.then(function(){ return pullSharedFolder(item.bot); }).then(function(){
+        return sendNativeConversationEvent(BOT_MEMORY_INTRO_ASK, null, null, item.roomId, {botMemoryIntro: true});
+      }).catch(function(){ /* The bot still learns from its next chats. */ });
+    }, Promise.resolve());
+  }
   function initHubChat(){
-    hubHiddenBotsOpen[activeWorkspaceKey]=false;
+    ['channels','bots','company-bots'].forEach(function(key){ hubHiddenBotsOpen[activeWorkspaceKey+':'+key]=false; });
     // Local startup callbacks may already have selected Mia. A Hub selection
     // is valid only after this team's authoritative channel list is loaded.
     // After a reload, reopen the channel this team last had open.
@@ -5419,7 +5893,7 @@
     chatWs.activeRoomId=null;chatWs.activeKind=null;chatWs.activeLabel='';
     chatWs.nativeConversations=[];
     chatWs.native=false; chatWs.allAgents=[]; chatWs.humans=[];
-    hubChat.companyBots=[];
+    hubChat.companyBots=[]; hubChat.marketBots=[]; hubChat.companyBotResults=null;
     var teamBots=loadTeamBotChats();
     return loadHubTeams(false).then(refreshHubChannels).then(function(){ loadCompanyBots(); return teamBots; }).then(function(){
       hubChat.error='';hubChat.errorIsConnection=false;hubChat.retryWait=0;clearTimeout(hubChat.retryTimer);
@@ -5466,51 +5940,39 @@
     if(!hubChat.retryTimer || !hubWorkspace())return;
     clearTimeout(hubChat.retryTimer);hubChat.retryTimer=null;initHubChat();
   });
+  // One line at the foot of the sidebar says whether this Mia is connected:
+  // a green dot and Online, or a red dot and Offline while the company can't
+  // be reached. A refusal reconnecting won't fix says why, in red.
   function renderHubStatus(){
-    renderOfflinePill();
-    var footer=el('#chatSyncFooter');
+    var footer=el('#chatSyncFooter'), dot=el('#chatSyncDot');
     if(!footer)return;
-    var typing=hubChat.typing.filter(function(entry){return entry.channel_id===chatWs.activeRoomId;}).map(function(entry){return displayNameForEmail(entry.email);});
-    // Connection trouble is the Offline pill's to show; the line keeps quiet
-    // and red text is left for refusals reconnecting won't fix.
-    var connection=hubConnectionTrouble(), refusal=hubChat.error && !hubChat.errorIsConnection ? hubChat.error : '';
-    footer.style.display='block';
+    var offline=browserOffline() || hubConnectionTrouble(), refusal=hubChat.error && !hubChat.errorIsConnection ? hubChat.error : '';
+    footer.style.display='';
     footer.setAttribute('role','status');
     footer.setAttribute('aria-live','polite');
-    footer.textContent=refusal || (connection ? '' : typing.length ? typing.join(', ')+(typing.length>1?' are':' is')+' typing…' : 'Connected to company');
-    footer.classList.toggle('chat-sync-fail',!!refusal || (!connection && chatWs.configured===false));
+    footer.textContent=refusal || (offline ? 'Offline' : 'Online');
+    footer.classList.toggle('chat-sync-fail',!!refusal || offline);
+    if(dot){dot.classList.toggle('offline',!!refusal || offline);dot.classList.remove('connecting');}
   }
-  // Offline, the way Google Calendar shows it: a small dark pill in the
-  // corner, gone by itself when the connection is back. × hides it until
-  // the next time the connection drops.
-  var offlinePill={dismissed:false};
+  function browserOffline(){
+    return typeof navigator!=='undefined' && navigator.onLine===false;
+  }
   function hubConnectionTrouble(){
     return hubWorkspace() && (hubChat.feedStatus==='offline' || !!(hubChat.error && hubChat.errorIsConnection));
   }
-  function renderOfflinePill(){
-    var offline=navigator.onLine===false || hubConnectionTrouble();
-    if(!offline)offlinePill.dismissed=false;
-    var pill=document.getElementById('miaOfflinePill');
-    if(!offline || offlinePill.dismissed){ if(pill)pill.hidden=true; return; }
-    if(!pill){
-      pill=document.createElement('div'); pill.id='miaOfflinePill'; pill.className='mia-offline-pill'; pill.setAttribute('role','status');
-      pill.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M8.5 8.6A5 5 0 0 0 6.5 18H17"/><path d="M10.2 6.2A6 6 0 0 1 18.4 11 3.5 3.5 0 0 1 20.6 16.9"/></svg><span>Offline</span><button type="button" aria-label="Hide" title="Hide">&times;</button>';
-      pill.querySelector('button').addEventListener('click',function(){ offlinePill.dismissed=true; pill.hidden=true; });
-      document.body.appendChild(pill);
-    }
-    pill.hidden=false;
+  function renderSoloSyncLine(){
+    var dot=el('#chatSyncDot'), footer=el('#chatSyncFooter');
+    var fail=chatWs.configured===false, offline=!fail && browserOffline();
+    if(dot){dot.classList.toggle('offline',fail || offline);dot.classList.toggle('connecting',!fail && !offline && chatWs.configured!==true);}
+    if(!footer)return;
+    footer.style.display='';
+    footer.setAttribute('role','status');footer.setAttribute('aria-live','polite');
+    footer.textContent=fail ? 'Chat Failure' : offline ? 'Offline' : chatWs.configured===true ? 'Online' : 'Connecting…';
+    footer.classList.toggle('chat-sync-fail',fail || offline);
   }
-  window.addEventListener('offline',renderOfflinePill);
-  window.addEventListener('online',renderOfflinePill);
-  function hubRoomPreview(roomId){
-    var state=chatWs.byRoom[roomId];
-    var last=state && (state.messages||[]).filter(function(m){return !m.system && !m.threadRoot && (m.body || m.hubFile);}).slice(-1)[0];
-    if(!last) return '';
-    if(!last.body && last.hubFile) return 'Image';
-    var drive=googleDriveMessageDisplay(last.body);
-    if(!drive.text.trim() && drive.files.length) return 'Google Drive file';
-    return excerpt(markdownPreviewText(drive.text).replace(/\s+/g,' ').trim(),58);
-  }
+  function refreshSyncLine(){ if(hubWorkspace())renderHubStatus(); else renderSoloSyncLine(); }
+  window.addEventListener('offline',refreshSyncLine);
+  window.addEventListener('online',refreshSyncLine);
   function renderHubSidebar(){
     var pinned=el('#chatPinned'), all=el('#chatAllConversations');
     var pinnedChannels=hubChat.channels.filter(function(channel){return !!channel.pinned;});
@@ -5523,10 +5985,10 @@
       var button=document.createElement('button'); button.type='button';
       var state=chatWs.byRoom[channel.id];
       var live=hubChat.typing.some(function(entry){return entry.channel_id===channel.id;}) || !!(state && state.thinking);
-      var unread=channel.id!==chatWs.activeRoomId && Number(channel.unread||0)>0;
+      var unread=channel.id!==chatWs.activeRoomId && (Number(channel.unread||0)>0 || chatNeedsAttention(channel.id));
       button.className='chat-recent-row hub-channel-row'+(chatWs.activeRoomId===channel.id?' active':'');
       button.setAttribute('data-hub-channel-id',channel.id);
-      var preview=hubRoomPreview(channel.id);
+      var preview=roomPreview(channel.id);
       var previewHtml=preview ? esc(preview) : state && (state.sidebarPreviewLoaded || state.historyInitialized) ? 'No messages yet' : '&nbsp;';
       button.innerHTML=hubChannelMark(channel)+'<span class="row-text"><span class="row-line1"><span class="row-label">'+esc(hubChannelTitle(channel))+'</span>'
         +renderChatActivityIndicator(live,unread)
@@ -5560,21 +6022,39 @@
       return {node:wrap,list:list};
     }
     var myBots=chatWs.myBotRecords||[], companyBots=hubChat.companyBots||[];
-    var pinnedBots=teamBotPins(activeWorkspaceKey);
-    function botPinned(key){ return pinnedBots.indexOf(key)>=0; }
+    adoptOldTeamBotPins();
+    function botPinned(key){ return isChatPinned('bot:'+key); }
     if(pinned){
       pinned.innerHTML='';
       pinnedChannels.forEach(function(channel){pinned.appendChild(row(channel));});
       myBots.forEach(function(bot){ if(botPinned('mine:'+bot.id))pinned.appendChild(teamBotRow(bot,true)); });
-      companyBots.forEach(function(bot){ if(botPinned('company:'+bot.key))pinned.appendChild(companyBotRow(bot,true)); });
       if(!pinned.children.length)pinned.innerHTML='<div class="chat-sidebar-empty chat-pinned-empty">Nothing pinned yet</div>';
     }
     if(!all)return;
     all.innerHTML='';
     (hubChat.invites||[]).forEach(function(invite){all.appendChild(hubInviteRow(invite));});
     all.parentElement.classList.add('hub-sections');
+    // Hidden rows fold into one Hidden group at the end of their section,
+    // folded each time the company opens; opening it lasts until you leave.
+    function hiddenGroup(list,key,rows,title){
+      if(!rows.length)return;
+      var openKey=activeWorkspaceKey+':'+key, hiddenOpen=hubHiddenBotsOpen[openKey]===true;
+      var hiddenToggle=document.createElement('button'); hiddenToggle.type='button';
+      hiddenToggle.className='hub-hidden-bots-toggle'; hiddenToggle.setAttribute('aria-expanded',hiddenOpen?'true':'false');
+      hiddenToggle.innerHTML='<svg class="hub-hidden-bots-chevron'+(hiddenOpen?' open':'')+'" viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2l3 3-3 3"/></svg>Hidden · '+rows.length;
+      hiddenToggle.title=title;
+      hiddenToggle.addEventListener('click',function(){
+        hubHiddenBotsOpen[openKey]=!hiddenOpen;
+        renderHubSidebar();
+      });
+      list.appendChild(hiddenToggle);
+      if(hiddenOpen)rows.forEach(function(make){ list.appendChild(make()); });
+    }
+    all.appendChild(teamMiaRow());
     var channelSection=section('channels','Channels','Add a channel',openHubChannelAddMenu);
-    channels.forEach(function(channel){channelSection.list.appendChild(row(channel));});
+    var hiddenChannels=channels.filter(function(channel){ return hubRowHidden('channel:'+channel.id); });
+    channels.forEach(function(channel){ if(hiddenChannels.indexOf(channel)<0)channelSection.list.appendChild(row(channel)); });
+    hiddenGroup(channelSection.list,'channels',hiddenChannels.map(function(channel){ return function(){ return row(channel); }; }),'Channels you hid. You are still in them.');
     all.appendChild(channelSection.node);
     var dmSection=section('dms','Direct messages','New direct message',openHubDirectMessagePicker);
     dms.forEach(function(channel){dmSection.list.appendChild(row(channel));});
@@ -5583,56 +6063,102 @@
     var myBotSection=section('bots','My Bots','New bot',function(){ runToolsAction('new-bot'); });
     // Solo bots already shared with this company wait in a folded Hidden
     // group at the end, greyed; each can be reactivated from there.
-    var hiddenBots=myBots.filter(function(bot){ return soloBotSharedAway(bot) && !botPinned('mine:'+bot.id); });
-    myBots.forEach(function(bot){ if(!botPinned('mine:'+bot.id) && hiddenBots.indexOf(bot)<0)myBotSection.list.appendChild(teamBotRow(bot)); });
-    if(hiddenBots.length){
-      // Folded each time the company opens; opening it lasts until you leave.
-      var hiddenOpen=hubHiddenBotsOpen[activeWorkspaceKey]===true;
-      var hiddenToggle=document.createElement('button'); hiddenToggle.type='button';
-      hiddenToggle.className='hub-hidden-bots-toggle'; hiddenToggle.setAttribute('aria-expanded',hiddenOpen?'true':'false');
-      hiddenToggle.innerHTML='<svg class="hub-hidden-bots-chevron'+(hiddenOpen?' open':'')+'" viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2l3 3-3 3"/></svg>Hidden · '+hiddenBots.length;
-      hiddenToggle.title='Bots you shared with the company. Everyone uses them under Company bots.';
-      hiddenToggle.addEventListener('click',function(){
-        hubHiddenBotsOpen[activeWorkspaceKey]=!hiddenOpen;
-        renderHubSidebar();
-      });
-      myBotSection.list.appendChild(hiddenToggle);
-      if(hiddenOpen)hiddenBots.forEach(function(bot){ myBotSection.list.appendChild(teamBotRow(bot)); });
-    }
+    // Your bots are your bots everywhere, shared or not; only the ones you
+    // hid wait in the Hidden group.
+    var hiddenBots=myBots.filter(function(bot){ return hubRowHidden('bot:mine:'+bot.id) && !botPinned('mine:'+bot.id); });
+    // The same order as Solo's bots: unread, working, latest message, new.
+    var orderedBots=orderSidebarBots(myBots,function(bot){ var chat=teamBotChat(bot); return chat && chat.id; },function(bot){ return bot.createdAt; });
+    orderedBots.forEach(function(bot){ if(!botPinned('mine:'+bot.id) && hiddenBots.indexOf(bot)<0)myBotSection.list.appendChild(teamBotRow(bot)); });
+    // AI mode shows these same bots in this same order.
+    sidebarBotRows=orderedBots.filter(function(bot){ return hiddenBots.indexOf(bot)<0; }).map(function(bot){
+      var chat=teamBotChat(bot), roomId=chat && chat.id;
+      return { name: bot.name, working: sidebarEntryHasActivity({roomId: roomId}) };
+    });
+    if(window.MiaAiMode && window.MiaAiMode.bots) window.MiaAiMode.bots();
+    hiddenGroup(myBotSection.list,'bots',hiddenBots.map(function(bot){ return function(){ return teamBotRow(bot); }; }),
+      'Bots you hid. Right-click one to show it again.');
     if(!myBots.length)myBotSection.list.innerHTML='<div class="chat-sidebar-empty">Your bots show up here</div>';
     all.appendChild(myBotSection.node);
-    // Company bots: every bot shared into a channel of this workspace you can see.
-    var companySection=section('company-bots','Company bots','',null);
-    companyBots.forEach(function(bot){ if(!botPinned('company:'+bot.key))companySection.list.appendChild(companyBotRow(bot)); });
-    if(!companyBots.length)companySection.list.innerHTML='<div class="chat-sidebar-empty">Bots shared in this workspace show up here</div>';
-    all.appendChild(companySection.node);
+    loadSidebarPreviews();
   }
-  // Pinned bots are a personal preference, kept on this computer per workspace.
-  function teamBotPins(workspace){
-    try { return (JSON.parse(localStorage.getItem('miaPinnedTeamBots')||'{}')||{})[workspace]||[]; } catch(_pinStorageError) { return []; }
-  }
-  function toggleTeamBotPin(workspace,key){
+  // Pinned bots live with every other pinned chat (one store per workspace,
+  // as in Solo). Pins kept in the older bots-only store move over once.
+  function adoptOldTeamBotPins(){
     var all={};
-    try { all=JSON.parse(localStorage.getItem('miaPinnedTeamBots')||'{}')||{}; } catch(_pinStorageError) {}
-    var pins=(all[workspace]||[]).filter(function(item){return item!==key;});
-    if(pins.length===(all[workspace]||[]).length)pins.push(key);
-    all[workspace]=pins;
+    try { all=JSON.parse(localStorage.getItem('miaPinnedTeamBots')||'{}')||{}; } catch(_pinStorageError) { return; }
+    var old=all[activeWorkspaceKey];
+    if(!Array.isArray(old) || !old.length)return;
+    old.forEach(function(key){ if(typeof key==='string' && key)chatPinnedKeys['bot:'+key]=true; });
+    saveChatPinned();
+    delete all[activeWorkspaceKey];
     try { localStorage.setItem('miaPinnedTeamBots',JSON.stringify(all)); } catch(_pinStorageError) {}
+  }
+  // A row's ⋯ and right-click open the same menu. groups() runs when it opens.
+  function wireRowMenu(button,groups){
+    button.addEventListener('contextmenu',function(event){event.preventDefault();event.stopPropagation();openRowMenu(groups(),event.clientX,event.clientY);});
+    var more=el('.hub-channel-more',button);
+    if(more)more.addEventListener('click',function(event){event.stopPropagation();var box=more.getBoundingClientRect();openRowMenu(groups(),box.left,box.bottom+4);});
+  }
+  // Rows you hide in a company fold into a Hidden group at the end of their
+  // section. Kept on this computer, per company; nothing leaves the Hub.
+  function hubHiddenStorageKey(){ return 'miaHubHiddenRows:'+String(currentUser||'preview').toLowerCase()+':'+activeWorkspaceKey; }
+  function hubRowHidden(key){
+    try { return !!(JSON.parse(localStorage.getItem(hubHiddenStorageKey())||'{}')||{})[key]; } catch(_hiddenStorageError) { return false; }
+  }
+  function setHubRowHidden(key,hidden){
+    var all={};
+    try { all=JSON.parse(localStorage.getItem(hubHiddenStorageKey())||'{}')||{}; } catch(_hiddenStorageError) {}
+    if(hidden)all[key]=true; else delete all[key];
+    try { localStorage.setItem(hubHiddenStorageKey(),JSON.stringify(all)); } catch(_hiddenStorageError) {}
     renderChatSidebar();
   }
-  // A bot row's ⋯ and right-click both offer Pin or Unpin.
-  function wireTeamBotPin(button,key,pinned,extraItems){
-    function open(anchor){ openSidebarAddMenu(anchor,[[pinned?'Unpin':'Pin to top',function(){toggleTeamBotPin(activeWorkspaceKey,key);}]].concat(extraItems||[])); }
-    button.addEventListener('contextmenu',function(event){event.preventDefault();event.stopPropagation();open(button);});
-    var more=el('.hub-channel-more',button);
-    if(more)more.addEventListener('click',function(event){event.stopPropagation();open(more);});
+  // One bot menu for Solo and companies: the row's own actions, then the
+  // conversation actions from the chat's ⋯ menu, then the ones to be careful with.
+  // bot: {name, agent (your bot, or null), pinned, setPinned, hidden, setHidden,
+  // roomId, open() -> Promise once its chat is showing, extra, danger}
+  function botRowMenuGroups(bot){
+    var agent=bot.agent, roomId=bot.roomId;
+    var bench=agent && findBenchAgentByServerId(agent.id);
+    function inChat(run){ return function(){ Promise.resolve(bot.open()).then(function(){ if(chatWs.activeKind==='agent')run(); }); }; }
+    var conversation=roomId && (chatWs.nativeConversations||[]).filter(function(item){ return item.id===roomId; })[0];
+    var top=[
+      {label:bot.pinned?'Unpin':'Pin to top',icon:'pin',run:function(){ bot.setPinned(!bot.pinned); }},
+      {label:bot.hidden?'Show bot':'Hide bot',icon:bot.hidden?'eye':'eyeOff',run:function(){ bot.setHidden(!bot.hidden); }}
+    ];
+    if(agent)top.push({label:'Share bot…',icon:'share',run:function(){ openShareBotPicker(agent); }});
+    if(roomId)top.push({label:chatNeedsAttention(roomId)?'Mark as read':'Mark as unread',icon:'unread',run:function(){ setChatAttention(roomId,!chatNeedsAttention(roomId)); }});
+    top=top.concat(bot.extra||[]);
+    var middle=[];
+    if(roomId){
+      var bookmarked=isChatPinned('room:'+roomId);
+      middle.push({label:'Copy conversation ID',icon:'copy',run:function(){ copySidebarText(roomId,'Conversation ID copied'); }});
+      middle.push({label:bookmarked?'Remove bookmark':'Bookmark conversation',icon:'bookmark',run:function(){ setChatPinned('room:'+roomId,!bookmarked); renderChatHeaderBar(); }});
+    }
+    if(agent){
+      if(conversation && activeBotTabsAvailable(conversation))middle.push({label:'Show this bot\'s tabs',icon:'tabs',run:inChat(showActiveBotTabs)});
+      middle.push({label:'History',icon:'history',run:inChat(function(){ openConversationHistory('chats'); })});
+      middle.push({label:'New conversation',icon:'plus',run:inChat(createFreshConversationForActiveBot)});
+      middle.push({label:'Bot settings',icon:'settings',run:inChat(openActiveBotSettings)});
+      if(bench)middle.push({label:'Duplicate bot',icon:'duplicate',run:function(){ duplicateBenchAgent(bench); }});
+    }
+    var bottom=[];
+    if(agent && roomId)bottom.push({label:'Restart conversation',icon:'restart',run:inChat(function(){
+      channelMenu.open=true; channelMenu.roomId=chatWs.activeRoomId; channelMenu.confirming=true; channelMenu.busy=false;
+      renderChatHeaderBar();
+    })});
+    if(bench && !hubWorkspace())bottom.push({label:'Archive bot',icon:'archive',danger:true,run:function(){ deleteBenchAgent(bench); }});
+    bottom=bottom.concat(bot.danger||[]);
+    return [top,middle,bottom];
   }
   // The same bot can be added to several channels; the Hub lists it per
   // channel, so it shows once here, by name, with the channels it is in.
   function companyBotsFromChannels(results){
-    var byKey={},list=[];
+    var byKey={},list=[],current={};
+    marketBotRecords().forEach(function(bot){ current[bot.id]=bot; });
     results.forEach(function(result){
       (result.bots||[]).forEach(function(bot){
+        var now=bot && bot.id && current[String(bot.id)];
+        if(now)bot=Object.assign({},bot,{name:now.name,avatar_color:now.avatarColor||bot.avatar_color});
         if(!bot.published || !bot.name)return;
         var key=String(bot.name).toLowerCase(), entry=byKey[key];
         if(!entry){ entry=byKey[key]={key:key,name:bot.name,avatarColor:normalizeAgentAvatarColor(bot.avatar_color),botIds:[],channels:[],places:[]}; list.push(entry); }
@@ -5643,57 +6169,20 @@
     });
     return list.sort(function(a,b){return a.name.localeCompare(b.name);});
   }
-  // Your Solo bots that already live in this company as company bots:
-  // local id -> the company bot's name. Only copies still in the company count.
-  function sharedSoloBots(bots,teamId,companyBots){
-    var live={}, names={}, shared={};
-    (companyBots||[]).forEach(function(bot){ bot.botIds.forEach(function(id){ live[id]=true; names[id]=bot.name; }); });
-    (bots||[]).forEach(function(bot){
-      var copy=(bot.sharedAs||[]).filter(function(item){ return item.teamId===teamId && live[item.registrationId]; })[0];
-      if(copy)shared[String(bot.id)]=names[copy.registrationId];
-    });
-    return shared;
-  }
-  // A shared Solo bot is greyed out in a company's My Bots until its owner
-  // reactivates it there. Kept per company on this computer.
-  var REACTIVATED_SOLO_BOTS_KEY='miaReactivatedSoloBots';
-  function soloBotReactivated(botId){
-    try { return !!((JSON.parse(localStorage.getItem(REACTIVATED_SOLO_BOTS_KEY)||'{}')||{})[activeWorkspaceKey]||{})[botId]; } catch(_reactivatedError) { return false; }
-  }
-  function reactivateSoloBot(botId){
-    try {
-      var all=JSON.parse(localStorage.getItem(REACTIVATED_SOLO_BOTS_KEY)||'{}')||{};
-      var mine=all[activeWorkspaceKey]||{}; mine[botId]=true; all[activeWorkspaceKey]=mine;
-      localStorage.setItem(REACTIVATED_SOLO_BOTS_KEY,JSON.stringify(all));
-    } catch(_reactivatedError) {}
-  }
-  function soloBotSharedAway(bot){ return !!(hubChat.sharedSoloBots||{})[bot.id] && !soloBotReactivated(bot.id); }
-  function openSharedSoloBotNotice(bot){
-    var companyName=(hubChat.sharedSoloBots||{})[bot.id]||bot.name;
-    return appConfirm(bot.name+' was shared with the company. Here, everyone uses it as '+companyName+' under Company bots. Reactivate your Solo '+bot.name+' if you also want to use it here.','Reactivate').then(function(ok){
-      if(!ok)return;
-      reactivateSoloBot(bot.id);
-      renderChatSidebar();
-      return openTeamBotChat(bot);
-    });
-  }
   function loadCompanyBots(){
     var workspace=activeWorkspaceKey;
     var request=hubChat.companyBotsRequest=Number(hubChat.companyBotsRequest||0)+1;
-    return Promise.all([
-      window.MiaHubChat.teamBots(workspace.slice(4)),
-      window.MiaHubChat.localCall('GET','/available').catch(function(){ return {bots:[]}; })
-    ]).then(function(answers){
-      var results=answers[0];
+    updateMarketBotCopies(workspace.slice(4));
+    return window.MiaHubChat.teamBots(workspace.slice(4)).then(function(results){
       if(workspace!==activeWorkspaceKey || request!==hubChat.companyBotsRequest)return;
       // The Hub decides who sees which bot: everyone by default, unless an
       // admin limits it. The sidebar shows exactly what it returns.
+      hubChat.companyBotResults=results;
       hubChat.companyBots=companyBotsFromChannels(results);
-      hubChat.sharedSoloBots=sharedSoloBots(answers[1] && answers[1].bots, workspace.slice(4), hubChat.companyBots);
       renderChatSidebar();
     }).catch(function(){/* The sidebar keeps its last list; the next team open retries. */});
   }
-  // A bot was added, removed, accepted, approved or rejected. A burst of those
+  // A bot was added, removed or updated. A burst of those
   // is one request, and it is dropped if the team changes while it waits.
   function refreshCompanyBots(){
     if(!hubWorkspace())return;
@@ -5714,74 +6203,13 @@
     if(open)return {action:'join',channel:open};
     return {action:'none',channel:null};
   }
-  function companyBotWhere(channel){
-    var mine=hubChannel(channel.id);
-    if(mine)return hubChannelTitle(mine);
-    return channel.kind==='dm' ? 'Direct message' : channel.kind==='group' ? 'Group' : channel.name || 'Channel';
-  }
-  // Your private chat with a company bot, if the Hub has made one.
-  function companyBotChat(bot){
-    return (hubChat.channels||[]).filter(function(channel){
-      return channel.kind==='bot' && channel.bot && bot.botIds.indexOf(String(channel.bot.source_bot_id||channel.bot.id))>=0;
-    })[0]||null;
-  }
-  // A company bot opens your private chat with it, made on the Hub the first
-  // time. A Hub without bot chats still sends you to a channel with the bot.
-  function openCompanyBotChat(bot){
-    var chat=companyBotChat(bot), place=bot.places && bot.places[0];
-    if(chat)return openHubChannel(chat);
-    if(!place)return openCompanyBot(bot);
-    var workspace=activeWorkspaceKey;
-    return hubCall('POST',hubPath()+'/bot-chats',{botId:place.botId}).then(function(result){
-      if(workspace!==activeWorkspaceKey)return;
-      return refreshHubChannels().then(function(){ return openHubChannel(hubChannel(result.channel.id)); });
-    }).catch(function(error){
-      if(workspace!==activeWorkspaceKey)return;
-      if(error && error.status===404)return openCompanyBot(bot);
-      showBenchToast(hubActionError(error,'Couldn\'t open a chat with '+bot.name+'. Try again.'));
-    });
-  }
-  function openCompanyBot(bot){
-    var place=companyBotPlace(bot,hubChannel);
-    if(place.action==='open')return openHubChannel(place.channel);
-    if(place.action==='none')return showBenchToast(bot.name+' is only in conversations you\'re not part of. Ask whoever added it to add it to one of your channels.');
-    return appConfirm('Join #'+place.channel.name+' to use '+bot.name+'?','Join').then(function(ok){
-      if(!ok)return;
-      return hubCall('POST',hubPath()+'/channels/'+place.channel.id+'/join').then(refreshHubChannels)
-        .then(function(){openHubChannel(hubChannel(place.channel.id));})
-        .catch(function(error){showBenchToast(hubActionError(error,'Couldn\'t join. Try again.'));});
-    });
-  }
-  // Admins, and whoever added the bot, can take it out of every channel at once:
-  // the same removal the channel's bot panel does, once per channel.
-  function companyBotCanRemove(bot){
-    var me=hubChat.membership||{};
-    if(!bot.places || !bot.places.length)return false;
-    return me.role==='admin' || bot.places.every(function(place){ return place.ownerId && place.ownerId===me.clerk_user_id; });
-  }
-  function removeCompanyBot(bot){
-    var count=bot.places.length;
-    return appConfirm('Remove '+bot.name+' from the company? It leaves '+(count===1?'its channel':'all '+count+' channels it is in')+', and nobody here can use it until it is added again.','Remove').then(function(ok){
-      if(!ok)return;
-      var workspace=activeWorkspaceKey;
-      return Promise.all(bot.places.map(function(place){
-        return hubCall('DELETE',hubPath()+'/channels/'+place.channelId+'/bots/'+place.botId).then(function(){return true;},function(){return false;});
-      })).then(function(results){
-        if(workspace!==activeWorkspaceKey)return;
-        var failed=results.filter(function(done){return !done;}).length;
-        refreshCompanyBots();
-        bot.places.forEach(function(place){ refreshHubBotState(place.channelId,true); });
-        showBenchToast(failed ? 'Couldn\'t remove '+bot.name+' from '+failed+' of '+count+' channels. Try again.' : bot.name+' was removed from the company.');
-      });
-    });
-  }
   // Copy a company bot to another company you are in. Mia proposes a
   // generalized copy; an admin reviews and edits it before adding it there.
-  function copyCompanyBotToCompany(bot){
-    var place=bot.places && bot.places[0];
-    if(!place || (hubChat.membership||{}).role!=='admin')return;
-    var fromTeamId=activeWorkspaceKey.slice(4);
-    var state={phase:'loading',teams:[],teamId:'',channels:[],channelId:'',fromName:'this company',original:null,copy:null,error:''};
+  // Share bot…: one of your bots joins a channel of a company you're in,
+  // as when you @mention it there. In a company, that company comes first.
+  function openShareBotPicker(bot){
+    var here=hubWorkspace() ? activeWorkspaceKey.slice(4) : '';
+    var state={phase:'loading',teams:[],teamId:'',channels:[],channelId:'',channelsLoading:false,error:''};
     var previousFocus=document.activeElement;
     var overlay=document.createElement('div');
     overlay.className='app-confirm-overlay open';
@@ -5790,173 +6218,107 @@
     card.className='app-confirm-card bot-copy-card';
     card.setAttribute('role','dialog');
     card.setAttribute('aria-modal','true');
-    card.setAttribute('aria-label','Copy '+bot.name+' to another company');
+    card.setAttribute('aria-label','Share '+bot.name);
     overlay.appendChild(card);
     document.body.appendChild(overlay);
     function close(){ overlay.remove(); if(previousFocus && previousFocus.focus)try{previousFocus.focus();}catch(_){} }
-    overlay.addEventListener('click',function(e){ if(e.target===overlay && state.phase!=='copying')close(); });
-    overlay.addEventListener('keydown',function(e){ if(e.key==='Escape' && state.phase!=='copying'){ e.preventDefault(); close(); } });
+    overlay.addEventListener('click',function(e){ if(e.target===overlay && state.phase!=='sharing')close(); });
+    overlay.addEventListener('keydown',function(e){ if(e.key==='Escape' && state.phase!=='sharing'){ e.preventDefault(); close(); } });
     function team(){ return state.teams.filter(function(t){ return t.teamId===state.teamId; })[0]||null; }
     function channel(){ return state.channels.filter(function(c){ return c.id===state.channelId; })[0]||null; }
     function render(){
-      var html='<div class="bot-copy-title">Copy '+esc(bot.name)+' to another company</div>';
-      if(state.phase==='loading'){
-        html+='<p class="bot-copy-sub">Loading your companies…</p>';
-      } else if(state.phase==='pick'){
-        html+='<p class="bot-copy-sub">Mia proposes a generalized copy. Inspect it and remove private details from '+esc(state.fromName)+' before adding it. '+esc(bot.name)+' stays here as it is.</p>'
-          +'<label class="bot-copy-field"><span>Company</span><select data-bot-copy-team>'+state.teams.map(function(t){ return '<option value="'+esc(t.teamId)+'"'+(t.teamId===state.teamId?' selected':'')+'>'+esc(t.name)+'</option>'; }).join('')+'</select></label>'
-          +'<label class="bot-copy-field"><span>Channel</span><select data-bot-copy-channel'+(state.channels.length?'':' disabled')+'>'+(state.channels.length
+      var html='<div class="bot-copy-title">Share '+esc(bot.name)+'</div>';
+      if(state.phase==='loading')html+='<p class="bot-copy-sub">Loading your companies…</p>';
+      else if(state.phase!=='error'){
+        html+='<p class="bot-copy-sub">'+esc(bot.name)+' joins the channel, and people there can mention it. It runs on your computer with your keys.</p>'
+          +'<label class="bot-copy-field"><span>Company</span><select data-share-team>'+state.teams.map(function(t){ return '<option value="'+esc(t.teamId)+'"'+(t.teamId===state.teamId?' selected':'')+'>'+esc(t.name)+'</option>'; }).join('')+'</select></label>'
+          +'<label class="bot-copy-field"><span>Channel</span><select data-share-channel'+(state.channels.length?'':' disabled')+'>'+(state.channels.length
             ? state.channels.map(function(c){ return '<option value="'+esc(c.id)+'"'+(c.id===state.channelId?' selected':'')+'>#'+esc(c.name)+'</option>'; }).join('')
-            : '<option>'+(state.channelsLoading?'Loading channels…':'No channels you can add bots to')+'</option>')+'</select></label>';
-      } else if(state.phase==='reviewing'){
-        html+='<p class="bot-copy-sub">Mia is preparing a proposed copy for '+esc(team().name)+'…</p>';
-      } else {
-        var copy=state.copy;
-        html+='<p class="bot-copy-sub">Check names, clients, numbers and other private details in the proposed copy for '+esc(team().name)+' · #'+esc(channel().name)+'. Edit it before you add it.</p>'
-          +(copy.removed.length?'<div class="bot-copy-removed"><span>Mia says it removed</span><ul>'+copy.removed.map(function(item){ return '<li>'+esc(item)+'</li>'; }).join('')+'</ul></div>':'')
-          +'<div class="bot-copy-compare">'
-          +'<div class="bot-copy-col"><div class="bot-copy-col-label">In '+esc(state.fromName)+'</div><div class="bot-copy-name">'+esc(bot.name)+'</div><pre class="bot-copy-original">'+esc(state.original.instructions)+'</pre></div>'
-          +'<div class="bot-copy-col"><div class="bot-copy-col-label">Copy for '+esc(team().name)+'</div><input class="bot-copy-name-input" data-bot-copy-name aria-label="Name of the copy" maxlength="40" value="'+esc(copy.name)+'"><textarea data-bot-copy-instructions aria-label="Instructions of the copy">'+esc(copy.instructions)+'</textarea></div>'
-          +'</div>'
-          +copy.skills.map(function(skill,i){
-            var original=state.original.skills[i]||{};
-            return '<details class="bot-copy-skill"><summary>Skill: '+esc(skill.name)+'</summary><div class="bot-copy-compare">'
-              +'<pre class="bot-copy-original">'+esc(original.body||'')+'</pre>'
-              +'<textarea data-bot-copy-skill="'+i+'" aria-label="'+esc('Skill '+skill.name+' in the copy')+'">'+esc(skill.body)+'</textarea></div></details>';
-          }).join('');
+            : '<option>'+(state.channelsLoading?'Loading channels…':'No channels you\'re in')+'</option>')+'</select></label>';
       }
       if(state.error)html+='<div class="bot-copy-error" role="alert">'+esc(state.error)+'</div>';
-      var primary=state.phase==='pick'?'Prepare copy for review':(state.phase==='review'||state.phase==='copying')?'Add to #'+esc(channel().name):'';
-      html+='<div class="app-confirm-actions"><button type="button" class="btn" data-bot-copy-cancel'+(state.phase==='copying'?' disabled':'')+'>Cancel</button>'
-        +(primary?'<button type="button" class="btn primary" data-bot-copy-go'+((state.phase==='pick'&&!state.channelId)||state.phase==='copying'?' disabled':'')+'>'+(state.phase==='copying'?'Adding…':primary)+'</button>':'')+'</div>';
+      var room=channel();
+      html+='<div class="app-confirm-actions"><button type="button" class="btn" data-share-cancel'+(state.phase==='sharing'?' disabled':'')+'>Cancel</button>'
+        +(state.phase==='pick'||state.phase==='sharing' ? '<button type="button" class="btn primary" data-share-go'+(!room||state.phase==='sharing'?' disabled':'')+'>'+(state.phase==='sharing'?'Sharing…':'Share to #'+esc(room ? room.name : 'channel'))+'</button>' : '')+'</div>';
       card.innerHTML=html;
-      card.classList.toggle('wide',state.phase==='review'||state.phase==='copying');
-      var teamSelect=el('[data-bot-copy-team]',card), channelSelect=el('[data-bot-copy-channel]',card);
+      var teamSelect=el('[data-share-team]',card), channelSelect=el('[data-share-channel]',card);
       if(teamSelect)teamSelect.addEventListener('change',function(){ loadChannels(teamSelect.value); });
-      if(channelSelect)channelSelect.addEventListener('change',function(){ state.channelId=channelSelect.value; });
-      el('[data-bot-copy-cancel]',card).addEventListener('click',close);
-      var go=el('[data-bot-copy-go]',card);
-      if(go)go.addEventListener('click',state.phase==='pick'?review:add);
-      (go||el('[data-bot-copy-cancel]',card)).focus();
-    }
-    function readEdits(){
-      var name=el('[data-bot-copy-name]',card), text=el('[data-bot-copy-instructions]',card);
-      if(name)state.copy.name=name.value.trim();
-      if(text)state.copy.instructions=text.value.trim();
-      els('[data-bot-copy-skill]',card).forEach(function(box){ state.copy.skills[Number(box.getAttribute('data-bot-copy-skill'))].body=box.value.trim(); });
+      if(channelSelect)channelSelect.addEventListener('change',function(){ state.channelId=channelSelect.value; render(); });
+      el('[data-share-cancel]',card).addEventListener('click',close);
+      var go=el('[data-share-go]',card);
+      if(go)go.addEventListener('click',share);
+      (go||el('[data-share-cancel]',card)).focus();
     }
     function loadChannels(teamId){
       state.teamId=teamId; state.channels=[]; state.channelId=''; state.channelsLoading=true; state.error='';
       render();
       hubCall('GET','/v1/teams/'+teamId+'/channels').then(function(result){
         if(state.teamId!==teamId)return;
-        state.channels=(result.channels||[]).filter(function(c){ return !hubPrivateConversation(c); });
+        state.channels=(result.channels||[]).filter(function(c){ return !hubPrivateConversation(c) && c.joined!==false && !c.archived_at; });
         state.channelId=state.channels.length?state.channels[0].id:'';
       }).catch(function(){ if(state.teamId===teamId)state.error='Couldn\'t load that company\'s channels.'; })
         .finally(function(){ if(state.teamId!==teamId)return; state.channelsLoading=false; render(); });
     }
-    function review(){
-      state.phase='reviewing'; state.error=''; render();
-      api('/api/bots/generic-copy',{method:'POST',body:{name:bot.name,instructions:state.original.instructions,skills:state.original.skills,fromCompany:state.fromName}}).then(function(res){
-        if(!overlay.isConnected)return;
-        var copy=res.data && res.data.copy;
-        if(res.status!==200 || !copy)throw new Error(res.data && res.data.message || 'Mia couldn\'t prepare a proposed copy. Try again.');
-        state.copy=copy; state.phase='review'; render();
-      }).catch(function(error){
-        if(!overlay.isConnected)return;
-        state.phase='pick'; state.error=error.message; render();
-      });
-    }
-    function add(){
-      readEdits();
-      if(!state.copy.name || !state.copy.instructions){ state.error='The copy needs a name and instructions.'; render(); return; }
-      var target=team(), room=channel(), copy=state.copy, model=selectedConnectedBotModel(), createdId=null;
-      if(!model){ state.error='Connect and choose a model before adding this bot.'; render(); return; }
-      state.phase='copying'; state.error=''; render();
-      api('/api/bots',{method:'POST',body:{name:copy.name,instructions:copy.instructions,model:model,status:'running',departments:[],avatarColor:bot.avatarColor||null}}).then(function(res){
-        var created=res.data && res.data.bot;
-        if(res.status!==201 || !created)throw new Error(res.data && res.data.error || 'Couldn\'t make the copy.');
-        createdId=String(created.id);
-        return shareBotToHubChannel(target.teamId,room.id,createdId,{skills:copy.skills,role:target.role});
-      }).then(function(published){
+    function share(){
+      var target=team(), room=channel();
+      if(!target || !room)return;
+      state.phase='sharing'; state.error=''; render();
+      shareBotToHubChannel(target.teamId,room.id,bot.id,{role:target.role}).then(function(published){
         close();
-        if(hubWorkspace())loadTeamBotChats();
-        showBenchToast(published ? copy.name+' was added to '+target.name+' · #'+room.name+'.'
-          : copy.name+' was added to '+target.name+' · #'+room.name+'. An admin there must approve it before it can reply.');
+        if(activeWorkspaceKey==='hub_'+target.teamId)refreshHubBotState(room.id,true);
+        showBenchToast(hubBotJoinedMessage(bot.name,target.name+' · #'+room.name));
       }).catch(function(error){
-        // A copy that never reached the other company is not left behind here.
-        if(createdId)api('/api/bots/'+encodeURIComponent(createdId),{method:'DELETE'}).catch(function(){});
         if(!overlay.isConnected)return;
-        state.phase='review'; state.error='Couldn\'t add the copy: '+(error && error.message || 'try again.'); render();
+        state.phase='pick'; state.error='Couldn\'t share '+bot.name+': '+(error && error.message || 'try again.'); render();
       });
     }
     render();
-    Promise.all([
-      hubCall('GET','/v1/me'),
-      hubCall('GET',hubPath()+'/channels/'+place.channelId+'/bots/'+place.botId+'/definition')
-    ]).then(function(results){
+    hubCall('GET','/v1/me').then(function(me){
       if(!overlay.isConnected)return;
-      var definition=results[1] && results[1].definition;
-      if(!definition || !definition.instructions)throw new Error('Only a bot an admin has approved can be copied.');
-      state.original={instructions:definition.instructions,skills:(definition.skills||[]).map(function(skill){ return {name:skill.name,description:skill.description||'',body:skill.body}; })};
-      (results[0].teams||[]).forEach(function(t){
-        if(t.teamId===fromTeamId){ state.fromName=String(t.name||state.fromName); return; }
+      (me.teams||[]).forEach(function(t){
         if(t.membership && /^[a-f0-9]{32}$/.test(t.teamId))state.teams.push({teamId:t.teamId,name:String(t.name||'Company'),role:t.membership.role});
       });
-      if(!state.teams.length)throw new Error('You are not in another company yet.');
+      if(!state.teams.length)throw new Error('Join a company first to share a bot.');
       state.phase='pick';
-      loadChannels(state.teams[0].teamId);
+      var first=state.teams.filter(function(t){ return t.teamId===here; })[0]||state.teams[0];
+      loadChannels(first.teamId);
     }).catch(function(error){
       if(!overlay.isConnected)return;
-      state.phase='error'; state.error=error && error.message || 'Couldn\'t load this bot.'; render();
+      state.phase='error'; state.error=error && error.message || 'Couldn\'t load your companies.'; render();
     });
   }
-  // A company bot is used in the channels it was shared to; its row opens
-  // one of them so you can mention it there.
-  function companyBotRow(bot,pinned){
-    var button=document.createElement('button'); button.type='button';
-    button.className='chat-recent-row hub-channel-row';
-    button.setAttribute('data-company-bot',bot.key);
-    var where=bot.channels.map(companyBotWhere).join(', ');
-    // With a private chat, the row shows it: lit while open, its latest line, unread.
-    var chat=companyBotChat(bot), state=chat && chatWs.byRoom[chat.id];
-    var chatPreview=chat ? hubRoomPreview(chat.id) : '';
-    if(chat && chatWs.activeRoomId===chat.id)button.className+=' active';
-    var unread=!!chat && chat.id!==chatWs.activeRoomId && Number(chat.unread||0)>0;
-    button.innerHTML='<span class="chat-row-mark tile">'+agentAvatarHtml(bot.name,bot.key,40,null,bot.avatarColor,true)+'</span><span class="row-text"><span class="row-line1"><span class="row-label">'+esc(bot.name)+'</span>'
-      +'<span class="hub-channel-more" role="button" tabindex="-1" aria-label="'+esc('Options for '+bot.name)+'" title="Options">&#8943;</span></span>'
-      +'<span class="row-preview">'+esc(chatPreview||where)+'</span></span>';
-    if(chat){
-      var line=el('.row-line1',button), more=el('.hub-channel-more',button);
-      if(line && more)more.insertAdjacentHTML('beforebegin',renderChatActivityIndicator(!!(state && state.thinking),unread));
-    }
-    button.addEventListener('click',function(){ openCompanyBotChat(bot); });
-    // Only this company's admins may take a bot out of it, even as a clean copy.
-    var items=(hubChat.membership||{}).role==='admin' ? [['Copy to another company…',function(){ copyCompanyBotToCompany(bot); }]] : [];
-    if(companyBotCanRemove(bot))items.push(['Remove from company',function(){ removeCompanyBot(bot); }]);
-    wireTeamBotPin(button,'company:'+bot.key,!!pinned,items);
-    return button;
+  function companyCopyWithFiles(copy,originalSkills){
+    copy.skills.forEach(function(skill,i){ var original=originalSkills[i]||{};
+      skill.files=(original.files||[]).map(function(file){ return {path:file.path,body:file.body}; });
+    });
+    return copy;
   }
-  // A bot row in a team opens your private chat with it for this team.
+  function companyCopyFilesReviewed(copy,reviews){
+    return !copy || copy.skills.every(function(skill,i){ return (skill.files||[]).every(function(file,j){ return !!reviews[i+':'+j]; }); });
+  }
+  // The bot's chat its company row shows and opens: the one with the newest
+  // message, so the preview and the chat that opens match.
+  function teamBotChat(bot){
+    return latestOwnerConversation(String(bot.id));
+  }
   function teamBotRow(bot,pinned){
-    var chat=(chatWs.nativeConversations||[]).filter(function(conversation){
-      var metadata=conversation.metadata||{};
-      return metadata.botId===bot.id && metadata.conversationMode!=='fresh';
-    })[0];
-    var state=chat && chatWs.byRoom[chat.id];
+    var chat=teamBotChat(bot);
     var active=!!chat && chatWs.activeRoomId===chat.id;
-    var preview=chat ? hubRoomPreview(chat.id) : '';
     var button=document.createElement('button'); button.type='button';
-    var sharedAway=soloBotSharedAway(bot);
-    button.className='chat-recent-row hub-channel-row'+(active?' active':'')+(sharedAway?' is-shared-away':'');
+    button.className='chat-recent-row hub-channel-row'+(active?' active':'');
     button.setAttribute('data-team-bot-id',bot.id);
-    if(sharedAway)button.title='Shared with the company. Use it under Company bots.';
-    button.innerHTML='<span class="chat-row-mark tile">'+agentAvatarHtml(bot.name||'Bot',bot.id,40,null,bot.avatarColor,true)+'</span><span class="row-text"><span class="row-line1"><span class="row-label">'+esc(bot.name||'Bot')+'</span>'
-      +renderChatActivityIndicator(!!(state && state.thinking),false)
-      +'<span class="hub-channel-more" role="button" tabindex="-1" aria-label="'+esc('Options for '+(bot.name||'Bot'))+'" title="Options">&#8943;</span></span>'
-      +'<span class="row-preview'+(preview?'':' empty')+'">'+(preview?esc(preview):'&nbsp;')+'</span></span>';
-    button.addEventListener('click',function(){ if(sharedAway)openSharedSoloBotNotice(bot); else openTeamBotChat(bot); });
-    wireTeamBotPin(button,'mine:'+bot.id,!!pinned);
+    // The same row text as Solo: activity, unread, time and latest line.
+    button.innerHTML='<span class="chat-row-mark tile">'+agentAvatarHtml(bot.name||'Bot',bot.id,40,null,bot.avatarColor,true)+'</span>'
+      +sidebarRowText(bot.name||'Bot',chat ? chat.id : null,sidebarEntryHasActivity({roomId:chat ? chat.id : null}));
+    var line=el('.row-line1',button);
+    if(line)line.insertAdjacentHTML('beforeend','<span class="hub-channel-more" role="button" tabindex="-1" aria-label="'+esc('Options for '+(bot.name||'Bot'))+'" title="Options">&#8943;</span>');
+    button.addEventListener('click',function(){ openTeamBotChat(bot); });
+    wireRowMenu(button,function(){
+      return botRowMenuGroups({name:bot.name,agent:bot,roomId:chat ? chat.id : null,
+        pinned:!!pinned,setPinned:function(on){ setChatPinned('bot:mine:'+bot.id,on); },
+        hidden:hubRowHidden('bot:mine:'+bot.id),setHidden:function(on){ setHubRowHidden('bot:mine:'+bot.id,on); },
+        open:function(){ return openTeamBotChat(bot); }});
+    });
     return button;
   }
   var hubSidebarSections={}, hubHiddenBotsOpen={};
@@ -6017,7 +6379,9 @@
   function hubActionError(error,fallback){
     var code=error && error.code;
     return {channel_name_taken:'Another channel already has that name.',cannot_leave_dm:'You can\'t leave a direct message.',
-      channel_archived:'This channel is archived.',invalid_channel:'Use a name of up to 80 characters.'}[code]
+      channel_archived:'This channel is archived.',invalid_channel:'Use a name of up to 80 characters.',
+      invalid_description:'Use a description of up to 500 characters.',invalid_picture:'Use a PNG, JPEG or WebP picture.',
+      picture_too_large:'That picture is too big. Try a smaller one.',forbidden:'Only the channel\'s creator or an admin can change that.'}[code]
       || (error && error.status===404 ? 'You don\'t have access to do that.' : fallback);
   }
   // Team channel actions follow the Hub's permissions: anyone can pin or
@@ -6026,53 +6390,188 @@
   // invited to; direct messages can only be pinned.
   var hubChannelMenu=null;
   function closeHubChannelMenu(){ if(hubChannelMenu){hubChannelMenu.remove();hubChannelMenu=null;} }
+  // group 0 is the row's own actions, 1 the channel's, 2 the ones to be careful with.
   function hubChannelActions(channel){
     var me=hubChat.membership || {}, admin=me.role==='admin', regular=!hubPrivateConversation(channel), manager=admin || channel.created_by===me.clerk_user_id;
-    var actions=[{id:'pin',label:channel.pinned?'Unpin':'Pin to top'}];
-    if(channel.kind==='bot')return actions;
-    if(channel.kind!=='dm' && manager)actions.push({id:'invite',label:'Invite people…'});
-    if(regular && manager)actions.push({id:'rename',label:'Rename…'});
-    if(channel.kind!=='dm')actions.push({id:'leave',label:regular?'Leave channel':'Leave group'});
-    if(regular && admin)actions.push({id:'archive',label:'Archive channel…',danger:true});
-    if(!regular && !channel.pinned)actions.push({id:'close',label:'Close conversation'});
+    var actions=[{id:'pin',label:channel.pinned?'Unpin':'Pin to top',icon:'pin',group:0}];
+    if(regular)actions.push(hubRowHidden('channel:'+channel.id) ? {id:'show',label:'Show channel',icon:'eye',group:0} : {id:'hide',label:'Hide channel',icon:'eyeOff',group:0});
+    actions.push({id:'unread',label:chatNeedsAttention(channel.id)?'Mark as read':'Mark as unread',icon:'unread',group:0});
+    if(channel.kind==='bot')return actions.concat([{id:'copy',label:'Copy conversation ID',icon:'copy',group:1}]);
+    if(channel.kind!=='dm' && manager)actions.push({id:'invite',label:'Invite people…',icon:'invite',group:0});
+    if(regular && manager)actions.push({id:'rename',label:'Edit channel…',icon:'edit',group:1});
+    if(channel.kind!=='dm')actions.push({id:'people',label:'People and bots',icon:'people',group:1});
+    actions.push({id:'copy',label:regular?'Copy channel ID':'Copy conversation ID',icon:'copy',group:1});
+    if(channel.kind!=='dm')actions.push({id:'leave',label:regular?'Leave channel':'Leave group',icon:'leave',group:2});
+    if(regular && admin)actions.push({id:'archive',label:'Archive channel…',icon:'archive',danger:true,group:2});
+    if(!regular && !channel.pinned)actions.push({id:'close',label:'Close conversation',icon:'close',group:2});
     return actions;
   }
-  function openHubChannelMenu(channel,x,y){
+  function openHubChannelMenu(channel,x,y,at){
+    var groups=[[],[],[]];
+    hubChannelActions(channel).forEach(function(item){
+      groups[item.group].push({label:item.label,icon:item.icon,danger:item.danger,run:function(){ runHubChannelAction(channel,item.id); }});
+    });
+    openRowMenu(groups,x,y,at);
+  }
+  var ROW_MENU_ICONS={
+    pin:'<path d="M12 17v5M9 3h6l-1 7 3.5 3.5h-11L10 10z"/>',
+    eye:'<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7z"/><circle cx="12" cy="12" r="3"/>',
+    eyeOff:'<path d="M3.5 3.5 20.5 20.5"/><path d="M10.2 5.2A9.8 9.8 0 0 1 12 5c5.3 0 8.9 4.2 9.8 7-.3 1.1-1.1 2.4-2.3 3.6M6.2 6.2C4.8 7.3 3.8 8.8 2.8 12c.8 2.8 4.2 7 9.2 7 1.1 0 2.1-.2 3-.6"/><path d="M9.5 9.5a3.5 3.5 0 0 0 5 5"/>',
+    share:'<path d="M12 15V3.5M8 7.5l4-4 4 4"/><path d="M5 12v7.5h14V12"/>',
+    unread:'<path d="M6.5 16.5h11l-1.5-2v-4a4 4 0 0 0-8 0v4z"/><path d="M9.5 19a2.5 2.5 0 0 0 5 0"/>',
+    invite:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M19 8v6M16 11h6"/>',
+    edit:'<path d="m4 16.8-.8 4 4-.8L19.5 7.7a2.1 2.1 0 0 0-3-3z"/><path d="m14.5 6.5 3 3"/>',
+    people:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18 14.5a6.5 6.5 0 0 1 3.5 5.5"/>',
+    copy:'<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+    bookmark:'<path d="M18 20l-6-4-6 4V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1z"/>',
+    tabs:'<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18M9 5v4"/>',
+    history:'<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
+    plus:'<path d="M12 5v14M5 12h14"/>',
+    settings:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+    duplicate:'<rect x="7" y="7" width="12" height="12" rx="1.5"/><path d="M5 16V5a1 1 0 0 1 1-1h11"/>',
+    restart:'<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+    leave:'<path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/>',
+    close:'<path d="M6 6l12 12M18 6 6 18"/>',
+    archive:'<path d="M5 7h14M9 7V4.5h6V7M7 7l.7 13h8.6L17 7M10 10.5v6M14 10.5v6"/>'
+  };
+  // The one row menu for chats, bots and channels, Solo and companies:
+  // groups of {label, icon, run, danger}, with a line between groups.
+  // at: 'sidebar' (default) keeps a row's menu inside the sidebar, where a
+  // browser tab beside it can't cover it; 'here' opens it right where it was
+  // asked for, its right edge at x, as the chat header's dots do.
+  function openRowMenu(groups,x,y,at){
     closeHubChannelMenu();
+    if(chatSidebarCtxMenuClose)chatSidebarCtxMenuClose();
+    var items=[], html=[];
+    groups.filter(function(group){ return group.length; }).forEach(function(group,index){
+      if(index)html.push('<div class="chat-sidebar-ctx-sep" role="separator"></div>');
+      group.forEach(function(item){
+        html.push('<button type="button" role="menuitem" class="chat-ctx-menu-item chat-sidebar-ctx-item'+(item.danger?' chat-sidebar-ctx-item-danger':'')+'" data-row-menu="'+items.length+'">'
+          +'<svg class="chat-sidebar-ctx-icon" viewBox="0 0 24 24" aria-hidden="true">'+(ROW_MENU_ICONS[item.icon]||'')+'</svg><span>'+esc(item.label)+'</span></button>');
+        items.push(item);
+      });
+    });
     var menu=document.createElement('div');
     menu.className='chat-ctx-menu chat-sidebar-ctx-menu hub-channel-menu'; menu.setAttribute('role','menu');
-    menu.innerHTML=hubChannelActions(channel).map(function(item){
-      return '<button type="button" role="menuitem" class="chat-ctx-menu-item chat-sidebar-ctx-item'+(item.danger?' chat-sidebar-ctx-item-danger':'')+'" data-hub-channel-action="'+item.id+'">'+esc(item.label)+'</button>';
-    }).join('');
+    menu.innerHTML=html.join('');
     document.body.appendChild(menu); hubChannelMenu=menu;
-    menu.style.left=sidebarMenuLeft(x,menu.offsetWidth)+'px';
+    menu.style.left=(at==='here' ? Math.max(8,Math.min(x-menu.offsetWidth,window.innerWidth-menu.offsetWidth-8)) : sidebarMenuLeft(x,menu.offsetWidth))+'px';
     menu.style.top=Math.max(8,Math.min(y,window.innerHeight-menu.offsetHeight-8))+'px';
     menu.addEventListener('click',function(event){
-      var button=event.target.closest('[data-hub-channel-action]');
+      var button=event.target.closest('[data-row-menu]');
       if(!button)return;
-      closeHubChannelMenu(); runHubChannelAction(channel,button.getAttribute('data-hub-channel-action'));
+      closeHubChannelMenu(); items[Number(button.getAttribute('data-row-menu'))].run();
     });
     document.addEventListener('scroll',closeHubChannelMenu,{capture:true,once:true});
     setTimeout(function(){
       document.addEventListener('click',function dismiss(event){ if(hubChannelMenu && !hubChannelMenu.contains(event.target)){closeHubChannelMenu();} if(!hubChannelMenu)document.removeEventListener('click',dismiss); });
     },0);
   }
+  // A picture the Hub keeps for a channel: a small square (256 px or less),
+  // made under its 64 KB limit here so any photo works. -> {mime, data}
+  var HUB_CHANNEL_PICTURE_BYTES=64*1024;
+  function hubChannelPictureFrom(file){
+    return new Promise(function(resolve,reject){
+      if(!file || !/^image\//.test(file.type||'')) return reject(new Error('Choose a PNG, JPEG or WebP picture.'));
+      var url=URL.createObjectURL(file), img=new Image();
+      img.onerror=function(){ URL.revokeObjectURL(url); reject(new Error('That picture couldn\'t be read. Try another one.')); };
+      img.onload=function(){
+        URL.revokeObjectURL(url);
+        var side=Math.min(img.naturalWidth,img.naturalHeight), sizes=[256,192,128,96];
+        (function attempt(k){
+          var size=Math.min(sizes[k],side), canvas=document.createElement('canvas');
+          canvas.width=canvas.height=size;
+          canvas.getContext('2d').drawImage(img,(img.naturalWidth-side)/2,(img.naturalHeight-side)/2,side,side,0,0,size,size);
+          var dataUrl=canvas.toDataURL('image/webp',0.86);
+          if(dataUrl.indexOf('data:image/webp')!==0) dataUrl=canvas.toDataURL('image/jpeg',0.86);
+          var data=dataUrl.slice(dataUrl.indexOf(',')+1), mime=dataUrl.slice(5,dataUrl.indexOf(';'));
+          if(Math.floor(data.length*3/4)<=HUB_CHANNEL_PICTURE_BYTES) return resolve({mime:mime,data:data});
+          if(k+1<sizes.length) return attempt(k+1);
+          reject(new Error('That picture is too detailed to fit. Try a simpler one.'));
+        })(0);
+      };
+      img.src=url;
+    });
+  }
+  // Edit channel: its name, description and picture. Each is saved only when it changed.
+  function openEditHubChannel(channel){
+    var base=hubPath()+'/channels/'+channel.id;
+    var overlay=document.createElement('div');
+    overlay.className='app-prompt-overlay open';
+    overlay.setAttribute('role','presentation');
+    overlay.innerHTML='<div class="app-prompt-card hub-edit-channel" role="dialog" aria-modal="true" aria-labelledby="hubEditChannelTitle">'
+      +'<h2 class="app-prompt-title" id="hubEditChannelTitle">Edit #'+esc(channel.name)+'</h2>'
+      +'<p class="app-prompt-msg">Everyone in the company sees these.</p>'
+      +'<div class="hub-edit-channel-picture"><span class="hub-edit-channel-pic" aria-hidden="true">#</span>'
+      +'<div><button type="button" class="btn" data-edit-pic>Upload picture</button> <button type="button" class="btn" data-remove-pic hidden>Remove</button>'
+      +'<input type="file" accept="image/png,image/jpeg,image/webp" hidden data-pic-file /></div></div>'
+      +'<label class="hub-edit-channel-label">Channel name<input type="text" class="app-prompt-input" maxlength="80" data-edit-name /></label>'
+      +'<label class="hub-edit-channel-label">Description<textarea class="app-prompt-input" maxlength="500" rows="3" placeholder="What this channel is for" data-edit-desc></textarea></label>'
+      +'<p class="app-prompt-note" role="alert" hidden data-edit-error></p>'
+      +'<div class="app-prompt-actions"><button type="button" class="btn" data-edit-cancel>Cancel</button><button type="button" class="btn app-prompt-submit" data-edit-save>Save</button></div></div>';
+    document.body.appendChild(overlay);
+    var card=overlay.firstChild, q=function(sel){ return card.querySelector(sel); };
+    var nameField=q('[data-edit-name]'), descField=q('[data-edit-desc]'), error=q('[data-edit-error]'), pic=q('.hub-edit-channel-pic');
+    var removeBtn=q('[data-remove-pic]'), fileInput=q('[data-pic-file]'), save=q('[data-edit-save]');
+    nameField.value=channel.name||''; descField.value=channel.description||'';
+    var hadPicture=!!channel.picture_at, picture=null, removePicture=false;
+    function showPicture(src){
+      pic.innerHTML=src ? '<img alt="" src="'+esc(src)+'" />' : '#';
+      removeBtn.hidden=!src;
+    }
+    function fail(message){ error.textContent=message; error.hidden=false; }
+    if(hadPicture) hubCall('GET',base+'/picture').then(function(res){
+      if(res && res.data && !picture && !removePicture) showPicture('data:'+res.mime+';base64,'+res.data);
+    }).catch(function(){});
+    function close(){ document.removeEventListener('keydown',onKey); overlay.remove(); }
+    function onKey(event){ if(event.key==='Escape'){ event.preventDefault(); close(); } }
+    document.addEventListener('keydown',onKey);
+    overlay.addEventListener('mousedown',function(event){ if(event.target===overlay) close(); });
+    q('[data-edit-cancel]').addEventListener('click',close);
+    q('[data-edit-pic]').addEventListener('click',function(){ fileInput.click(); });
+    fileInput.addEventListener('change',function(){
+      var file=fileInput.files && fileInput.files[0]; fileInput.value='';
+      if(!file) return;
+      error.hidden=true;
+      hubChannelPictureFrom(file).then(function(next){ picture=next; removePicture=false; showPicture('data:'+next.mime+';base64,'+next.data); }, function(e){ fail(e.message); });
+    });
+    removeBtn.addEventListener('click',function(){ picture=null; removePicture=hadPicture; showPicture(''); });
+    save.addEventListener('click',function(){
+      var name=nameField.value.replace(/\s+/g,' ').trim().replace(/^#/,''), description=descField.value.trim();
+      if(!name) return fail('Give the channel a name.');
+      var patch={};
+      if(name!==channel.name) patch.name=name;
+      if(description!==(channel.description||'')) patch.description=description;
+      var steps=[];
+      if(Object.keys(patch).length) steps.push(function(){ return hubCall('PATCH',base,patch); });
+      if(picture) steps.push(function(){ return hubCall('PUT',base+'/picture',picture); });
+      else if(removePicture) steps.push(function(){ return hubCall('DELETE',base+'/picture'); });
+      if(!steps.length) return close();
+      save.disabled=true; save.textContent='Saving…'; error.hidden=true;
+      steps.reduce(function(done,step){ return done.then(step); },Promise.resolve()).then(function(){
+        close();
+        return refreshHubChannels().then(function(){ if(chatWs.activeRoomId===channel.id) openHubChannel(hubChannel(channel.id)); });
+      }).catch(function(e){
+        save.disabled=false; save.textContent='Save';
+        fail(hubActionError(e,'Couldn\'t save the channel. Try again.'));
+      });
+    });
+    nameField.focus(); nameField.select();
+  }
   function runHubChannelAction(channel,id){
     var base=hubPath()+'/channels/'+channel.id, name=hubPrivateConversation(channel) ? hubChannelTitle(channel) : '#'+channel.name;
     if(id==='invite')return openHubInvitePeople(channel);
+    if(id==='hide' || id==='show')return setHubRowHidden('channel:'+channel.id,id==='hide');
+    if(id==='unread')return setChatAttention(channel.id,!chatNeedsAttention(channel.id));
+    if(id==='copy')return copySidebarText(channel.id,hubPrivateConversation(channel)?'Conversation ID copied':'Channel ID copied');
+    if(id==='people')return Promise.resolve(chatWs.activeRoomId===channel.id ? null : openHubChannel(channel)).then(openManageAgentsPane);
     if(id==='pin'){
       var pinned=!channel.pinned; channel.pinned=pinned; renderChatSidebar();
       return hubCall(pinned?'PUT':'DELETE',base+'/pin').catch(function(error){
         channel.pinned=!pinned; renderChatSidebar(); showBenchToast(hubActionError(error,'Couldn\'t update the pin. Try again.'));
       });
     }
-    if(id==='rename')return appPrompt(channel.name,{title:'Rename '+name,message:'Everyone in the company sees the new name.',inputLabel:'Channel name',submitLabel:'Rename',singleLine:true}).then(function(result){
-      var value=result.ok ? result.text.replace(/\s+/g,' ').trim() : '';
-      if(!value || value===channel.name)return;
-      return hubCall('PATCH',base,{name:value}).then(refreshHubChannels).then(function(){
-        if(chatWs.activeRoomId===channel.id)openHubChannel(hubChannel(channel.id));
-      }).catch(function(error){showBenchToast(hubActionError(error,'Couldn\'t rename the channel. Try again.'));});
-    });
+    if(id==='rename')return openEditHubChannel(channel);
     if(id==='close'){
       setHubConversationClosed(channel.id,Number(channel.latest_sequence||0));
       if(chatWs.activeRoomId===channel.id){
@@ -6240,6 +6739,7 @@
     rows=(rows||[]).filter(function(row){return !(row && window.MiaHubChat.isSpaceControl(row.body));});
     var state=chatRoomState(roomId);
     state.messages=window.MiaHubChat.merge(state.messages,rows);
+    settleHubMarketReplies(rows);
     var people=rows.filter(function(row){return row && row.author_type!=='bot' && row.author_type!=='system';});
     hubRememberPeople(people.map(function(row){return {id:row.author_id,email:row.author_email};}));
     // A message keeps its author's name, so it also names someone since
@@ -6332,6 +6832,7 @@
     if(['pending','claimed'].indexOf(job.state)>=0)hubChat.dispatches[job.id]=job;
     else delete hubChat.dispatches[job.id];
     if(job.channel_id)hubRoomThinking(job.channel_id);
+    if(job.channel_id && job.channel_id===chatWs.activeRoomId)renderComposerTaskControl();
   }
   function applyHubEvents(events){
     var subject=hubChat.membership && hubChat.membership.clerk_user_id, refreshChannels=false, refreshTeams=false, render={};
@@ -6352,14 +6853,16 @@
           markHubSpaceRead(roomId,row.sequence);
           return;
         }
-        if(state && state.historyInitialized){applyHubRows(roomId,[row]);render[roomId]=true;}
+        if(state && (state.historyInitialized || state.hubPreviewFetched)){applyHubRows(roomId,[row]);render[roomId]=true;}
+        aiModeHubReport(roomId,row,true);
         var fromOther=row.author_type!=='system' && row.author_id!==subject;
         if(!fromOther)return;
         if(roomId===chatWs.activeRoomId && appInForeground()){markHubRead(roomId);return;}
         channel.unread=Number(channel.unread||0)+1;
         notifyDesktopChatMessage(roomId,window.MiaHubChat.message(row));
       } else if(event.kind==='message_updated' && event.message){
-        if(state && state.historyInitialized){applyHubRows(roomId,[event.message]);render[roomId]=true;}
+        aiModeHubReport(roomId,event.message,false);
+        if(state && (state.historyInitialized || state.hubPreviewFetched)){applyHubRows(roomId,[event.message]);render[roomId]=true;}
         if(event.message.deleted)refreshChannels=true;
       } else if(event.kind==='dispatch' && event.dispatch){
         var job=Object.assign({channel_id:roomId},event.dispatch);
@@ -6369,6 +6872,8 @@
       } else if(event.kind==='read'){
         if(channel){channel.last_read=Math.max(Number(channel.last_read||0),Number(event.last_read||0));
           if(channel.last_read>=Number(channel.latest_sequence||0))channel.unread=0;else refreshChannels=true;}
+      } else if(event.kind==='market_bot_updated'){
+        refreshCompanyBots();
       } else if(event.kind==='bots'){
         refreshCompanyBots();
         if(roomId===chatWs.activeRoomId)refreshHubBotState(roomId,true);
@@ -6396,8 +6901,13 @@
       onEvents:function(events){ if(workspace===activeWorkspaceKey)applyHubEvents(events); },
       onReset:function(lost){
         if(workspace!==activeWorkspaceKey)return;
-        // Anything missed while offline is reloaded from the authoritative history.
-        Object.keys(chatWs.byRoom).forEach(function(key){chatWs.byRoom[key].historyInitialized=false;});
+        // Anything missed while offline is reloaded from the authoritative
+        // history, and each channel's sidebar line is fetched again once.
+        Object.keys(chatWs.byRoom).forEach(function(key){
+          var state=chatWs.byRoom[key];
+          state.historyInitialized=false;
+          if(hubChannel(key)){state.hubPreviewTried=false;state.hubPreviewFetched=false;state.sidebarPreviewLoaded=false;}
+        });
         refreshHubChannels().then(function(){ if(chatWs.activeRoomId)return loadHubRoom(); }).catch(function(){});
         if(lost && chatWs.activeRoomId)pollHubBots(chatWs.activeRoomId,true);
         if(window.MiaTeamWorkflowsUi)window.MiaTeamWorkflowsUi.onReset();
@@ -6425,6 +6935,7 @@
         if(changed)renderHubStatus();
       }});
     if(window.MiaTeamWorkflowsUi)window.MiaTeamWorkflowsUi.attach({teamId:workspace.slice(4),call:hubCall,confirm:appConfirm,toast:showToast,
+      mountModelPicker:mountWorkflowStepModelPicker,modelLabel:automationModelLabel,
       subject:function(){return hubChat.membership && hubChat.membership.clerk_user_id;},
       isAdmin:function(){return !!(hubChat.membership && hubChat.membership.role==='admin');},
       showPage:function(){ if(!automationsPage.open)runToolsAction('automations'); },
@@ -6475,6 +6986,11 @@
       return members.map(function(member){return {id:member.clerk_user_id,name:member.display_name||displayNameForEmail(member.email)||member.email||'Colleague'};});
     },
     sharedSession:function(active){ api('/api/browser/shared-session',{method:'POST',body:{active:active===true}}).catch(function(){}); },
+    // What was said goes to this person's own model, which proposes what to do next.
+    suggest:function(lines,had){
+      return api('/api/space/suggestions',{method:'POST',body:{lines:lines,had:had}}).then(function(r){ return r.status===200 && r.data.suggestions || []; });
+    },
+    ask:function(text){ askBotFromBrowserSuggestion(text,null); },
     send:function(channelId,text){
       if(!hubWorkspace() || !hubChannel(channelId))return Promise.reject(new Error('That channel is no longer available.'));
       return hubCall('POST',hubPath()+'/channels/'+channelId+'/space-events',{text:text});
@@ -6504,7 +7020,7 @@
     return Promise.resolve({status:201});
   }
   function deliverHubMessage(roomId,local){
-    var workspace=activeWorkspaceKey, state=chatRoomState(roomId);
+    var workspace=activeWorkspaceKey, state=chatRoomState(roomId), asked=null;
     local.pending=true;local.sendFailed=false;local.sendError='';
     var threadRoot=local.threadRoot ? hubSequence(local.threadRoot) : null;
     var attachment=local.hubAttachmentId ? Promise.resolve(local.hubAttachmentId) : local.hubUpload
@@ -6513,6 +7029,8 @@
       : Promise.resolve(null);
     return attachment.then(function(attachmentId){
       var body={id:local.hubMessageId,text:local.body};
+      asked=hubMentionedMarketBot(state.hubBots,local.body);
+      if(asked)body.market_bot_id=asked.id;
       if(threadRoot)body.threadRoot=threadRoot;
       if(attachmentId)body.attachmentId=attachmentId;
       return hubCall('POST',hubPath()+'/channels/'+roomId+'/messages',body);
@@ -6527,6 +7045,7 @@
       }
       (result.dispatches||[]).forEach(function(job){trackHubDispatch({id:job.id,channel_id:roomId,bot_name:job.bot_name,state:'pending'});});
       if(result.dispatches && result.dispatches.length)pollHubBots(roomId,true);
+      if(asked)askHubMarketBot(roomId,asked,result.sequence);
       renderChatSidebar();if(chatWs.activeRoomId===roomId)renderChatThread();
       return {status:201};
     }).catch(function(error){
@@ -6571,7 +7090,7 @@
   // timeline shows them at once and a retry can resend the same bytes.
   function prepareHubAttachment(file){
     return fileAsBase64(file).then(function(contentBase64){
-      return {hubUpload:{filename:file.name || 'image',mimeType:String(file.type || '').toLowerCase(),contentBase64:contentBase64,previewUrl:URL.createObjectURL(file)}};
+      return {hubUpload:{filename:file.name || 'image',mimeType:chatAttachmentType(file),contentBase64:contentBase64,previewUrl:URL.createObjectURL(file)}};
     });
   }
   function hubAttachmentsFor(m){
@@ -6647,7 +7166,9 @@
   function rememberAgentChat(roomId){
     var conversation = (chatWs.nativeConversations || []).filter(function(item){ return item.id === roomId; })[0];
     var ownerId = agentChatOwnerId(conversation);
-    if(!ownerId) return;
+    if(ownerId) setAgentChat(ownerId, roomId);
+  }
+  function setAgentChat(ownerId, roomId){
     var chats = rememberedAgentChats();
     chats[ownerId] = roomId;
     var key = agentChatsStorageKey(), value = JSON.stringify(chats);
@@ -6840,6 +7361,10 @@
     if(typeof content.text === 'string') body = content.text;
     else if(typeof content.body === 'string') body = content.body;
     else if(typeof content.message === 'string') body = content.message;
+    // A card's answer, sent to Mia as a system line: the person sees its short
+    // line, Mia reads the full note.
+    var appNote = event && event.type === 'system' && event.metadata && event.metadata.miaAppNote;
+    if(appNote && typeof appNote.line === 'string' && appNote.line) body = appNote.line;
     // A deleted transient progress row (a stopped dispatch's "working…"
     // status) disappears entirely — a "Message deleted" tombstone is only
     // for real messages someone removed.
@@ -6861,7 +7386,7 @@
     return {
       id: event.id,
       sender: event.senderId || 'unknown',
-      nativeAgentName: event.senderId === 'gateway' ? ((window.miaPrivateAgents && window.miaPrivateAgents.nameForConversation(chatWs.nativeConversations, event.conversationId)) || 'Mia')
+      nativeAgentName: event.senderId === 'gateway' ? 'Mia'
         : (event.metadata && typeof event.metadata.botName === 'string' ? event.metadata.botName
           : (event.metadata && typeof event.metadata.agentName === 'string' ? event.metadata.agentName : null)),
       body: body,
@@ -6876,8 +7401,12 @@
       clientIdempotencyKey: event.clientIdempotencyKey || null,
       nativeDispatchId: event.metadata && typeof event.metadata.dispatchId === 'string' ? event.metadata.dispatchId : null,
       nativeProgress: !!(event.metadata && event.metadata.progress === true),
+      continuePressed: !!(event.metadata && event.metadata.continueCard === true) && event.senderType !== 'agent',
+      nativeWorking: !!(event.metadata && event.metadata.progress === true && event.metadata.status === 'working'),
       nativeDiagnostic: !!(event.metadata && event.metadata.diagnostic === true),
       askBeforeDo: event.metadata && event.metadata.askBeforeDo && typeof event.metadata.askBeforeDo === 'object' ? event.metadata.askBeforeDo : null,
+      botMcpSuggestion: event.senderType === 'agent' && event.senderId === 'gateway' && event.metadata
+        && event.metadata.mcpAppSuggestion && typeof event.metadata.mcpAppSuggestion === 'object' ? event.metadata.mcpAppSuggestion : null,
       reactions: event.metadata && event.metadata.reactions && typeof event.metadata.reactions === 'object' ? event.metadata.reactions : null,
       nativeEvent: event
     };
@@ -7007,6 +7536,8 @@
     // become stale (for example, if the final event omitted its dispatchId).
     // Reconcile with the durable active list so an idle chat never keeps a
     // pulsing activity dot after its work has completed.
+    // The run is done: what it changed in a shared folder goes to the company.
+    if(fromWorker && !isProgress) pushSharedFolderAfterRun(event.conversationId);
     if(fromWorker && !isProgress){
       loadActiveNativeDispatches(event.conversationId);
       // Unread dots and desktop notifications are handled by the watch
@@ -7039,7 +7570,9 @@
       if(payload.type === 'history') (payload.events || []).forEach(function(event){ applyNativeEvent(event, {autoOpenThread: false}); });
     };
     socket.onclose = function(){
-      if(chatWs.nativeSocket !== socket || !chatWs.native || chatWs.activeRoomId !== conversationId) return;
+      // A bot chat inside a company is local too, so it reconnects like Solo's
+      // and catches up on what it missed (afterSequence above).
+      if(chatWs.nativeSocket !== socket || !(chatWs.native || teamBotRoom(conversationId)) || chatWs.activeRoomId !== conversationId) return;
       chatWs.nativeSocket = null;
       chatWs.nativeSocketConversationId = null;
       scheduleMiaServiceUnavailable();
@@ -7058,8 +7591,11 @@
       return conversation && conversation.id && !(conversation.metadata && conversation.metadata.botArchived === true);
     }).map(function(conversation){ return String(conversation.id); });
   }
+  // Your bots' chats are local in Solo and in a company alike, so the watch
+  // socket (unread dots, needs-you, notifications) runs in both.
+  function localChatsLive(){ return chatWs.native || hubWorkspace(); }
   function syncNativeWatchSubscriptions(){
-    if(!chatWs.native || typeof WebSocket !== 'function') return;
+    if(!localChatsLive() || typeof WebSocket !== 'function') return;
     var socket = chatWs.watchSocket;
     if(!socket){ connectNativeWatchSocket(); return; }
     if(socket.readyState !== 1) return; // onopen subscribes everything
@@ -7077,7 +7613,6 @@
     });
   }
   function connectNativeWatchSocket(){
-    if(hubWorkspace()) return;
     if(chatWs.watchReconnectTimer){
       clearTimeout(chatWs.watchReconnectTimer);
       chatWs.watchReconnectTimer = null;
@@ -7099,10 +7634,10 @@
       if(chatWs.watchSocket !== socket) return;
       chatWs.watchSocket = null;
       chatWs.watchSubscribed = {};
-      if(!chatWs.native) return;
+      if(!localChatsLive()) return;
       chatWs.watchReconnectTimer = setTimeout(function(){
         chatWs.watchReconnectTimer = null;
-        if(chatWs.native && !chatWs.watchSocket) connectNativeWatchSocket();
+        if(localChatsLive() && !chatWs.watchSocket) connectNativeWatchSocket();
       }, 3000);
     };
   }
@@ -7134,8 +7669,11 @@
     var roomId = String(event.conversationId);
     // A reply in a chat you aren't looking at still ends that bot's task, so
     // its running dot and its hold on browser tabs clear when it answers.
+    // Its local "thinking…" row goes too, as applyNativeEvent does for the
+    // open chat: left on, it came back as a stale bubble on the next open.
     if(roomId !== chatWs.activeRoomId){
       syncNativeDispatchFromEvent(event);
+      if(chatRoomState(roomId).thinking) stopChatThinking(roomId);
       renderComposerTaskControl();
     }
     if(message && message.askBeforeDo) scheduleNeedsYouRender();
@@ -7149,11 +7687,34 @@
     notifyDesktopChatMessage(roomId, message);
   }
 
-  // A bot chat tagged with a team shows only in that team; untagged chats
-  // show only outside teams.
+  // A bot chat, or your Mia chat, tagged with a team shows only in that team;
+  // untagged chats show only outside teams.
   function nativeConversationInView(conversation){
     var team = conversation && conversation.metadata && conversation.metadata.teamWorkspace || '';
-    return hubWorkspace() ? !!conversation && conversation.type === 'bot' && team === activeWorkspaceKey : !team;
+    return hubWorkspace() ? !!conversation && (conversation.type === 'bot' || isNativeMiaConversation(conversation)) && team === activeWorkspaceKey : !team;
+  }
+  // A bot's or Mia's row shows the newest message across all of its chats in
+  // this view (main chat, "New conversation" chats, the chat an automation
+  // posts to) and opens the chat that message is in, so the preview and the
+  // chat that opens always match. A tie goes to the chat you last had open.
+  function latestOwnerConversation(ownerId, conversations){
+    var remembered = rememberedAgentChats()[ownerId];
+    var best = null, bestTs = -1;
+    (conversations || chatWs.nativeConversations || []).forEach(function(conversation){
+      if(!conversation || agentChatOwnerId(conversation) !== String(ownerId) || !nativeConversationInView(conversation)) return;
+      if(conversation.metadata && conversation.metadata.botArchived === true) return;
+      var ts = conversationHistoryTimestamp(conversation);
+      if(ts > bestTs || (ts === bestTs && conversation.id === remembered)){ best = conversation; bestTs = ts; }
+    });
+    return best;
+  }
+  // Solo rows read agent.roomId; point each at its newest chat before drawing.
+  function followAgentsToLatestChat(){
+    (chatWs.allAgents || []).concat(chatWs.gatewayAgent ? [chatWs.gatewayAgent] : []).forEach(function(agent){
+      var latest = agent && latestOwnerConversation(String(agent.id));
+      if(!latest || latest.id === agent.roomId) return;
+      agent.roomId = latest.id; agent.nativeConversationId = latest.id; agent.conversationId = latest.id;
+    });
   }
   function applyNativeConversationList(conversations){
     var listWorkspace = conversations && conversations.workspaceKey;
@@ -7167,6 +7728,7 @@
     if(hubWorkspace()){
       // A team's channels and DMs come from the Hub; only its bot chats are here.
       chatWs.nativeConversations = conversations;
+      syncNativeWatchSubscriptions();
       renderChatSidebar();
       return;
     }
@@ -7181,15 +7743,15 @@
     chatWs.rooms.home = rooms.filter(function(room){ return room.kind === 'home'; })[0] || null;
     chatWs.rooms.departments = rooms.filter(function(room){ return room.kind === 'department'; });
     chatWs.rooms.dms = rooms.filter(function(room){ return room.kind === 'dm' || room.kind === 'group'; });
-    // A personal agent's chat is neither Mia nor a bot; its own sidebar list opens it.
-    var agentRooms = rooms.filter(function(room){ return room.kind === 'agent' && !(typeof window !== 'undefined' && window.miaPrivateAgents && window.miaPrivateAgents.isConversation(room.nativeConversation)); });
+    var agentRooms = rooms.filter(function(room){ return room.kind === 'agent'; });
     var seenBotRooms = {};
     // A bot's sidebar row opens the chat you last had open with it, else its
     // main chat; chats started with "New conversation" live in History and only
     // stand in when nothing else exists.
-    var agentChats = rememberedAgentChats();
+    // The row follows the chat with the newest message (latestOwnerConversation).
     function currentAgentRoom(main, ownerId, candidates){
-      return candidates.filter(function(room){ return room.id === agentChats[ownerId]; })[0] || main;
+      var latest = latestOwnerConversation(ownerId, candidates.map(function(room){ return room.nativeConversation; }));
+      return (latest && candidates.filter(function(room){ return room.id === latest.id; })[0]) || main;
     }
     var uniqueBotRooms = agentRooms.filter(function(room){ return !isNativeMiaConversation(room.nativeConversation); })
       .sort(function(left, right){
@@ -7295,22 +7857,17 @@
   function freshAgentSetup(template){
     return {phase:'intent', intent:'', draft:null, error:'', created:null, liveRoomId:null, requestId:0, requestController:null, requestTimeoutTimer:null, requestTimedOut:false,
       key: agentSetupKey(template), templateName: template && template.name ? String(template.name) : '',
-      avatarColor: normalizeAgentAvatarColor(template && template.avatarColor) || newSetupBotColor((typeof chatWs !== 'undefined' && chatWs && chatWs.botRecords) || []),
+      avatarColor: normalizeAgentAvatarColor(template && template.avatarColor) || newSetupBotColor(),
       composer: template && template.prompt ? String(template.prompt) : ''};
   }
   function agentSetupUnfinished(flow){
     return !!flow && !!AGENT_SETUP_UNFINISHED[flow.phase] && (flow.phase !== 'intent' || !!flow.intent || !!flow.error || !!String(flow.composer || '').trim());
   }
   // A bot's color is settled when its setup starts, so the setup chat, its
-  // browser group and the finished bot all show the same mote. It follows the
-  // rule the server applies when no color is sent (newBotColor in
-  // backend/server.js): blue, red, yellow, green, then a random color.
-  var FIRST_BOT_COLORS = ['#3478d4', '#e5484d', '#f2c230', '#3fa34d'];
-  function newSetupBotColor(bots, random){
-    var taken = {};
-    (bots || []).forEach(function(bot){ taken[normalizeAgentAvatarColor(bot && bot.avatarColor)] = true; });
-    var next = FIRST_BOT_COLORS.filter(function(color){ return !taken[color]; })[0];
-    if((bots || []).length < FIRST_BOT_COLORS.length && next) return next;
+  // browser group and the finished bot all show the same mote. A plain New
+  // Bot gets a random color, the rule the server applies when no color is
+  // sent (newBotColor in backend/server.js); the setup card can change it.
+  function newSetupBotColor(random){
     var hue = Math.floor((random || Math.random)() * 360), sat = 0.72, light = 0.52;
     function channel(n){
       var k = (n + hue / 30) % 12;
@@ -7340,7 +7897,9 @@
   var chatAttentionRooms = {};
   var chatSidebarSections = {pinned: true, all: true, bots: true};
   var chatTaskStopPending = {};
-  var chatAttachment = {file: null, app: null, previewUrl: null, busy: false, error: ''};
+  // file is the one sent with the text; more are files dropped or picked with
+  // it, each sent next as its own message: {file, previewUrl}.
+  var chatAttachment = {file: null, app: null, previewUrl: null, busy: false, error: '', more: [], progress: ''};
   var googleDriveDrafts = {};
 
   function stagedGoogleDriveFiles(){ return googleDriveDrafts[chatWs.activeRoomId] || []; }
@@ -7534,7 +8093,8 @@
 
   function clearChatAttachment(){
     if(chatAttachment.previewUrl) URL.revokeObjectURL(chatAttachment.previewUrl);
-    chatAttachment = {file: null, app: null, previewUrl: null, busy: false, error: ''};
+    (chatAttachment.more || []).forEach(function(item){ if(item.previewUrl) URL.revokeObjectURL(item.previewUrl); });
+    chatAttachment = {file: null, app: null, previewUrl: null, busy: false, error: '', more: [], progress: ''};
     var picker = el('#ccFileInput');
     if(picker) picker.value = '';
     renderChatAttachment();
@@ -7554,26 +8114,73 @@
       ? '<img class="cc-attach-thumb" src="' + esc(chatAttachment.previewUrl) + '" alt="" />'
       : '<span class="cc-attach-icon" aria-hidden="true">' + (app ? '&#128279;' : '&#128196;') + '</span>';
     var label = app ? app.name + ' \u00b7 ' + appLinkHost(app.url) : (file.name || 'file') + ' \u00b7 ' + humanFileSize(file.size);
+    var more = (chatAttachment.more || []).map(function(item, index){
+      return '<div class="cc-attach-chip">' + (item.previewUrl ? '<img class="cc-attach-thumb" src="' + esc(item.previewUrl) + '" alt="" />' : '<span class="cc-attach-icon" aria-hidden="true">&#128196;</span>')
+        + '<span class="cc-attach-name">' + esc((item.file.name || 'file') + ' \u00b7 ' + humanFileSize(item.file.size)) + '</span>'
+        + '<button type="button" class="cc-attach-remove" data-attach-more="' + index + '" aria-label="' + esc('Remove ' + (item.file.name || 'file')) + '"' + (chatAttachment.busy ? ' disabled' : '') + '>&times;</button></div>';
+    }).join('');
     strip.style.display = '';
     strip.innerHTML = (app && app.local ? '<div class="cc-attach-note" role="note"><strong>Local app sharing</strong>' +
         '<span>You\u2019re sharing a local app. Changes aren\u2019t synced between you and your company yet.</span>' +
         '<span>Shared editing is coming soon.</span></div>' : '') +
       '<div class="cc-attach-chip">' + preview +
       '<span class="cc-attach-name">' + esc(label) + '</span>' +
-      (chatAttachment.busy ? '<span class="cc-attach-state">Uploading&hellip;</span>' : '') +
+      (chatAttachment.busy ? '<span class="cc-attach-state">' + esc(chatAttachment.progress || 'Uploading\u2026') + '</span>' : '') +
       '<button type="button" class="cc-attach-remove" aria-label="Remove attachment"' + (chatAttachment.busy ? ' disabled' : '') + '>&times;</button></div>' +
+      more +
       (chatAttachment.error ? '<div class="cc-attach-error" role="alert">' + esc(chatAttachment.error) + '</div>' : '');
   }
+  // Files dropped on the composer or picked with +: each is checked like one
+  // file; the first is staged as usual and the others wait beside it. Files
+  // that can't be sent are named in the error; the rest still attach.
+  // -> true when at least one file was staged.
+  var CHAT_ATTACHMENT_MAX_FILES = 10;
+  function stageChatAttachments(files){
+    var list = Array.prototype.slice.call(files || []);
+    if(!list.length) return false;
+    var refused = [], staged = 0;
+    var room = CHAT_ATTACHMENT_MAX_FILES - (chatAttachment.file ? 1 + (chatAttachment.more || []).length : 0);
+    list.forEach(function(file){
+      var problem = chatAttachmentProblem(file);
+      if(problem){ refused.push((file.name || 'A file') + ': ' + problem); return; }
+      if(staged >= room){ refused.push((file.name || 'A file') + ': up to ' + CHAT_ATTACHMENT_MAX_FILES + ' files at once.'); return; }
+      if(!chatAttachment.file){
+        stageChatAttachment(file);
+      } else {
+        chatAttachment.more = (chatAttachment.more || []).concat([{file: file,
+          previewUrl: /^image\/(png|jpeg|gif|webp)$/.test(chatAttachmentType(file)) ? URL.createObjectURL(file) : null}]);
+      }
+      staged += 1;
+    });
+    chatAttachment.error = refused.length ? (refused.length === 1 ? refused[0] : refused.length + ' files can\u2019t be attached. ' + refused.join(' ')) : '';
+    renderChatAttachment();
+    return staged > 0;
+  }
 
-  // Images and PDFs go everywhere. Web pages attach only in Solo: a team's
-  // Hub refuses HTML, since teammates' apps would run it.
-  var CHAT_ATTACHMENT_TYPES = ['image/png','image/jpeg','image/gif','image/webp','application/pdf'];
+  // Images, PDFs, Office files and text files (CSV, TXT, Markdown, JSON) go
+  // everywhere: Solo and a company's Hub take the same list. Web pages attach
+  // only in Solo: a team's Hub refuses HTML, since teammates' apps would run it.
+  var CHAT_ATTACHMENT_TYPES = ['image/png','image/jpeg','image/gif','image/webp','application/pdf',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'text/csv','text/plain','text/markdown','application/json'];
   var CHAT_PAGE_TYPES = ['text/html','image/svg+xml'];
+  // A file's type by its name: browsers leave some blank (Markdown) or name
+  // CSV differently, and both stores check the type against the name.
+  var CHAT_ATTACHMENT_EXTENSIONS = {'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp','.pdf':'application/pdf',
+    '.docx':'application/vnd.openxmlformats-officedocument.wordprocessingml.document','.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.pptx':'application/vnd.openxmlformats-officedocument.presentationml.presentation','.csv':'text/csv','.txt':'text/plain','.md':'text/markdown','.json':'application/json',
+    '.html':'text/html','.htm':'text/html','.svg':'image/svg+xml'};
+  function chatAttachmentType(file){
+    var match = /\.[a-z0-9]+$/i.exec(String(file && file.name || ''));
+    return (match && CHAT_ATTACHMENT_EXTENSIONS[match[0].toLowerCase()]) || String(file && file.type || '').toLowerCase();
+  }
   function chatAttachmentProblem(file){
-    var type = String(file.type || '').toLowerCase();
+    var type = chatAttachmentType(file);
     var team = inHubRoom();
     if(CHAT_PAGE_TYPES.indexOf(type) !== -1 && team) return 'Web pages can\u2019t be sent to a company yet. Save it as a PDF or image to share it.';
-    if(CHAT_ATTACHMENT_TYPES.indexOf(type) === -1 && (team || CHAT_PAGE_TYPES.indexOf(type) === -1)) return 'Choose an image (PNG, JPEG, GIF, WebP) or a PDF.';
+    if(CHAT_ATTACHMENT_TYPES.indexOf(type) === -1 && (team || CHAT_PAGE_TYPES.indexOf(type) === -1)) return 'Choose an image, a PDF, a Word, Excel or PowerPoint file, or a CSV, text, Markdown or JSON file.';
     var limit = team ? 8 : 25;
     if(file.size > limit * 1024 * 1024) return 'Files must be ' + limit + ' MB or smaller.';
     return '';
@@ -7641,7 +8248,7 @@
     return fileAsBase64(file).then(function(dataBase64){
       return api(nativeConversationPath(roomId, '/attachments'), {method:'POST', body:{
         filename: file.name || 'image',
-        mimeType: file.type || 'application/octet-stream',
+        mimeType: chatAttachmentType(file) || 'application/octet-stream',
         contentBase64: dataBase64
       }});
     }).then(function(result){
@@ -7650,6 +8257,16 @@
       }
       return {attachment: result.data.attachment};
     });
+  }
+
+  // The files of one message, uploaded in turn the way one file is.
+  function prepareChatAttachments(files, roomId, onProgress){
+    return files.reduce(function(chain, file, index){
+      return chain.then(function(list){
+        onProgress(index + 1, files.length);
+        return prepareChatAttachment(file, roomId).then(function(prepared){ return list.concat([prepared.attachment]); });
+      });
+    }, Promise.resolve([])).then(function(list){ return {attachment: list[0], attachments: list}; });
   }
 
   function chatAttentionStorageKey(){
@@ -7669,7 +8286,11 @@
   function chatNeedsAttention(roomId){
     return !!(roomId && chatAttentionRooms[roomId]);
   }
+  // Opening a chat clears its unread mark; My Bots keeps the row in its
+  // unread place while it stays open (see orderSidebarBots).
+  var sidebarUnreadHoldRoomId = null;
   function clearChatAttention(roomId){
+    sidebarUnreadHoldRoomId = roomId && chatAttentionRooms[roomId] ? roomId : null;
     if(!roomId || !chatAttentionRooms[roomId]) return;
     delete chatAttentionRooms[roomId];
     saveChatAttention();
@@ -7825,6 +8446,20 @@
       var row = e.target.closest('.chat-recent-row[data-chat-key]');
       if(!row) return;
       e.preventDefault();
+      // A bot gets the same menu as in a company; Mia and other chats keep this one.
+      var agentId = row.getAttribute('data-chat-menu-agent-id');
+      var agent = row.getAttribute('data-chat-menu-kind') === 'agent' && agentId && agentId !== 'gateway' && !row.getAttribute('data-agent-room-id')
+        && (chatWs.allAgents || []).filter(function(item){ return item.id === agentId; })[0];
+      if(agent){
+        closeMenu();
+        var pinKey = row.getAttribute('data-chat-key'), hideKey = row.getAttribute('data-chat-menu-hide-key') || '';
+        var roomId = row.getAttribute('data-chat-room-id') || null;
+        openRowMenu(botRowMenuGroups({name: agent.name, agent: agent, roomId: roomId,
+          pinned: isChatPinned(pinKey), setPinned: function(on){ setChatPinned(pinKey, on); },
+          hidden: false, setHidden: function(){ hideChatEntry(hideKey); },
+          open: function(){ return chatWs.activeRoomId === roomId && roomId ? null : selectAgentRoom(agent); }}), e.clientX, e.clientY);
+        return;
+      }
       openMenuFor(row, e.clientX, e.clientY);
     });
     menu.addEventListener('click', function(e){
@@ -7917,6 +8552,8 @@
     if(!input) throw new Error('Enter an address or search.');
     // Local files go to the browser as typed; it opens only files in the Mia folder.
     if(/^file:\/\//i.test(input) || input.charAt(0) === '/') return input;
+    // app:name is one of the person's apps; the browser finds it and opens it as a tab.
+    if(/^app:(?!\/\/)\s*\S/i.test(input)) return input;
     var explicitScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(input);
     var localAddress = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(input);
     var domainAddress = /^[\w.-]+\.\w+(?::\d+)?(?:[/?#]|$)/i.test(input);
@@ -8017,7 +8654,7 @@
   function askBotFromBrowserSuggestion(text, botId){
     var agent = botId
       ? (chatWs.allAgents || []).filter(function(item){ return item && String(item.id) === String(botId); })[0]
-      : (hubWorkspace() ? null : chatWs.gatewayAgent);
+      : (chatWs.gatewayAgent || {id:'gateway', name:'Mia'});
     if(!agent){ showBenchToast('That bot is no longer here.'); return; }
     Promise.resolve(navigateToAgentChat(agent, true)).then(function(){
       var input = el('#ccInput');
@@ -8344,6 +8981,22 @@
     return false;
   }
 
+  // Something the person opens from a chat (a link, an attachment preview)
+  // gets a tab of its own. Loading it in the tab in front would take over a
+  // page a bot may be working in, such as its WhatsApp tab.
+  function localBrowserOpenInNewTab(value){
+    var target;
+    try { target = localBrowserNormalizeUrl(value, localBrowserSearchEngine); }
+    catch(error){ showBenchToast(error.message || 'Enter a valid web address.'); return false; }
+    if(window.miaNativeBrowser && typeof window.miaNativeBrowser.openTab === 'function'){
+      window.miaNativeBrowser.openTab(target);
+      return true;
+    }
+    if(window.miaNativeBrowser) return window.miaNativeBrowser.navigate(target);
+    showBenchToast('The browser is available only in Mia.');
+    return false;
+  }
+
   function closeLocalBrowser(){
     if(!localBrowserState.open) return;
     stopLocalBrowserPromptRotation();
@@ -8437,22 +9090,83 @@
   // on the right, the same layout as the browser. Rows open a step page and
   // switch the chat to the bot that owns the automation.
   var AUTOMATIONS_GROUP_KEY = 'mia.automations.group';
-  var automationsPage = {open:false, botId:null, automationId:null, group:'status', tabs:[], boardClosed:false};
+  // The Automations, Artifacts and Apps tabs a person closed stay closed the
+  // next time Mia opens; opening the page from its button brings its tab back.
+  // Kept in the desktop app's state when there is one, as the strip's own
+  // order is: it outlasts the page's storage there.
+  var closedPageTabs = {};
+  function closedPageTabsStore(){ return window.miaDesktop && window.miaDesktop.state && typeof window.miaDesktop.state.get === 'function' ? window.miaDesktop.state : null; }
+  try {
+    var savedClosedTabs = closedPageTabsStore() ? closedPageTabsStore().get('miaClosedPageTabs') : null;
+    if(typeof savedClosedTabs !== 'string') savedClosedTabs = localStorage.getItem('miaClosedPageTabs');
+    closedPageTabs = JSON.parse(savedClosedTabs || '{}') || {};
+  } catch(_closedTabsStorageError) {}
+  function setPageTabClosed(name, closed){
+    if(name === 'automations') automationsPage.boardClosed = closed;
+    else if(name === 'artifacts') artifactsPage.tabClosed = closed;
+    else appsPage.tabClosed = closed;
+    if(!!closedPageTabs[name] === closed) return;
+    if(closed) closedPageTabs[name] = true; else delete closedPageTabs[name];
+    try { if(closedPageTabsStore()) closedPageTabsStore().set('miaClosedPageTabs', JSON.stringify(closedPageTabs)); } catch(_closedTabsStateError) {}
+    try { localStorage.setItem('miaClosedPageTabs', JSON.stringify(closedPageTabs)); } catch(_closedTabsStorageError) {}
+  }
+  var automationsPage = {open:false, botId:null, automationId:null, editing:false, starting:{}, group:'status', tabs:[], boardClosed:!!closedPageTabs.automations};
   try { if(localStorage.getItem(AUTOMATIONS_GROUP_KEY) === 'bot') automationsPage.group = 'bot'; } catch(_automationsGroupError) {}
 
   function automationsBoardRows(){
     if(!window.MiaAutomationsBoard) return [];
-    return window.MiaAutomationsBoard.entries(chatWs.botRecords || [], chatWs.automationRuns || [], automationScheduleText, chatWs.automationChecklists || []);
+    return window.MiaAutomationsBoard.entries(automationBotsInView(chatWs.botRecords || []), chatWs.automationRuns || [], automationScheduleText, chatWs.automationChecklists || [])
+      .map(function(row){ return automationRowWithLiveStart(row, automationsPage.starting, Date.now()); });
+  }
+
+  // Each workspace lists only its own automations: a company's in that
+  // company, untagged ones only in Solo. Nothing moves between them.
+  function automationBotsInView(bots){
+    var here = hubWorkspace() ? activeWorkspaceKey : '';
+    return bots.map(function(bot){
+      if(!bot || !Array.isArray(bot.automations)) return bot;
+      return Object.assign({}, bot, {automations: bot.automations.filter(function(automation){
+        return ((automation && automation.teamWorkspace) || '') === here;
+      })});
+    });
+  }
+
+  // Play shows the run at once: step 1 circles from the click, before the
+  // bot's first report (Hermes takes a while to boot). The same goes for a
+  // run the server reports while the checklist is still the last run's: its
+  // old checkmarks never show as this run's progress. A start that never
+  // shows up as a run falls back after two minutes.
+  var AUTOMATION_START_GRACE_MS = 120000;
+  function automationRowWithLiveStart(row, starting, now){
+    var key = row.botId + '|' + row.automationId;
+    var clicked = starting && starting[key];
+    if(clicked && now - clicked > AUTOMATION_START_GRACE_MS){ delete starting[key]; clicked = 0; }
+    // Once the server reports the run, the click has done its job.
+    if(clicked && row.status === 'running'){ delete starting[key]; clicked = 0; }
+    if(!clicked && row.status !== 'running') return row;
+    var since = clicked || Date.parse(row.run && row.run.startedAt) || 0;
+    var reported = row.checklist && Date.parse(row.checklist.startedAt);
+    if(row.status === 'running' && (!since || (reported && reported >= since - 5000))) return row;
+    var steps = row.steps || [];
+    var first = steps.length ? 'Step 1 of ' + steps.length + ' · ' + steps[0] : '';
+    return Object.assign({}, row, {
+      status: 'running',
+      starting: row.status !== 'running',
+      detail: (row.status !== 'running' ? 'Starting' : 'Running now') + (first ? ' · ' + first : ''),
+      checklist: steps.length ? {startedAt: new Date(since).toISOString(), runStatus: 'running', done: 0, total: steps.length,
+        steps: steps.map(function(text, index){ return {n: index + 1, text: text, state: index === 0 ? 'working' : 'pending'}; })} : null
+    });
   }
 
   function automationsRowHtml(row){
     var side = row.status === 'running' ? '<span class="automations-live" aria-hidden="true"></span>Running'
       : row.status === 'needs' ? 'Review' : '';
     return '<button type="button" class="automations-row" data-status="' + esc(row.status) + '" data-automations-bot="' + esc(row.botId) + '" data-automations-id="' + esc(row.automationId) + '">' +
-      '<span class="automations-row-avatar">' + agentAvatarHtml(row.botName, row.botId, 24, 'static', row.color) + '</span>' +
+      '<span class="automations-row-avatar">' + agentAvatarHtml(row.botName, row.botId, 24, 'static', row.color) +
+        (row.status === 'needs' ? '<span class="automations-row-blocked">Blocked</span>' : '') + '</span>' +
       '<span><div class="automations-row-name">' + esc(automationsPage.group === 'bot' ? row.name : row.botName + ' · ' + row.name) + '</div>' +
       '<div class="automations-row-detail">' + esc(row.detail || '') + '</div></span>' +
-      '<span class="automations-row-side">' + side + '</span></button>';
+      '<span class="automations-row-side">' + side + '<span class="automations-state' + (row.enabled ? ' is-on' : '') + '">' + (row.enabled ? 'Active' : 'Inactive') + '</span></span></button>';
   }
 
   function automationsBoardHtml(rows){
@@ -8469,10 +9183,6 @@
     if(!automationsPage.runHistory.length) return '';
     return '<div class="automations-group-title">Run history</div><div class="automations-run-history">' +
       shelf.rowsHtml(automationsPage.runHistory, esc, shelfWhen) + '</div>';
-  }
-
-  function automationStepStateLabel(state){
-    return {working:'Working on it', done:'Done', skipped:'Skipped', failed:'Failed', needs_you:'Needs you', escalated:'Needs you', unreported:'Not reported', pending:'Not started'}[state] || '';
   }
 
   function automationRunTime(value){
@@ -8499,6 +9209,60 @@
   }
   function automationStepRowValues(list){
     return els('input', list).map(function(input){ return input.value.trim(); }).filter(Boolean);
+  }
+  // The editable words of each step, read and wired in place.
+  function automationStepTextValues(list){
+    return els('.automations-step-text', list).map(function(node){ return String(node.textContent || '').replace(/\s+/g, ' ').trim(); }).filter(Boolean);
+  }
+  function wireAutomationStepTexts(list){
+    function renumber(){
+      els('.automations-step', list).forEach(function(item, index){
+        var n = el('.automations-step-n', item);
+        var mark = el('.automations-step-mark', n);
+        n.textContent = '';
+        if(mark) n.appendChild(mark);
+        n.appendChild(document.createTextNode(String(index + 1)));
+      });
+    }
+    list.addEventListener('keydown', function(event){
+      var text = event.target && event.target.closest && event.target.closest('.automations-step-text');
+      if(!text) return;
+      if(event.key === 'Enter' && !event.shiftKey){
+        event.preventDefault();
+        if(els('.automations-step', list).length >= AUTOMATION_STEP_MAX) return;
+        var item = text.closest('.automations-step');
+        item.insertAdjacentHTML('afterend', '<li class="automations-step" data-state=""><span class="automations-step-n"></span><span><span class="automations-step-text" contenteditable="plaintext-only" spellcheck="true" role="textbox" aria-label="Step text"></span></span></li>');
+        renumber();
+        var next = el('.automations-step-text', item.nextElementSibling);
+        if(next) next.focus();
+      } else if(event.key === 'Backspace' && !text.textContent && els('.automations-step', list).length > 1){
+        event.preventDefault();
+        var gone = text.closest('.automations-step');
+        var prev = gone.previousElementSibling || gone.nextElementSibling;
+        gone.remove();
+        renumber();
+        var focus = prev && el('.automations-step-text', prev);
+        if(focus) focus.focus();
+      }
+    });
+    // Pasting several lines fills one step per line.
+    list.addEventListener('paste', function(event){
+      var text = event.target && event.target.closest && event.target.closest('.automations-step-text');
+      var data = event.clipboardData && event.clipboardData.getData('text') || '';
+      if(!text) return;
+      event.preventDefault();
+      var lines = data.split(/\r?\n/).map(function(line){ return line.trim(); }).filter(Boolean);
+      if(!lines.length) return;
+      document.execCommand('insertText', false, lines[0]);
+      var item = text.closest('.automations-step');
+      lines.slice(1).forEach(function(line){
+        if(els('.automations-step', list).length >= AUTOMATION_STEP_MAX) return;
+        item.insertAdjacentHTML('afterend', '<li class="automations-step" data-state=""><span class="automations-step-n"></span><span><span class="automations-step-text" contenteditable="plaintext-only" spellcheck="true" role="textbox" aria-label="Step text"></span></span></li>');
+        item = item.nextElementSibling;
+        el('.automations-step-text', item).textContent = line;
+      });
+      renumber();
+    });
   }
   function wireAutomationStepRows(list){
     if(!list) return;
@@ -8549,43 +9313,108 @@
     });
   }
 
-  function automationsDetailHtml(row, automation, bot){
+  // One page for an automation. The clock edits the schedule in its line
+  // under the title; the pencil turns the steps into fields right where they
+  // are. Only one of them edits at a time, and nothing opens a second screen.
+  var AUTOMATION_WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  function automationsScheduleEditHtml(automation){
+    var frequency = automation.frequency === 'daily' && automation.weekdaysOnly ? 'weekdays'
+      : ['interval', 'daily', 'weekly', 'monthly'].indexOf(automation.frequency) !== -1 ? automation.frequency : 'interval';
+    var interval = automationIntervalParts(automation.intervalMinutes || 5);
+    function options(list, current){
+      return list.map(function(item){
+        return '<option value="' + esc(item[0]) + '"' + (String(current) === String(item[0]) ? ' selected' : '') + '>' + esc(item[1]) + '</option>';
+      }).join('');
+    }
+    return '<div class="automations-schedule-edit" id="automationsScheduleEdit" data-frequency="' + frequency + '">' +
+      '<select id="automationsEditFrequency" aria-label="Schedule">' + options([['interval', 'Repeating timer'], ['daily', 'Daily'], ['weekdays', 'Weekdays'], ['weekly', 'Weekly'], ['monthly', 'Monthly']], frequency) + '</select>' +
+      '<span data-when="interval">every <input type="number" id="automationsEditInterval" min="1" max="' + (interval.unit === 'hours' ? '24' : '60') + '" value="' + esc(interval.value) + '" aria-label="Every">' +
+      '<select id="automationsEditIntervalUnit" aria-label="Timer unit">' + options([['minutes', 'minutes'], ['hours', 'hours']], interval.unit) + '</select></span>' +
+      '<span data-when="weekly">on <select id="automationsEditWeekday" aria-label="Weekday">' + options(AUTOMATION_WEEKDAYS.map(function(day){ return [day, day]; }), automation.day || 'Monday') + '</select></span>' +
+      '<span data-when="monthly">on day <input type="number" id="automationsEditMonthDay" min="1" max="31" value="' + esc(automation.frequency === 'monthly' && automation.day || 1) + '" aria-label="Day of month"></span>' +
+      '<span data-when="time">at <input type="time" id="automationsEditTime" value="' + esc(automation.time || '09:00') + '" aria-label="Time"></span>' +
+      '<button type="button" class="styled-btn-secondary" id="automationsEditCancel">Cancel</button>' +
+      '<button type="button" class="styled-btn-primary" id="automationsEditSave">Save</button></div>';
+  }
+
+  function automationRunNoteHtml(checklist){
+    if(!checklist || !checklist.startedAt) return '';
+    var when = automationRunTime(checklist.startedAt);
+    var progress = checklist.runStatus === 'claimed' || checklist.runStatus === 'running' ? 'This run' : 'Last run';
+    return '<p class="automations-note">' + esc(progress + (when ? ' started ' + when : '') + ' · ' + checklist.done + ' of ' + checklist.total + ' steps done') + '</p>';
+  }
+  function automationsDetailHtml(row, automation, bot, editing){
     // The side stays short so the title keeps its width; what needs the
     // person shows in full under it, with a way to hand it to Mia.
+    // Paused shows once, as Inactive beside the schedule.
     var side = row.status === 'running' ? '<span class="automations-live" aria-hidden="true"></span>Running now'
-      : row.status === 'needs' ? 'Needs you' : row.status === 'paused' ? 'Paused' : '';
-    var needs = row.status === 'needs' && row.detail ? '<div class="automations-needs"><p>' + esc(row.detail) + '</p>' +
+      : row.status === 'needs' ? 'Needs you' : '';
+    var needs = row.status === 'needs' && row.detail && !editing ? '<div class="automations-needs"><p>' + esc(row.detail) + '</p>' +
       '<button type="button" class="styled-btn-secondary" id="automationsFix">Fix with Mia</button></div>' : '';
     var body;
     var checklist = row.checklist;
-    if(row.steps.length){
+    var states = {};
+    if(checklist) (checklist.steps || []).forEach(function(item){ states[item.n] = item; });
+    if(editing === 'steps'){
+      // Same page, same checklist: only the words of each step become
+      // editable where they sit. Enter adds a step below; an emptied step is
+      // dropped on save.
+      var editSteps = row.steps.length ? row.steps : [''];
+      body = window.MiaAutomationsBoard.stepsHtml(editSteps.map(function(step, index){
+        var item = states[index + 1] || {};
+        return {n: index + 1, text: step, state: item.state || '', note: item.note || ''};
+      }), esc).replace('<ol class="automations-steps">', '<ol class="automations-steps is-editing" id="automationsStepsEdit">')
+        .replace(/<li class="automations-step"([^>]*)><span class="automations-step-n">([\s\S]*?)<\/span><span>([\s\S]*?)(<div class="automations-step-note">[\s\S]*?<\/div>)?<\/span><\/li>/g,
+          function(_m, attrs, n, text, note){
+            return '<li class="automations-step"' + attrs + '><span class="automations-step-n">' + n + '</span><span><span class="automations-step-text" contenteditable="plaintext-only" spellcheck="true" role="textbox" aria-label="Step text">' + text + '</span>' + (note || '') + '</span></li>';
+          }) +
+        automationRunNoteHtml(checklist) +
+        '<div class="cip-automation-form-error" id="automationsEditError" role="alert"></div>' +
+        '<div class="automations-actions automations-edit-actions"><button type="button" class="styled-btn-secondary danger" id="automationsDelete">Delete automation</button>' +
+        '<span></span><button type="button" class="styled-btn-secondary" id="automationsEditCancel">Cancel</button>' +
+        '<button type="button" class="styled-btn-primary" id="automationsEditSave">Save</button></div>';
+    } else if(row.steps.length){
       // With a run on record, each step shows what the bot reported for it.
-      var states = {};
-      if(checklist) (checklist.steps || []).forEach(function(item){ states[item.n] = item; });
-      body = '<ol class="automations-steps">' + row.steps.map(function(step, index){
-        var item = states[index + 1];
-        var state = item ? item.state : '';
-        var mark = state ? '<span class="automations-step-mark" data-state="' + esc(state) + '" title="' + esc(automationStepStateLabel(state)) + '"></span>' : '';
-        var note = item && item.note ? '<div class="automations-step-note">' + esc(item.note) + '</div>' : '';
-        return '<li class="automations-step" data-state="' + esc(state) + '"><span class="automations-step-n">' + mark + (index + 1) + '</span><span>' + esc(step) + note + '</span></li>';
-      }).join('') + '</ol>';
-      if(checklist && checklist.startedAt){
-        var when = automationRunTime(checklist.startedAt);
-        var progress = checklist.runStatus === 'claimed' || checklist.runStatus === 'running' ? 'This run' : 'Last run';
-        body += '<p class="automations-note">' + esc(progress + (when ? ' started ' + when : '') + ' · ' + checklist.done + ' of ' + checklist.total + ' steps done') + '</p>';
-      }
+      body = window.MiaAutomationsBoard.stepsHtml(row.steps.map(function(step, index){
+        var item = states[index + 1] || {};
+        return {n: index + 1, text: step, state: item.state || '', note: item.note || ''};
+      }), esc);
+      body += automationRunNoteHtml(checklist);
     } else if(String(automation.prompt || '').trim()){
       body = '<div class="automations-instructions">' + esc(automation.prompt) + '</div>' +
-        '<p class="automations-note">This runs as one instruction. Split it into steps so the bot does them one at a time, in order.</p>';
+        '<p class="automations-note">This runs as one instruction. Use the pencil to split it into steps the bot does one at a time, in order.</p>';
     } else {
-      body = '<p class="automations-note">No steps yet. Add the steps this automation should follow.</p>';
+      body = '<p class="automations-note">No steps yet. Use the pencil to add the steps this automation should follow.</p>';
     }
     var delivery = bot && bot.hermesCronDeliveries && bot.hermesCronDeliveries[automation.id];
     var last = delivery && delivery.deliveredAt ? '<p class="automations-note">Last result posted ' + esc(new Date(delivery.deliveredAt).toLocaleString([], {dateStyle:'medium', timeStyle:'short'})) + '</p>' : '';
-    return '<div class="automations-detail-head"><div><div class="automations-detail-title">' + esc(row.name) + '</div>' +
-      '<div class="automations-detail-sub">' + esc([row.schedule, row.botName].filter(Boolean).join(' · ')) + '</div></div>' +
-      '<span class="automations-row-side">' + side + '</span></div>' + needs + body + last +
-      '<div class="automations-actions"><button type="button" class="styled-btn-secondary" id="automationsEdit">' + (row.steps.length ? 'Edit' : 'Add steps') + '</button></div>';
+    function icon(id, label, svg, extra){
+      return '<button type="button" class="automations-run-now' + (extra && extra.cls ? ' ' + extra.cls : '') + '" id="' + id + '" title="' + esc(extra && extra.title || label) + '" aria-label="' + esc(label) + '"' +
+        (extra && extra.pressed !== undefined ? ' aria-pressed="' + (extra.pressed ? 'true' : 'false') + '"' : '') + (extra && extra.disabled ? ' disabled' : '') + '><svg viewBox="0 0 20 20" aria-hidden="true">' + svg + '</svg></button>';
+    }
+    var on = automation.enabled === true;
+    var running = row.status === 'running';
+    var canRunNow = on && window.MiaAutomationsBoard.canRunNow(automation, row.status);
+    // One run control: Play runs it once now and, while that run is going,
+    // becomes Stop, which ends that run only (the automation stays as it is).
+    var runNow = running
+      // Until the run itself is up there is nothing to stop yet.
+      ? icon('automationsStop', 'Stop this run', '<rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/>', {cls:'automations-line-icon automations-stop',
+        title: row.starting ? 'Starting…' : 'Stop this run', disabled: !!row.starting})
+      : icon('automationsRunNow', 'Run now', '<path d="M6.5 4.5v11l9-5.5z"/>', {cls:'automations-line-icon',
+        title: on ? 'Run now' : 'Inactive. Click Inactive to turn it on, then run it', disabled: !canRunNow});
+    // Active means it runs on its schedule. The label itself switches it on or off.
+    var state = '<button type="button" id="automationsToggle" class="automations-state' + (on ? ' is-on' : '') + '" title="' +
+      (on ? 'Runs on its schedule. Click to turn it off' : 'Off. Click to turn it on') + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + (on ? 'Active' : 'Inactive') + '</button>';
+    var clock = icon('automationsSchedule', 'Edit schedule', '<circle cx="10" cy="10" r="7"/><path d="M10 6v4.2l2.8 1.7"/>', {cls:'automations-line-icon', pressed: editing === 'schedule'});
+    var pencil = icon('automationsEdit', 'Edit steps', '<path d="M11 4H5.5A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16h9a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M14.2 3.3a1.5 1.5 0 0 1 2.1 2.1L10 11.7l-2.8.7.7-2.8z"/>', {cls:'automations-line-icon', pressed: editing === 'steps'});
+    var schedule = String(row.schedule || '').replace(/^Paused · /, '');
+    var sub = editing === 'schedule' ? automationsScheduleEditHtml(automation) + '<div class="cip-automation-form-error" id="automationsEditError" role="alert"></div>'
+      : '<div class="automations-detail-sub">' + esc([schedule, row.botName].filter(Boolean).join(' · ')) + ' ' + state + '</div>';
+    // The model it runs on, picked with the composer's picker; a pick saves.
+    var model = '<div class="automations-model"><span class="automations-model-label">Model</span><div id="automationsModelPicker"></div></div>';
+    return '<div class="automations-detail-head"' + (editing ? ' data-editing="' + esc(editing) + '"' : '') + '><div><div class="automations-detail-title">' + esc(row.name) + '</div>' + sub + '</div>' +
+      '<span class="automations-row-side">' + side + '</span>' + runNow + clock + pencil + '</div>' + model + needs + body + last;
   }
 
   function renderAutomationsPage(){
@@ -8608,15 +9437,23 @@
     })[0] : null;
     var found = row && automationRecordById(row.botId, row.automationId);
     if(automationsPage.automationId && !found){ automationsPage.botId = null; automationsPage.automationId = null; }
+    if(!found) automationsPage.editing = false;
     renderAutomationsTabs(rows);
     if(toggle) toggle.hidden = !!found;
     var body = el('#automationsBody');
     if(!body) return;
+    // Editing happens on the automation's own page, in place. While a field
+    // is open, background refreshes leave the page alone so typing isn't lost.
+    var editKey = found && automationsPage.editing ? automationsTabId(found.bot.id, found.automation.id) + '|' + automationsPage.editing : '';
+    var openEdit = el('[data-edit-key]', body);
+    if(editKey && openEdit && openEdit.getAttribute('data-edit-key') === editKey) return;
+    // Nor while its model menu is open.
+    if(found && openEdit && el('.cc-model-select.is-field .cc-model-menu.open', body)) return;
     var scroll = body.scrollTop;
     // Team workflows sit above the bot automations, in team workspaces only.
     var teamWorkflows = !found && hubWorkspace() && window.MiaTeamWorkflowsUi ? window.MiaTeamWorkflowsUi : null;
     body.innerHTML = '<div class="automations-content">' + (teamWorkflows ? '<div id="teamWorkflowsMount"></div>' : '')
-      + (found ? automationsDetailHtml(row, found.automation, found.bot) : '<div data-wf-board>' + automationsBoardHtml(rows) + '</div>' + automationsRunHistoryHtml()) + '</div>';
+      + (found ? '<div data-edit-key="' + esc(editKey) + '">' + automationsDetailHtml(row, found.automation, found.bot, automationsPage.editing) + '</div>' : '<div data-wf-board>' + automationsBoardHtml(rows) + '</div>' + automationsRunHistoryHtml()) + '</div>';
     if(teamWorkflows) teamWorkflows.mountInto(el('#teamWorkflowsMount', body));
     if(!found) body.scrollTop = scroll;
     els('[data-automations-id]', body).forEach(function(button){
@@ -8630,10 +9467,213 @@
         if(run) openAutomationsDetail(run.botId, run.automationId);
       });
     });
-    var edit = el('#automationsEdit', body);
-    if(edit && found) edit.addEventListener('click', function(){ openAutomationDetail(found.bot.id, found.automation.id); });
+    var runNow = el('#automationsRunNow', body);
+    if(runNow && found) runNow.addEventListener('click', function(){
+      runNow.disabled = true;
+      var startKey = found.bot.id + '|' + found.automation.id;
+      automationsPage.starting[startKey] = Date.now();
+      renderAutomationsPage();
+      var startFailed = function(reason){
+        delete automationsPage.starting[startKey];
+        renderAutomationsPage();
+        showToast(reason);
+      };
+      api('/api/bots/' + encodeURIComponent(found.bot.id) + '/automations/' + encodeURIComponent(found.automation.id) + '/run-now', {method:'POST', body:{}}).then(function(res){
+        if(res.status !== 200 || !res.data || res.data.status !== 'started'){
+          var reason = res.data && res.data.reason === 'app_review_required' ? 'Review this automation\u2019s connected apps and save, then run it.'
+            : res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
+            : res.data && res.data.status === 'missing' ? 'Mia could not find its scheduled run. Save the automation again.'
+              : res.data && (res.data.message || res.data.error) || 'Could not start this automation.';
+          startFailed(reason);
+          return;
+        }
+        loadActiveAutomationRuns();
+        [1500, 4000].forEach(function(delay){ window.setTimeout(loadActiveAutomationRuns, delay); });
+        // Started but already over (or not reported yet): stop pretending after 6 s.
+        window.setTimeout(function(){
+          if(automationsPage.starting[startKey]){ delete automationsPage.starting[startKey]; renderAutomationsPage(); }
+        }, 6000);
+      }).catch(function(){ startFailed('Could not start this automation. Try again.'); });
+    });
+    var stop = el('#automationsStop', body);
+    if(stop && found) stop.addEventListener('click', function(){
+      stop.disabled = true;
+      api('/api/bots/' + encodeURIComponent(found.bot.id) + '/automations/' + encodeURIComponent(found.automation.id) + '/stop', {method:'POST', body:{}}).then(function(res){
+        if(res.status !== 200 || !res.data || res.data.status !== 'stopping'){
+          showToast(res.data && res.data.status === 'not_running' ? 'This run has already finished.'
+            : res.data && (res.data.message || res.data.error) || 'Could not stop this run.');
+          loadActiveAutomationRuns();
+          if(document.body.contains(stop)) stop.disabled = false;
+          return;
+        }
+        showToast('Stopping this run…');
+        [1500, 4000, 9000].forEach(function(delay){ window.setTimeout(loadActiveAutomationRuns, delay); });
+      }).catch(function(){
+        showToast('Could not stop this run. Try again.');
+        if(document.body.contains(stop)) stop.disabled = false;
+      });
+    });
+    var toggleButton = el('#automationsToggle', body);
+    if(toggleButton && found) toggleButton.addEventListener('click', function(){
+      setAutomationEnabled(found.bot, found.automation, found.automation.enabled !== true, toggleButton);
+    });
+    if(found) wireAutomationsInlineEdit(body, found.bot, found.automation);
+    if(found) mountAutomationModelPicker(el('#automationsModelPicker', body), null, found.bot, found.automation, function(choice){
+      setAutomationModel(found.bot, found.automation, choice);
+    });
     var fix = el('#automationsFix', body);
     if(fix && found) fix.addEventListener('click', function(){ fixAutomationWithMia(row, fix); });
+  }
+
+  function wireAutomationsInlineEdit(body, bot, automation){
+    function setEditing(mode){
+      automationsPage.editing = automationsPage.editing === mode ? false : mode;
+      renderAutomationsPage();
+      var first = automationsPage.editing === 'steps' ? el('#automationsStepsEdit .automations-step-text', body) : el('#automationsEditFrequency', body);
+      if(first) first.focus();
+    }
+    var pencil = el('#automationsEdit', body);
+    if(pencil) pencil.addEventListener('click', function(){ setEditing('steps'); });
+    var clock = el('#automationsSchedule', body);
+    if(clock) clock.addEventListener('click', function(){ setEditing('schedule'); });
+    if(!automationsPage.editing) return;
+    var stepsList = el('#automationsStepsEdit', body);
+    if(stepsList) wireAutomationStepTexts(stepsList);
+    var scheduleEdit = el('#automationsScheduleEdit', body);
+    var frequency = el('#automationsEditFrequency', body);
+    function showScheduleParts(){
+      if(!scheduleEdit) return;
+      scheduleEdit.setAttribute('data-frequency', frequency.value);
+      els('[data-when]', scheduleEdit).forEach(function(part){
+        var when = part.getAttribute('data-when');
+        part.hidden = !(when === frequency.value || (when === 'time' && frequency.value !== 'interval'));
+      });
+    }
+    if(frequency){
+      frequency.addEventListener('change', showScheduleParts);
+      var unit = el('#automationsEditIntervalUnit', body);
+      if(unit) unit.addEventListener('change', function(){ el('#automationsEditInterval', body).max = unit.value === 'hours' ? '24' : '60'; });
+      showScheduleParts();
+    }
+    var cancel = el('#automationsEditCancel', body);
+    if(cancel) cancel.addEventListener('click', function(){ automationsPage.editing = false; renderAutomationsPage(); });
+    if(!body.hasAttribute('data-escape-wired')){
+      body.setAttribute('data-escape-wired', '');
+      body.addEventListener('keydown', function(event){
+        if(event.key === 'Escape' && automationsPage.editing){ automationsPage.editing = false; renderAutomationsPage(); }
+      });
+    }
+    var save = el('#automationsEditSave', body);
+    if(save) save.addEventListener('click', function(){
+      var errorNode = el('#automationsEditError', body);
+      if(errorNode) errorNode.textContent = '';
+      var current = automationRecordById(bot.id, automation.id);
+      var record = current ? current.automation : automation;
+      var owner = current ? current.bot : bot;
+      var mode = automationsPage.editing;
+      var values = {
+        name: record.name, enabled: record.enabled === true,
+        frequency: record.frequency === 'daily' && record.weekdaysOnly ? 'weekdays' : record.frequency,
+        intervalMinutes: record.intervalMinutes, day: record.day, time: record.time || '09:00',
+        model: record.model && record.modelProvider ? record.modelProvider + '|' + record.model : '',
+        prompt: record.prompt || '', steps: (Array.isArray(record.steps) ? record.steps : []).join('\n')
+      };
+      if(mode === 'steps') values.steps = automationStepTextValues(stepsList).join('\n');
+      if(mode === 'schedule'){
+        values.frequency = frequency.value;
+        values.intervalValue = el('#automationsEditInterval', body).value;
+        values.intervalUnit = el('#automationsEditIntervalUnit', body).value;
+        values.day = frequency.value === 'weekly' ? el('#automationsEditWeekday', body).value : el('#automationsEditMonthDay', body).value;
+        values.time = el('#automationsEditTime', body).value;
+      }
+      var payload;
+      try { payload = normalizedAutomationEditorPayload(owner, record.id, values); }
+      catch(error){ if(errorNode) errorNode.textContent = error.message || 'Check the automation fields.'; return; }
+      save.disabled = true;
+      save.textContent = 'Saving…';
+      api('/api/bots/' + encodeURIComponent(owner.id), {method:'PUT', body:payload}).then(function(res){
+        if(res.status !== 200 || !res.data || !res.data.bot) throw new Error((res.data && (res.data.message || res.data.error)) || 'Could not save automation.');
+        var saved = res.data.bot;
+        chatWs.botRecords = (chatWs.botRecords || []).map(function(item){ return String(item.id) === String(saved.id) ? saved : item; });
+        chatWs.allAgents = (chatWs.allAgents || []).map(function(item){ return String(item.id) === String(saved.id) ? Object.assign({}, item, saved) : item; });
+        automationsPage.editing = false;
+        showToast(mode === 'schedule' ? 'Schedule saved' : 'Steps saved');
+        renderChatSidebar();
+        renderAutomationsPage();
+      }).catch(function(error){
+        if(errorNode) errorNode.textContent = error.message || 'Could not save automation.';
+        save.disabled = false;
+        save.textContent = 'Save';
+      });
+    });
+    var remove = el('#automationsDelete', body);
+    if(remove) remove.addEventListener('click', function(){
+      if(!window.confirm('Delete this automation? It will not run again.')) return;
+      remove.disabled = true;
+      var current = automationRecordById(bot.id, automation.id);
+      var owner = current ? current.bot : bot;
+      var remaining = botAutomationList(owner).filter(function(item){ return String(item.id) !== String(automation.id); });
+      api('/api/bots/' + encodeURIComponent(owner.id), {method:'PUT', body:{automations:remaining}}).then(function(res){
+        if(res.status !== 200 || !res.data || !res.data.bot) throw new Error((res.data && res.data.error) || 'Could not delete automation.');
+        var saved = res.data.bot;
+        chatWs.botRecords = (chatWs.botRecords || []).map(function(item){ return String(item.id) === String(saved.id) ? saved : item; });
+        automationsPage.editing = false;
+        showToast('Automation deleted');
+        renderChatSidebar();
+        showAutomationsBoard();
+      }).catch(function(error){
+        var errorNode = el('#automationsEditError', body);
+        if(errorNode) errorNode.textContent = error.message || 'Could not delete automation.';
+        remove.disabled = false;
+      });
+    });
+  }
+
+  // Pause and Resume on the Automations page: the same save the editor's
+  // Active switch makes, changing only this automation's enabled flag. A run
+  // already going finishes; pausing stops the next ones.
+  // choice is {provider, model}, or null to run on the bot's model.
+  function setAutomationModel(bot, automation, choice){
+    var current = automationRecordById(bot.id, automation.id);
+    var owner = current ? current.bot : bot;
+    var automations = botAutomationList(owner).map(function(item){
+      if(String(item.id) !== String(automation.id)) return item;
+      var next = Object.assign({}, item);
+      if(choice){ next.modelProvider = choice.provider; next.model = choice.model; }
+      else { delete next.model; delete next.modelProvider; }
+      return next;
+    });
+    return api('/api/bots/' + encodeURIComponent(owner.id), {method:'PUT', body:{automations: automations}}).then(function(res){
+      if(res.status !== 200 || !res.data || !res.data.bot) throw new Error((res.data && (res.data.message || res.data.error)) || 'Could not change the model.');
+      var saved = res.data.bot;
+      chatWs.botRecords = (chatWs.botRecords || []).map(function(record){ return String(record.id) === String(saved.id) ? saved : record; });
+      chatWs.allAgents = (chatWs.allAgents || []).map(function(record){ return String(record.id) === String(saved.id) ? Object.assign({}, record, saved) : record; });
+      showToast(choice ? 'Model saved' : 'Runs on the bot\'s model');
+      renderChatSidebar();
+      renderAutomationsPage();
+    }).catch(function(error){
+      showToast(error && error.message || 'Could not change the model.');
+      renderAutomationsPage();
+    });
+  }
+
+  function setAutomationEnabled(bot, automation, enabled, button){
+    if(button) button.disabled = true;
+    var automations = botAutomationList(bot).map(function(item){
+      return String(item.id) === String(automation.id) ? Object.assign({}, item, {enabled: enabled}) : item;
+    });
+    return api('/api/bots/' + encodeURIComponent(bot.id), {method:'PUT', body:{automations: automations}}).then(function(res){
+      if(res.status !== 200 || !res.data || !res.data.bot) throw new Error((res.data && (res.data.message || res.data.error)) || 'Could not change this automation.');
+      var saved = res.data.bot;
+      chatWs.botRecords = (chatWs.botRecords || []).map(function(record){ return String(record.id) === String(saved.id) ? saved : record; });
+      chatWs.allAgents = (chatWs.allAgents || []).map(function(record){ return String(record.id) === String(saved.id) ? Object.assign({}, record, saved) : record; });
+      showToast(enabled ? 'Automation resumed' : 'Automation paused');
+      renderChatSidebar();
+      renderAutomationsPage();
+    }).catch(function(error){
+      showToast(error && error.message || 'Could not change this automation.');
+      if(button && document.body.contains(button)) button.disabled = false;
+    });
   }
 
   // What the automation page knows about a stuck automation, sent to Mia as
@@ -8723,9 +9763,10 @@
     render: function(){ if(automationsPage.open) renderAutomationsTabs(automationsBoardRows()); },
   });
   function showAutomationsBoard(){
-    automationsPage.boardClosed = false;
+    setPageTabClosed('automations', false);
     automationsPage.botId = null;
     automationsPage.automationId = null;
+    automationsPage.editing = false;
     if(chatWs.gatewayAgent) navigateToAgentChat(chatWs.gatewayAgent, true);
     renderAutomationsPage();
   }
@@ -8733,7 +9774,7 @@
   // with no Automations tab left, the page closes.
   function closeAutomationsTab(id){
     if(id === AUTOMATIONS_BOARD_TAB){
-      automationsPage.boardClosed = true;
+      setPageTabClosed('automations', true);
       // Closed from another view's strip, it just leaves the strip.
       if(!automationsPage.open || automationsPage.automationId){ renderAutomationsPage(); return; }
       var first = automationsPage.tabs[0];
@@ -8754,30 +9795,15 @@
     renderAutomationsPage();
   }
 
-  // The chat follows the automation: its live run's conversation, else the
-  // conversation it posts results to, else the bot's own chat.
-  function showAutomationsChat(botId, automationId){
-    var run = (chatWs.automationRuns || []).filter(function(item){
-      return item && String(item.botId) === String(botId) && String(item.automationId) === String(automationId);
-    })[0];
-    var found = automationRecordById(botId, automationId);
-    var targets = [run && run.conversationId, found && found.automation.deliveryConversationId].filter(Boolean);
-    for(var i = 0; i < targets.length; i += 1){
-      var conversation = (chatWs.nativeConversations || []).filter(function(item){ return item && String(item.id) === String(targets[i]); })[0];
-      if(conversation){
-        loadChatRoom(conversation.id, nativeConversationKind(conversation.type), conversation.name || (found && found.bot.name) || 'Automation');
-        return;
-      }
-    }
-    var agent = (chatWs.allAgents || []).filter(function(item){ return item && String(item.id) === String(botId); })[0];
-    if(agent) navigateToAgentChat(agent, true);
-  }
-
+  // Opening an automation only changes the middle. The chat on the right stays
+  // on whatever conversation was open: an automation can have many bots, so
+  // none of them is "its" chat. Explicit actions (Fix with Mia, a running
+  // automation's row) still open a chat themselves.
   function openAutomationsDetail(botId, automationId){
+    automationsPage.editing = false;
     automationsPage.botId = String(botId);
     automationsPage.automationId = String(automationId);
     if(!automationsTabById(automationsTabId(botId, automationId))) automationsPage.tabs.push({botId:String(botId), automationId:String(automationId)});
-    showAutomationsChat(botId, automationId);
     renderAutomationsPage();
     var body = el('#automationsBody');
     if(body) body.scrollTop = 0;
@@ -8788,7 +9814,7 @@
     closeArtifactsPage();
     closeAppsPage();
     automationsPage.open = true;
-    automationsPage.boardClosed = false;
+    setPageTabClosed('automations', false);
     automationsPage.botId = null;
     automationsPage.automationId = null;
     document.body.classList.add('browser-collab-mode', 'automations-mode');
@@ -8820,14 +9846,14 @@
 
   // Artifacts page: pages, documents and live apps you or your bots made,
   // laid out like Automations. Each one opens in its own browser tab.
-  var artifactsPage = {open:false, items:[], filter:'all', query:'', loading:false, error:''};
+  var artifactsPage = {open:false, items:[], filter:'all', query:'', loading:false, error:'', tabClosed:!!closedPageTabs.artifacts};
 
   function openArtifactsPage(){
     closeLocalBrowser();
     closeAutomationsPage();
     closeAppsPage();
     artifactsPage.open = true;
-    artifactsPage.tabClosed = false;
+    setPageTabClosed('artifacts', false);
     document.body.classList.add('browser-collab-mode', 'artifacts-mode');
     setBrowserSidebarOpen(browserSidebarWanted());
     closeChatThread();
@@ -8853,7 +9879,7 @@
     // The tab is the page itself, so it adds no count to the button.
     count: function(){ return 0; },
     close: function(){
-      artifactsPage.tabClosed = true;
+      setPageTabClosed('artifacts', true);
       if(artifactsPage.open) closeArtifactsPage();
       else window.MiaTabStrip.mix.notify('artifacts', JSON.stringify(artifactsStripTabs()));
     },
@@ -9059,8 +10085,8 @@
   // native view (macos/src/app-sandbox.cjs) placed over the page's pane, with
   // its own tab beside the page's.
   var APPS_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"></rect><path d="M10 4v4"></path><path d="M2 8h20"></path><path d="M6 4v4"></path></svg>';
-  var appsPage = {open:false, tabClosed:false, activeTab:'page', tabs:[], query:'', loading:false, error:'', catalogError:'',
-    local:[], links:[], catalog:[], scans:{}, publishing:{}, installing:{}, previews:{}, teamId:'', me:'', isAdmin:false};
+  var appsPage = {open:false, tabClosed:!!closedPageTabs.apps, activeTab:'page', tabs:[], query:'', loading:false, error:'', catalogError:'',
+    local:[], links:[], catalog:[], scans:{}, publishing:{}, installing:{}, copying:{}, previews:{}, history:{}, teamId:'', me:'', isAdmin:false};
   var appsUploaders = {};
   var appsScanTimer = null;
 
@@ -9072,7 +10098,7 @@
     closeAutomationsPage();
     closeArtifactsPage();
     appsPage.open = true;
-    appsPage.tabClosed = false;
+    setPageTabClosed('apps', false);
     document.body.classList.add('browser-collab-mode', 'apps-mode');
     setBrowserSidebarOpen(browserSidebarWanted());
     closeChatThread();
@@ -9103,14 +10129,14 @@
     attention: function(){ return window.MiaAppsPage.reviewCount(appsPage); },
     close: function(id){
       if(id === 'page'){
-        appsPage.tabClosed = true;
+        setPageTabClosed('apps', true);
         if(appsPage.activeTab === 'page' && appsPage.tabs.length) appsPage.activeTab = appsPage.tabs[0].key;
         else if(appsPage.open && appsPage.activeTab === 'page') closeAppsPage();
       } else closeAppTab(id);
       renderAppsPage();
     },
     show: function(){ if(!appsPage.open) runToolsAction('apps'); },
-    select: function(id){ appsPage.activeTab = id === 'page' || appsTabByKey(id) ? id : 'page'; if(id === 'page') appsPage.tabClosed = false; renderAppsPage(); },
+    select: function(id){ appsPage.activeTab = id === 'page' || appsTabByKey(id) ? id : 'page'; if(id === 'page') setPageTabClosed('apps', false); renderAppsPage(); },
     render: notifyAppsTabs,
   });
   function stopLocalServer(id){
@@ -9141,7 +10167,7 @@
   function closeAppTab(key){
     appsPage.activeTab = window.MiaAppsPage.nextTabAfterClose(appsPage, key);
     appsPage.tabs = appsPage.tabs.filter(function(tab){ return tab.key !== key; });
-    if(!appsPage.tabs.length) appsPage.tabClosed = false;
+    if(!appsPage.tabs.length) setPageTabClosed('apps', false);
     var desktop = appsDesktop();
     if(desktop) desktop.close(key).catch(function(){});
   }
@@ -9184,7 +10210,7 @@
   }
   function openAppsReview(appId){
     if(!appsPage.open) runToolsAction('apps');
-    appsPage.tabClosed = false;
+    setPageTabClosed('apps', false);
     appsPage.activeTab = 'page';
     appsPage.query = '';
     var search = el('#appsSearch');
@@ -9237,6 +10263,11 @@
       if(teamId !== appsTeamId()) return;
       appsPage.catalog = window.MiaAppsPage.normalizeCatalog(reply);
       appsPage.catalogError = '';
+      // An open history follows the catalog: a decision or a new version adds a line.
+      Object.keys(appsPage.history).forEach(function(id){
+        if(appsPage.catalog.some(function(app){ return app.id === id; })) loadAppHistory(teamId, id);
+        else delete appsPage.history[id];
+      });
       checkAppsScans(teamId);
     }).catch(function(){
       if(teamId === appsTeamId()) appsPage.catalogError = "Your company's apps could not be loaded. Check your connection, then try again.";
@@ -9436,7 +10467,7 @@
     var link = appsPage.links.filter(function(entry){ return entry.id === id; })[0];
     var item = folder || link;
     if(!item || appsPage.publishing[id] && appsPage.publishing[id].step) return;
-    var existing = window.MiaAppsPage.publishedAs(appsPage.catalog, item.name, appsPage.me);
+    var target = window.MiaAppsPage.publishTarget(appsPage.catalog, item, teamId, appsPage.me), existing = target && target.app;
     var setStep = function(step){ appsPage.publishing[id] = {step: step}; renderAppsPage(); };
     var publishing;
     if(link){
@@ -9453,7 +10484,7 @@
           });
         },
         confirmBundle: function(files){
-          return appConfirm('Publish these ' + files.length + ' files to the company?\n\n' + files.join('\n'), 'Publish files', {fileList: true});
+          return appConfirm(window.MiaAppsPage.publishConfirmText(files, target), target && target.suggest ? 'Send the edit' : 'Publish files', {fileList: true});
         },
         buildBundle: function(appId, sha256){
           return appsBytes('/api/apps/local/bundle', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id: appId, name: folder.name, sha256: sha256})}).then(function(res){
@@ -9466,12 +10497,51 @@
     publishing.then(function(result){
       delete appsPage.publishing[id];
       if(result && result.cancelled) return renderAppsPage();
-      showBenchToast(appsPage.isAdmin ? '"' + item.name + '" is published.' : '"' + item.name + '" is waiting for an admin to approve it.');
+      showBenchToast(window.MiaAppsPage.publishedNotice(item.name, target, appsPage.isAdmin));
       return loadAppsCatalog(teamId);
     }).then(renderAppsPage).catch(function(error){
       appsPage.publishing[id] = {error: window.MiaAppsPage.errorMessage(error, 'That app could not be published.')};
       renderAppsPage();
     });
+  }
+  // Puts the live version's files in the Mia folder, where the person or a bot
+  // changes them. Publishing that folder sends the change back to this app.
+  function copyTeamApp(id){
+    var app = appsPage.catalog.filter(function(entry){ return entry.id === id; })[0], teamId = appsPage.teamId;
+    if(!app || !app.live || app.live.kind !== 'bundle' || appsPage.copying[id] && !appsPage.copying[id].error) return;
+    if(!window.MiaTeamFiles){ showBenchToast('Apps run in the Mia desktop app.'); return; }
+    var version = app.live;
+    appsPage.copying[id] = {};
+    renderAppsPage();
+    installTeamVersion(teamId, id, version, false, function(){}).then(function(identity){
+      return api('/api/apps/installed/copy?' + appsIdentityQuery(identity, version.sha256), {method: 'POST'});
+    }).then(function(res){
+      if(res.status !== 201 || !res.data.copy) throw new Error(res.data && res.data.message || 'That app could not be copied.');
+      delete appsPage.copying[id];
+      showBenchToast(window.MiaAppsPage.copiedNotice(app.name, res.data.copy.folder));
+      return api('/api/apps/local');
+    }).then(function(res){
+      if(res.status === 200 && Array.isArray(res.data.apps)) appsPage.local = res.data.apps;
+      renderAppsPage();
+    }).catch(function(error){
+      appsPage.copying[id] = {error: window.MiaAppsPage.openErrorMessage(error, app.publisher && app.publisher.name)};
+      renderAppsPage();
+    });
+  }
+  // Who sent each version of a company app and who decided it.
+  function loadAppHistory(teamId, id){
+    var shown = appsPage.history[id];
+    var entry = appsPage.history[id] = {loading: true, versions: shown && shown.versions};
+    return hubCall('GET', '/v1/teams/' + teamId + '/apps/' + id + '/versions').then(function(reply){
+      if(appsPage.history[id] === entry) appsPage.history[id] = {versions: window.MiaAppsPage.normalizeHistory(reply)};
+    }, function(error){
+      if(appsPage.history[id] === entry) appsPage.history[id] = {error: window.MiaAppsPage.historyError(error)};
+    }).then(renderAppsPage);
+  }
+  function toggleAppHistory(id){
+    if(appsPage.history[id]) delete appsPage.history[id];
+    else if(appsPage.teamId && appsPage.catalog.some(function(app){ return app.id === id; })) loadAppHistory(appsPage.teamId, id);
+    renderAppsPage();
   }
   function decideTeamApp(id, decision){
     var app = appsPage.catalog.filter(function(entry){ return entry.id === id; })[0], teamId = appsPage.teamId;
@@ -9519,6 +10589,8 @@
       'data-app-open-local': openLocalApp,
       'data-app-open-team': openTeamApp,
       'data-app-publish': publishLocalApp,
+      'data-app-copy': copyTeamApp,
+      'data-app-history': toggleAppHistory,
       'data-app-approve': function(id){ decideTeamApp(id, 'approve'); },
       'data-app-reject': function(id){ decideTeamApp(id, 'reject'); },
       'data-app-archive': archiveTeamApp,
@@ -9640,14 +10712,15 @@
     var key = tab.id + '|' + owner;
     if(key === browserFollowKey) return;
     if(activeConversationOwner() === owner){ browserFollowKey = key; return; }
-    var agent = bot
+    // In a company a bot's chat is your private chat with it there.
+    var agent = bot && hubWorkspace() ? null : bot
       ? (chatWs.allAgents || []).filter(function(a){ return String(a.id) === String(bot.id); })[0]
       : chatWs.gatewayAgent;
-    if(!agent) return;
+    if(!agent && !(bot && hubWorkspace())) return;
     browserFollowKey = key;
-    Promise.resolve(navigateToAgentChat(agent, false, function(){
+    Promise.resolve(agent ? navigateToAgentChat(agent, false, function(){
       return browserFollowKey === key && localBrowserState.open && document.body.classList.contains('browser-collab-mode');
-    })).then(function(){
+    }) : openTeamBotChat(bot)).then(function(){
       if(browserFollowKey === key && activeConversationOwner() === owner) localBrowserState.roomId = chatWs.activeRoomId;
     });
   }
@@ -9781,7 +10854,6 @@
   function restoreLocalBrowserAfterBoot(){
     if(localBrowserBootRestoreHandled) return;
     localBrowserBootRestoreHandled = true;
-    if(startUpdatedDesktopIntro()) return;
     if(shouldRestoreLocalBrowser()) openWebBrowserTool({restoring:true});
   }
 
@@ -9859,11 +10931,19 @@
     'new-artifact': LOCAL_BROWSER_SUGGEST_ARTIFACT,
     'new-tab': LOCAL_BROWSER_SUGGEST_GLOBE
   };
+  var LOCAL_BROWSER_SUGGEST_PLACE_ICONS = {
+    apps: LOCAL_BROWSER_SUGGEST_START_ICONS['new-app'],
+    artifacts: LOCAL_BROWSER_SUGGEST_ARTIFACT,
+    chats: LOCAL_BROWSER_SUGGEST_CHAT,
+    automations: LOCAL_BROWSER_SUGGEST_AUTOMATION
+  };
   function localBrowserSuggestRow(item, i, query){
     var icon, line;
-    if(item.kind === 'start' || item.kind === 'artifact'){
-      icon = '<span class="local-browser-suggest-icon">' + (item.kind === 'start' ? LOCAL_BROWSER_SUGGEST_START_ICONS[item.target.id] : LOCAL_BROWSER_SUGGEST_ARTIFACT) + '</span>';
-      var from = item.kind === 'artifact' ? item.target.from || item.target.type : '';
+    if(item.kind === 'start' || item.kind === 'artifact' || item.kind === 'app' || item.kind === 'place'){
+      icon = '<span class="local-browser-suggest-icon">' + (item.kind === 'start' ? LOCAL_BROWSER_SUGGEST_START_ICONS[item.target.id]
+        : item.kind === 'place' ? LOCAL_BROWSER_SUGGEST_PLACE_ICONS[item.target.id]
+        : item.kind === 'app' ? LOCAL_BROWSER_SUGGEST_START_ICONS['new-app'] : LOCAL_BROWSER_SUGGEST_ARTIFACT) + '</span>';
+      var from = item.kind === 'artifact' ? item.target.from || item.target.type : item.kind === 'app' ? item.target.sub : '';
       line = '<span class="local-browser-suggest-title">' + localBrowserSuggestMarkup(item.target.name, query) + '</span>' +
         (from ? '<span class="local-browser-suggest-sep"> – </span><span class="local-browser-suggest-hint">' + esc(from) + '</span>' : '');
     } else if(item.kind === 'person' || item.kind === 'chat' || item.kind === 'automation' || item.kind === 'step' || item.kind === 'message'){
@@ -10033,7 +11113,9 @@
       var id = String(record.id || agent.id || '');
       return {kind:'agent', id:id, name:String(record.name || agent.name || id || 'Bot'), sub:id === 'gateway' ? 'Agent' : 'Bot'};
     })).concat(otherTeamPeople.rows);
-    var rooms = hubWorkspace() ? (chatWs.rooms.dms || []) : (chatWs.nativeConversations || []).map(nativeConversationToRoom);
+    // Your chats with your bots are local in a company too; its channels and
+    // DMs come from the Hub on top.
+    var rooms = (chatWs.nativeConversations || []).map(nativeConversationToRoom).concat(hubWorkspace() ? (chatWs.rooms.dms || []) : []);
     // A bot's main chat is its People row; history keeps the rest, dated
     // so same-named conversations can be told apart.
     var mainRooms = {};
@@ -10051,7 +11133,34 @@
     var automations = automationsBoardRows().map(function(row){
       return {botId:row.botId, automationId:row.automationId, name:row.name, botName:row.botName, steps:row.steps || []};
     });
-    return {browser:browserRows, people:people, chats:chats, automations:automations, artifacts:artifactsPage.items, start:localBrowserStartItems(), current:localBrowserCurrentChat()};
+    return {browser:browserRows, people:people, chats:chats, automations:automations, artifacts:artifactsPage.items, apps:localBrowserApps(), places:LOCAL_BROWSER_PLACES,
+      start:localBrowserStartItems(), current:localBrowserCurrentChat()};
+  }
+  // Mia's own places, found by name from the bar.
+  var LOCAL_BROWSER_PLACES = [{id:'apps', name:'Apps'}, {id:'artifacts', name:'Artifacts'}, {id:'chats', name:'Chats'}, {id:'automations', name:'Automations'}];
+  // The apps you can open: yours, your saved addresses, and the company's live ones.
+  function localBrowserApps(){
+    return appsPage.local.map(function(app){ return {source:'local', id:app.id, name:String(app.name || 'App'), sub:'On this computer'}; })
+      .concat(appsPage.links.map(function(link){ return {source:'link', id:link.id, name:String(link.name || link.url || 'App'), sub:String(link.url || '').replace(/^https?:\/\//, '').replace(/\/$/, '')}; }))
+      .concat(appsPage.catalog.filter(function(app){ return app.live; }).map(function(app){ return {source:'team', id:app.id, name:app.name, sub:'Company app'}; }));
+  }
+  function openLocalBrowserApp(app){
+    if(app.source === 'link'){
+      var link = appsPage.links.filter(function(entry){ return entry.id === app.id; })[0];
+      if(link) openAppAddress(link.url);
+      return;
+    }
+    runToolsAction('apps');
+    if(app.source === 'team') openTeamApp(app.id);
+    else openLocalApp(app.id);
+  }
+  // Back to the chat you had open, from the browser or any page.
+  function showChatsFromBar(){
+    closeBrowserSidebarDrawer();
+    closeLocalBrowser();
+    closeAutomationsPage();
+    closeArtifactsPage();
+    closeAppsPage();
   }
   // The open chat's messages, newest first, for "In <chat>" results.
   function localBrowserCurrentChat(){
@@ -10116,6 +11225,15 @@
       if(input) input.blur();
       if(item.kind === 'start') runLocalBrowserStart(item.target.id);
       else openArtifact(item.target.id);
+      return;
+    }
+    if(item.kind === 'app' || item.kind === 'place'){
+      if(input) input.value = '';
+      closeLocalBrowserSuggest();
+      if(input) input.blur();
+      if(item.kind === 'app') openLocalBrowserApp(item.target);
+      else if(item.target.id === 'chats') showChatsFromBar();
+      else runToolsAction(item.target.id);
       return;
     }
     if(item.kind === 'message'){
@@ -10232,6 +11350,7 @@
       input.addEventListener('focus', function(){
         if(!chatSearchDirectory.loaded) loadChatSearchDirectory();
         if(!artifactsPage.open) loadArtifacts();
+        if(!appsPage.open && !appsPage.loading) loadApps();
         loadOtherTeamPeople();
         // History changes as you browse, so each visit to the bar reloads it.
         loadLocalBrowserHistory(true);
@@ -10680,6 +11799,82 @@
     return fields;
   }
 
+  // The automation's Model field is the composer's model picker: a copy of
+  // its markup (#ccModelSelect) wired by mountChatModelPicker. The hidden
+  // input keeps the "provider|model" value the save path already reads;
+  // empty means the automation runs on the bot's model.
+  function automationModelLabel(provider, model){
+    var entry = chatConnectedModelEntries().filter(function(item){
+      return item.provider === provider && item.model === model;
+    })[0];
+    if(!entry) return model;
+    var label = String(entry.variant || model);
+    if(entry.family && label.toLowerCase().indexOf(String(entry.family).toLowerCase()) !== 0) label = entry.family + ' ' + label;
+    return label.replace(/^GPT (\d)/, 'GPT-$1');
+  }
+
+  // A copy of the composer's picker markup, placed in slot.
+  function cloneModelPickerInto(slot, ariaLabel){
+    var source = el('#ccModelSelect');
+    if(!slot || !source) return null;
+    var root = source.cloneNode(true);
+    root.removeAttribute('id');
+    els('[id]', root).forEach(function(node){ node.removeAttribute('id'); });
+    root.classList.remove('is-fast');
+    root.classList.add('is-field');
+    var menu = root.querySelector('.cc-model-menu');
+    if(menu) menu.classList.remove('open');
+    var button = root.querySelector('.cc-model-btn');
+    if(button) button.setAttribute('aria-label', ariaLabel);
+    slot.appendChild(root);
+    return root;
+  }
+
+  // A team workflow step's model: the same picker, with "Owner's default"
+  // clearing it. The owner's Mia falls back to their default when the chosen
+  // model is not connected there, so a model this computer lacks still saves.
+  function mountWorkflowStepModelPicker(slot, initial, onSelect){
+    var root = cloneModelPickerInto(slot, 'Choose this step\'s model');
+    if(!root) return null;
+    return mountChatModelPicker(root, sharedInventoryModelPickerState(), {
+      initial: initial || null,
+      defaultChoice: {label: 'Owner\'s default', meta: ''},
+      emptyLabel: function(committed){
+        if(!committed) return 'Owner\'s default';
+        return automationModelLabel(committed.provider, committed.model);
+      },
+      onSelect: function(choice){ onSelect(choice || null); }
+    });
+  }
+
+  function mountAutomationModelPicker(slot, input, bot, automation, onChange){
+    if(!slot || (!input && !onChange)) return null;
+    var root = cloneModelPickerInto(slot, 'Choose the automation\'s model');
+    if(!root) return null;
+    var botProvider = String(bot && bot.modelProvider || '');
+    var botModel = String(bot && bot.model || '');
+    function botLabel(){
+      return 'Bot\'s model' + (botModel ? ' (' + automationModelLabel(botProvider, botModel) + ')' : '');
+    }
+    var own = automation && automation.model && automation.modelProvider
+      ? {provider: String(automation.modelProvider), model: String(automation.model)} : null;
+    return mountChatModelPicker(root, sharedInventoryModelPickerState(), {
+      initial: own,
+      defaultChoice: {label: 'Bot\'s model', meta: botModel ? automationModelLabel(botProvider, botModel) : ''},
+      // A saved model that is no longer connected still shows, marked, until
+      // another is picked; the save keeps it.
+      emptyLabel: function(committed){
+        if(!committed) return botLabel();
+        if(!chatModelPicker.loaded || chatModelPicker.loading) return automationModelLabel(committed.provider, committed.model);
+        return automationModelLabel(committed.provider, committed.model) + ' (not connected)';
+      },
+      onSelect: function(choice){
+        if(input) input.value = choice ? choice.provider + '|' + choice.model : '';
+        if(onChange) onChange(choice);
+      }
+    });
+  }
+
   function normalizedAutomationEditorPayload(bot, automationId, values){
     values = values || {};
     var name = String(values.name || '').trim();
@@ -10776,6 +11971,139 @@
     });
   }
 
+  // ---------- Bot copies ----------
+  // A bot's copies report through /api/bot-copies; the side panel shows each
+  // one with the bot's mote and its number (1, 2, 3), and opens by itself
+  // while a copy is working.
+  var botCopies = {key:'', list:[], known:{}, expanded:{}, timer:null, ticker:null};
+  function activeBotForCopies(){
+    if(chatWs.activeKind !== 'agent' || !chatWs.activeRoomId) return null;
+    var agent = (chatWs.allAgents || []).filter(function(a){ return a.roomId === chatWs.activeRoomId || a.nativeConversationId === chatWs.activeRoomId || a.name === chatWs.activeLabel; })[0];
+    var name = chatWs.activeLabel || (agent && agent.name) || '';
+    if(!name || isMiaOrchestrator(name, agent && agent.id)) return null;
+    return {id: agent && agent.id || '', name: name, color: normalizeAgentAvatarColor(agent && agent.avatarColor) || agentAvatarColorFor(name, agent && agent.id)};
+  }
+  function botCopiesKey(bot){ return bot ? bot.id + '|' + bot.name : ''; }
+  function activeBotHasWorkingCopies(){
+    var bot = activeBotForCopies();
+    if(!bot || botCopies.key !== botCopiesKey(bot)) return false;
+    return botCopies.list.some(function(copy){ return copy.state === 'working'; });
+  }
+  function copyElapsedText(copy){
+    var end = copy.state === 'working' ? Date.now() : (copy.finishedAt || copy.updatedAt || Date.now());
+    var secs = Math.max(0, Math.round((end - (copy.startedAt || end)) / 1000));
+    if(secs < 60) return secs + 's';
+    var mins = Math.floor(secs / 60);
+    if(mins < 60) return mins + 'm ' + (secs % 60) + 's';
+    return Math.floor(mins / 60) + 'h ' + (mins % 60) + 'm';
+  }
+  function copyStepText(copy){
+    if(copy.state === 'done') return 'Done';
+    if(copy.state === 'failed') return 'Stopped with an error';
+    if(copy.state === 'stopped') return 'Stopped';
+    if(!copy.step) return 'Starting';
+    return 'step ' + copy.step + (copy.totalSteps ? ' of ' + copy.totalSteps : '');
+  }
+  function detailsCopiesHtml(){
+    var bot = activeBotForCopies();
+    if(!bot || botCopies.key !== botCopiesKey(bot) || !botCopies.list.length) return '';
+    var working = botCopies.list.filter(function(copy){ return copy.state === 'working'; }).length;
+    var filter = moteColorFilterFor(bot.name, bot.color);
+    var rows = botCopies.list.map(function(copy){
+      var live = copy.state === 'working';
+      var pct = copy.state === 'done' ? 100 : (copy.totalSteps ? Math.min(100, Math.round(copy.step / copy.totalSteps * 100)) : 0);
+      var pill = live ? (copy.quiet ? 'Quiet' : 'Working') : copy.state === 'done' ? 'Done' : copy.state === 'failed' ? 'Error' : 'Stopped';
+      var open = !!botCopies.expanded[copy.id];
+      var steps = (copy.steps || []).map(function(step, i){
+        var cls = (copy.state === 'done' || i + 1 < copy.step) ? 'ok' : (i + 1 === copy.step && live ? 'now' : '');
+        return '<li' + (cls ? ' class="' + cls + '"' : '') + '>' + esc(step) + '</li>';
+      }).join('');
+      return '<div class="cip-copy is-' + esc(copy.state) + (open ? ' open' : '') + '" data-copy-id="' + esc(copy.id) + '" role="button" tabindex="0" aria-expanded="' + (open ? 'true' : 'false') + '" aria-label="Copy ' + esc(String(copy.number)) + ': ' + esc(copy.title) + '">' +
+        '<span class="cip-copy-av">' + (live ? '<span class="cip-copy-halo" aria-hidden="true"></span>' : '') +
+          '<img src="' + esc(moteSrcFor(bot.name, !live)) + '" alt="" draggable="false" style="filter:' + esc(filter) + '">' +
+          '<span class="cip-copy-num">' + esc(String(copy.number)) + '</span></span>' +
+        '<span class="cip-copy-body">' +
+          '<span class="cip-copy-title"><b>' + esc(copy.title) + '</b><span class="cip-copy-pill">' + pill + '</span></span>' +
+          '<span class="cip-copy-status">' + (live && !copy.quiet ? '<span class="chat-thinking-shimmer">' + esc(copy.status || copyStepText(copy)) + '</span>' : esc(copy.status || copyStepText(copy))) + '</span>' +
+          '<span class="cip-copy-bar"><i style="width:' + pct + '%"></i></span>' +
+          '<span class="cip-copy-meta"><span>' + esc(copyStepText(copy)) + '</span><span data-copy-elapsed="' + esc(copy.id) + '">' + esc(copyElapsedText(copy)) + '</span></span>' +
+          (open ? '<span class="cip-copy-drawer">' + (steps ? '<ol>' + steps + '</ol>' : '<span class="cip-copy-note">No step list yet.</span>') +
+            (live && !copy.stopRequested ? '<button type="button" class="cip-copy-stop" data-copy-stop="' + esc(copy.id) + '">Stop</button>' : '') +
+            (live && copy.stopRequested ? '<span class="cip-copy-note">Asked to stop.</span>' : '') + '</span>' : '') +
+        '</span></div>';
+    }).join('');
+    return '<section class="cip-section cip-copies" id="cipCopies"><div class="cip-routines-head"><span class="cip-routines-title">Bot copies</span>' +
+      (working ? '<span class="cip-copies-live"><span class="cip-copies-dot" aria-hidden="true"></span>' + working + ' working</span>' : '') +
+      '</div><div class="cip-copy-list">' + rows + '</div></section>';
+  }
+  function bindDetailsCopies(pane){
+    els('[data-copy-id]', pane).forEach(function(row){
+      var toggle = function(){
+        var id = row.getAttribute('data-copy-id');
+        botCopies.expanded[id] = !botCopies.expanded[id];
+        renderChatInfoPane();
+      };
+      row.addEventListener('click', function(event){ if(!event.target.closest('[data-copy-stop]')) toggle(); });
+      row.addEventListener('keydown', function(event){ if(event.target === row && (event.key === 'Enter' || event.key === ' ')){ event.preventDefault(); toggle(); } });
+    });
+    els('[data-copy-stop]', pane).forEach(function(button){
+      button.addEventListener('click', function(event){
+        event.stopPropagation();
+        button.disabled = true;
+        api('/api/bot-copies/' + encodeURIComponent(button.getAttribute('data-copy-stop')) + '/stop', {method:'POST'}).then(loadBotCopies, loadBotCopies);
+      });
+    });
+  }
+  function loadBotCopies(){
+    var bot = activeBotForCopies();
+    if(!bot){
+      botCopies.list = [];
+      botCopies.key = '';
+      return Promise.resolve([]);
+    }
+    var key = botCopiesKey(bot);
+    return api('/api/bot-copies?bot=' + encodeURIComponent(bot.id) + '&name=' + encodeURIComponent(bot.name)).then(function(res){
+      if(key !== botCopiesKey(activeBotForCopies())) return [];
+      var next = res.status === 200 && res.data && Array.isArray(res.data.copies) ? res.data.copies : [];
+      var changed = botCopies.key !== key || JSON.stringify(botCopies.list) !== JSON.stringify(next);
+      // A copy that starts working opens the panel, even if it was closed.
+      var started = next.some(function(copy){ return copy.state === 'working' && !botCopies.known[copy.id]; });
+      next.forEach(function(copy){ botCopies.known[copy.id] = true; });
+      botCopies.key = key;
+      botCopies.list = next;
+      var paneFree = chatInfo.mode !== 'plugins' && chatInfo.mode !== 'agents' && chatInfo.mode !== 'agent-edit' && chatInfo.mode !== 'automation-detail';
+      if(started && !chatInfo.open && paneFree && STYLED_SKIN && !isMobileChat() && isInfoPaneAvailable() && !document.body.classList.contains('browser-collab-mode')){
+        chatInfo.open = true;
+        chatInfo.mode = 'automations';
+        chatInfo.roomId = chatWs.activeRoomId;
+        renderChatInfoPane();
+        syncSidebarToolButtons();
+      } else if(changed && chatInfo.open && chatInfo.mode === 'automations' && !liveRefreshBlocked()){
+        renderChatInfoPane();
+      }
+      return next;
+    }).catch(function(){ return []; });
+  }
+  function scheduleBotCopies(){
+    if(botCopies.timer) clearTimeout(botCopies.timer);
+    var fast = botCopies.list.some(function(copy){ return copy.state === 'working'; });
+    botCopies.timer = setTimeout(function(){
+      (document.hidden ? Promise.resolve() : loadBotCopies()).then(scheduleBotCopies, scheduleBotCopies);
+    }, fast ? 3000 : 8000);
+  }
+  // Started by the first room that opens, not when the script loads.
+  function startBotCopiesWatch(){
+    if(botCopies.ticker) return;
+    botCopies.ticker = setInterval(function(){
+      botCopies.list.forEach(function(copy){
+        if(copy.state !== 'working') return;
+        var node = document.querySelector('[data-copy-elapsed="' + copy.id + '"]');
+        if(node) node.textContent = copyElapsedText(copy);
+      });
+    }, 1000);
+    scheduleBotCopies();
+  }
+
   function activeAutomationRunsForPanel(isMia, agent){
     var runs = chatWs.automationRuns || [];
     if(isMia) return runs;
@@ -10812,7 +12140,10 @@
       if(changed) renderChatSidebar();
       return [];
     };
-    return api('/api/automations/active').then(function(res){
+    // A company's screen also names the company, so it gets that company's
+    // automations of your bots and not your Solo ones.
+    var team = hubWorkspace() ? '&team=' + encodeURIComponent(activeWorkspaceKey) : '';
+    return api('/api/automations/active?workspace=' + encodeURIComponent(localChatWorkspaceKey()) + team).then(function(res){
       if(res.status !== 200 || !res.data || !Array.isArray(res.data.runs)) return clearStaleRuns();
       var next = res.data.runs;
       var checklists = Array.isArray(res.data.checklists) ? res.data.checklists : [];
@@ -10869,12 +12200,21 @@
       kind: 'native-dispatch'
     };
   }
+  // Runs this window has seen stopped or failed. Such a run never works
+  // again, but a progress row it posted while being stopped, or an active
+  // list asked for just before, can arrive after the stop. Neither may bring
+  // it back: Mia or the bot would look busy, and the browser would keep the
+  // pages it used lit, until that chat's next reply.
+  var endedNativeDispatches = {};
+  function endNativeDispatch(dispatchId){
+    if(dispatchId) endedNativeDispatches[dispatchId] = true;
+  }
 
   function setRoomNativeDispatches(roomId, dispatches){
     chatWs.tasks = (chatWs.tasks || []).filter(function(task){
       return task.kind !== 'native-dispatch' || task.roomId !== roomId;
     }).concat((dispatches || []).filter(function(dispatch){
-      return dispatch && (dispatch.status === 'pending' || dispatch.status === 'claimed');
+      return dispatch && (dispatch.status === 'pending' || dispatch.status === 'claimed') && !endedNativeDispatches[dispatch.id];
     }).map(nativeDispatchTask));
   }
 
@@ -10886,7 +12226,7 @@
     // A deleted progress row means the dispatch was stopped: it must retire
     // the task (falling through to removal below), never resurrect it.
     if((event.senderType === 'agent' || event.senderType === 'bot') && metadata.progress === true && metadata.status !== 'failed' && !event.deletedAt){
-      if(!existing){
+      if(!existing && !endedNativeDispatches[dispatchId]){
         chatWs.tasks.push(nativeDispatchTask({
           id: dispatchId,
           conversationId: event.conversationId,
@@ -10898,6 +12238,15 @@
       }
       return;
     }
+    // "Stopped when Mia closed" taken back: the person started that run again,
+    // under the same id, so its next status row shows it at work.
+    if(metadata.status === 'stopped' && event.deletedAt){
+      delete endedNativeDispatches[dispatchId];
+      return;
+    }
+    // A stop notice, a failure, or the stopped run's deleted status row ends
+    // it for good. A plain reply does not: a mid-run answer is one too.
+    if(metadata.status === 'stopped' || metadata.status === 'failed' || (metadata.progress === true && event.deletedAt)) endNativeDispatch(dispatchId);
     chatWs.tasks = (chatWs.tasks || []).filter(function(task){ return task.id !== dispatchId; });
     delete chatTaskStopPending[dispatchId];
   }
@@ -10915,7 +12264,19 @@
   // One composer controls the active room, so its Stop affordance targets
   // the newest active background turn in that room. The server remains the
   // authority and re-checks task ownership before cancelling anything.
+  // A company bot's run in this room that you asked for (or that runs on this
+  // computer): the Stop button ends it through the Hub, as Solo's does locally.
+  function hubRoomRun(roomId){
+    if(!inHubRoom() || !roomId) return null;
+    var me = hubChat.membership && hubChat.membership.clerk_user_id;
+    var job = Object.keys(hubChat.dispatches || {}).map(function(id){ return hubChat.dispatches[id]; }).filter(function(item){
+      return item.channel_id === roomId && (item.state === 'pending' || item.state === 'claimed') && !!me && (item.requester_id === me || item.executor_id === me);
+    }).sort(function(a, b){ return Number(b.created_at || 0) - Number(a.created_at || 0); })[0];
+    return job ? {id: job.id, roomId: roomId, hub: true, status: job.state} : null;
+  }
   function activeRoomTask(){
+    var hubRun = hubRoomRun(chatWs.activeRoomId);
+    if(hubRun) return hubRun;
     var tasks = tasksForRoom(chatWs.activeRoomId).slice().sort(function(a, b){
       return Number(b.startedAt || 0) - Number(a.startedAt || 0);
     });
@@ -10951,6 +12312,26 @@
   }
 
   function stopTaskFromComposer(taskId, reason, page){
+    var hubRun = hubRoomRun(chatWs.activeRoomId);
+    if(hubRun && hubRun.id === taskId){
+      if(chatTaskStopPending[taskId]) return Promise.resolve(false);
+      chatTaskStopPending[taskId] = true;
+      renderComposerTaskControl();
+      // A company bot you asked runs on this computer, so it stops here.
+      var stopping = hubChat.dispatches[taskId].market ? window.MiaHubChat.localCall('POST', '/stop', {replyId: taskId})
+        : hubCall('POST', hubPath() + '/channels/' + hubRun.roomId + '/bot-dispatches/' + taskId + '/cancel', {});
+      return stopping.then(function(){
+        delete chatTaskStopPending[taskId];
+        trackHubDispatch(Object.assign({}, hubChat.dispatches[taskId], {state: 'cancelled'}));
+        renderComposerTaskControl();
+        return true;
+      }).catch(function(error){
+        delete chatTaskStopPending[taskId];
+        renderComposerTaskControl();
+        showBenchToast(hubActionError(error, 'Couldn\'t stop this reply. Try again.'));
+        return false;
+      });
+    }
     var task = (chatWs.tasks || []).filter(function(candidate){ return candidate.id === taskId; })[0];
     if(!task || task.kind !== 'native-dispatch' || chatTaskStopPending[taskId]) return Promise.resolve(false);
     chatTaskStopPending[taskId] = true;
@@ -10961,6 +12342,8 @@
     }).then(function(res){
       if(res.status !== 200) throw new Error(res.data && (res.data.message || res.data.error) || 'Stop failed');
       var stoppedIds = (res.data && res.data.stoppedDispatchIds) || [taskId];
+      endNativeDispatch(taskId);
+      stoppedIds.forEach(endNativeDispatch);
       chatWs.tasks = (chatWs.tasks || []).filter(function(candidate){ return candidate.id !== taskId && stoppedIds.indexOf(candidate.id) === -1; });
       delete chatTaskStopPending[taskId];
       stopChatThinking(task.roomId);
@@ -11406,7 +12789,15 @@
   function displayBotBody(body){
     var visible = (!CHAT_SECURITY || !CHAT_SECURITY.sanitizeBotMessage)
       ? String(body || '') : CHAT_SECURITY.sanitizeBotMessage(body);
-    return isLegacyTaskFiller(visible) ? '' : visible;
+    return isLegacyTaskFiller(visible) ? '' : mediaLinesAsFileNames(visible);
+  }
+  // Hermes' "MEDIA:/full/path" attachment lines are for chat apps that send
+  // files. Here they read as the saved file's name.
+  function mediaLinesAsFileNames(text){
+    return String(text || '').replace(/^[ \t]*MEDIA:[ \t]*(\S+)[ \t]*$/gm, function(_line, file){
+      var name = file.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'file';
+      return 'Saved file: **' + name.replace(/[*_`\[\]]/g, '') + '**';
+    });
   }
 
   /* A department room's bot reply is signed "[AgentName] ..." so one room can
@@ -11449,7 +12840,49 @@
       end = matcher.lastIndex;
     }
     if(!match || !matcher.exec(raw)) return raw;
+    var blockCut = chatPreviewBlockCut(raw, end);
+    if(blockCut !== null) return blockCut + '\n\n…';
     return closeCutMarkdown(raw.slice(0, end).replace(/\s+$/, '')) + '…';
+  }
+  // A word cut inside a table or a code block would leave half a block that
+  // renders as raw pipes or swallows the "…". Cut such a block only between
+  // its lines instead: keep whole table rows (the header, separator and first
+  // row at least, so it still reads as a table) and close a code block. The
+  // "…" then goes on its own line. Returns null when the cut is in prose.
+  function chatPreviewBlockCut(raw, end){
+    var lines = raw.split('\n');
+    var cutLine = raw.slice(0, end).split('\n').length - 1;
+    var lineDone = /^[ \t]*(?:\n|$)/.test(raw.slice(end));
+    var fenceStart = -1;
+    for(var i = 0; i <= cutLine; i++){
+      var t = lines[i].trim();
+      if(fenceStart < 0){ if(/^```/.test(t)) fenceStart = i; }
+      else if(/^```\s*$/.test(t)) fenceStart = -1;
+    }
+    if(fenceStart >= 0){
+      var keepTo = lineDone ? cutLine : cutLine - 1;
+      if(keepTo <= fenceStart){
+        var before = lines.slice(0, fenceStart).join('\n').replace(/\s+$/, '');
+        if(before) return before;
+        keepTo = cutLine;
+      }
+      return lines.slice(0, keepTo + 1).join('\n').replace(/\s+$/, '') + '\n```';
+    }
+    var isRow = function(line){ return /^\s*\|/.test(line || ''); };
+    if(isRow(lines[cutLine])){
+      var start = cutLine;
+      while(start > 0 && isRow(lines[start - 1])) start--;
+      var stop = cutLine;
+      while(stop + 1 < lines.length && isRow(lines[stop + 1])) stop++;
+      if(stop > start){
+        var last = lineDone ? cutLine : cutLine - 1;
+        last = Math.min(stop, Math.max(last, start + 2));
+        return lines.slice(0, last + 1).join('\n').replace(/\s+$/, '');
+      }
+    }
+    // A cut right after a closing fence: "…" on that line would reopen it.
+    if(lineDone && /^```/.test(lines[cutLine].trim())) return lines.slice(0, cutLine + 1).join('\n').replace(/\s+$/, '');
+    return null;
   }
   // The preview cuts raw markdown at a word, so a span can be left open. Inline
   // spans never cross a line, so only the last line needs repair: drop a link
@@ -11493,7 +12926,9 @@
       : '';
     var previewHtml = isPreReasoning ? esc(preview) : mdLite(preview);
     var full = hasMore ? '<div class="chat-expandable-full' + fullClass + '" data-chat-expand-full' + fullAttr + ' hidden>' + mdLite(raw) + '</div>' : '';
-    return '<div class="chat-expandable-preview' + previewClass + '" data-chat-expand-preview' + previewAttr + compactPreviewAttr + truncatedAttr + '>' + previewHtml + '</div>' + toggle + full;
+    // The toggle follows both bodies, so "Show less" sits at the end of the
+    // expanded text, where "Show more" sat under the preview.
+    return '<div class="chat-expandable-preview' + previewClass + '" data-chat-expand-preview' + previewAttr + compactPreviewAttr + truncatedAttr + '>' + previewHtml + '</div>' + full + toggle;
   }
   function syncChatCompactPreviewVisibility(thread){
     if(!thread) return;
@@ -11631,7 +13066,12 @@
     chatContinued[eventId] = true;
     button.disabled = true;
     button.textContent = 'Continuing…';
-    Promise.resolve(sendActiveRoomMessage(chatContinueMessage(state.messages, eventId), threadRootId, null, roomId)).then(function(res){
+    var continueText = chatContinueMessage(state.messages, eventId);
+    // Shown as "You pressed Continue", not as words the person typed.
+    var continueSend = inHubRoom(roomId) || chatWs.activeKind === 'agent-setup'
+      ? sendActiveRoomMessage(continueText, threadRootId, null, roomId)
+      : sendNativeConversationEvent(continueText, threadRootId, null, roomId, {continueCard: true});
+    Promise.resolve(continueSend).then(function(res){
       // The chat may have redrawn while sending, so find the card again.
       var actions = el('[data-chat-continue-card="' + eventId + '"] .chat-approval-actions');
       if(res && (res.status === 200 || res.status === 201)){
@@ -11694,7 +13134,21 @@
       '<div class="chat-approval-title">Do you approve?</div>' +
       (request.line ? '<div class="chat-approval-line">' + esc(request.line) + '</div>' : '') +
       (request.summary ? '<pre class="chat-approval-action">' + esc(request.summary) + '</pre>' : '') +
-      '<div class="chat-approval-actions">' + askBeforeDoActionsHtml(request) + '</div></div>';
+      '<div class="chat-approval-actions">' + askBeforeDoActionsHtml(request) +
+      (askBeforeDoItems(request).length ? '<button type="button" class="chat-approval-button chat-approval-details" data-ask-before-do-details="' + esc(request.id) + '">Details</button>' : '') +
+      '</div></div>';
+  }
+  // Every file a delete names, when the line can show only some of them.
+  function askBeforeDoItems(request){
+    return request && Array.isArray(request.items) ? request.items.filter(function(item){ return typeof item === 'string' && item; }) : [];
+  }
+  function showAskBeforeDoDetails(id){
+    var found = null;
+    var messages = (chatWs.activeRoomId && chatRoomState(chatWs.activeRoomId).messages) || [];
+    messages.forEach(function(message){ if(message.askBeforeDo && message.askBeforeDo.id === id) found = message.askBeforeDo; });
+    var items = askBeforeDoItems(found);
+    if(!items.length) return;
+    appConfirm(items.length + (items.length === 1 ? ' file or folder' : ' files and folders') + ':\n\n' + items.join('\n'), 'Close', {fileList:true, infoOnly:true});
   }
 
   function openAskBeforeDoRequest(roomId){
@@ -11719,6 +13173,8 @@
   }
 
   document.addEventListener('click', function(event){
+    var details = event.target.closest && event.target.closest('[data-ask-before-do-details]');
+    if(details) return showAskBeforeDoDetails(details.getAttribute('data-ask-before-do-details'));
     var button = event.target.closest && event.target.closest('[data-ask-before-do]');
     if(!button) return;
     button.disabled = true;
@@ -11806,8 +13262,16 @@
   // Who a bot's message is from. A message saves the bot's name as it was when sent, so
   // its sender ID finds the bot as it is now. A bot that no longer exists keeps its saved
   // name. Mia's replies are left as they are: her name depends on the conversation.
+  // A company bot's current name and color come from the company's bot list;
+  // the per-channel list can still carry the name it was first added under.
+  function marketBotRecords(){
+    var bots = typeof hubChat !== 'undefined' && Array.isArray(hubChat.marketBots) ? hubChat.marketBots : [];
+    return bots.filter(function(bot){ return bot && bot.id && bot.name; }).map(function(bot){
+      return {id: String(bot.id), name: bot.name, avatarColor: normalizeAgentAvatarColor(bot.avatar_color)};
+    });
+  }
   function messageBotRecords(){
-    var lists = [chatWs.allAgents, typeof benchAgents !== 'undefined' ? benchAgents : null, chatWs.myBotRecords, typeof hubChat !== 'undefined' ? hubChat.companyBots : null];
+    var lists = [marketBotRecords(), chatWs.allAgents, typeof benchAgents !== 'undefined' ? benchAgents : null, chatWs.myBotRecords, typeof hubChat !== 'undefined' ? hubChat.companyBots : null];
     return lists.reduce(function(all, list){ return Array.isArray(list) ? all.concat(list) : all; }, []);
   }
   function messageBotIdentity(m){
@@ -11868,7 +13332,12 @@
         busy: !!cardState.busy,
         error: cardState.error || '',
         draft: cardState.draft || null,
-        timezone: automationCardTimezone()
+        timezone: automationCardTimezone(),
+        botId: automationRunCardBotId(),
+        runChecklist: automationRunCardChecklist(m.nativeEvent.id),
+        runOpen: !!(automationRunCards[m.nativeEvent.id] || {}).open,
+        now: Date.now(),
+        timeText: automationRunClock
       });
     }
     if(window.MiaInstructionProposalCard && m.nativeEvent){
@@ -11881,6 +13350,15 @@
         error: instructionState.error || ''
       });
     }
+    if(window.MiaBotFilesTidy && m.nativeEvent && m.nativeEvent.metadata && m.nativeEvent.metadata.tidyPlan){
+      var tidyState = tidyPlanCardStates[m.nativeEvent.id] || {};
+      html += window.MiaBotFilesTidy.planHtml(m, {
+        esc: esc,
+        latest: latestTidyPlanEventId() === m.nativeEvent.id,
+        busy: !!tidyState.busy,
+        error: tidyState.error || ''
+      });
+    }
     if(window.MiaAppCard && m.nativeEvent){
       var miaCardState = miaAppCardStates[m.nativeEvent.id] || {};
       html += window.MiaAppCard.html(m, {esc: esc, busy: !!miaCardState.busy, error: miaCardState.error || ''});
@@ -11891,8 +13369,118 @@
   // Unsaved edits, busy state and errors for bot automation cards, by event
   // id, so a thread re-render for a new message keeps what the user typed.
   var automationCardStates = {};
+
+  // The steps of the run each "run now" card in a chat started, by event id,
+  // with whether a finished one is unfolded. A card on screen is redrawn in
+  // place on each live tick until its run is over, so the composer keeps focus.
+  var automationRunCards = {};
+  function automationRunCardBotId(){
+    var conversation = activeConversationRecord();
+    return conversation && conversation.metadata && conversation.metadata.botId || '';
+  }
+  // A card drawn again with the thread shows what the last tick knew.
+  function automationRunCardChecklist(eventId){
+    var state = automationRunCards[eventId];
+    if(!state) return null;
+    state.html = '';
+    return state.checklist || null;
+  }
+  function automationRunClock(ms){
+    return new Date(ms).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+  }
+  function refreshAutomationRunCards(){
+    if(!window.MiaAutomationProposalCard) return;
+    els('#chatThread [data-automation-run-card]:not([data-run-final])').forEach(function(node){
+      var card = {
+        eventId: node.getAttribute('data-automation-run-card'), botId: node.getAttribute('data-run-bot'),
+        automationId: node.getAttribute('data-run-automation'), name: node.getAttribute('data-run-name'),
+        since: Number(node.getAttribute('data-run-since'))
+      };
+      if(!card.eventId || !card.botId || !card.automationId || !card.since) return;
+      api('/api/automations/run-steps?workspace=' + encodeURIComponent(localChatWorkspaceKey()) + '&bot=' + encodeURIComponent(card.botId) +
+        '&automation=' + encodeURIComponent(card.automationId) + '&since=' + card.since).then(function(res){
+        if(res.status !== 200 || !res.data || !node.isConnected) return;
+        var state = automationRunCards[card.eventId] = automationRunCards[card.eventId] || {};
+        state.checklist = res.data.checklist || null;
+        var html = window.MiaAutomationProposalCard.runCardHtml(card, state.checklist, esc, {now: Date.now(), timeText: automationRunClock, open: !!state.open});
+        if(html === state.html) return;
+        state.html = html;
+        node.outerHTML = html;
+      });
+    });
+  }
   var instructionCardStates = {};
   var miaAppCardStates = {};
+  var tidyPlanCardStates = {};
+
+  function reviewAutomationAppsWithMia(count){
+    if(hubWorkspace()){
+      Promise.resolve(openTeamMiaChat()).then(function(){
+        var roomId = chatWs.activeRoomId;
+        if(!roomId || chatWs.activeKind !== 'agent') return showBenchToast('Open your chat with Mia to review scheduled automations.');
+        sendNativeConversationEvent('Review connected-app access for my ' + count + ' paused scheduled '
+          + (count === 1 ? 'automation' : 'automations') + ' in this workspace and suggest which apps each needs. '
+          + 'I will choose and approve them.', null, null, roomId, {automationAppReview: true});
+      });
+      return;
+    }
+    var mia = chatWs.gatewayAgent || {id:'gateway', name:'Mia'};
+    clearChatBack();
+    chatRoster.open = null;
+    clearChatActive();
+    Promise.resolve(selectAgentRoom(mia)).then(function(){
+      var roomId = chatWs.activeRoomId;
+      if(!roomId || chatWs.activeKind !== 'agent') return showBenchToast('Open your chat with Mia to review scheduled automations.');
+      sendNativeConversationEvent('Review connected-app access for my ' + count + ' paused scheduled '
+        + (count === 1 ? 'automation' : 'automations') + ' and suggest which apps each needs. '
+        + 'I will choose and approve them.', null, null, roomId, {automationAppReview: true});
+    });
+  }
+
+  function latestTidyPlanEventId(){
+    var messages = chatRoomState(chatWs.activeRoomId).messages || [];
+    for(var i = messages.length - 1; i >= 0; i--){
+      var event = messages[i] && messages[i].nativeEvent;
+      if(event && event.metadata && event.metadata.tidyPlan) return event.id;
+    }
+    return '';
+  }
+
+  document.addEventListener('click', function(event){
+    var button = event.target.closest && event.target.closest('[data-tidy-plan-decision]');
+    if(!button) return;
+    var card = button.closest('[data-tidy-plan]');
+    var eventId = card && card.getAttribute('data-tidy-plan');
+    if(!eventId) return;
+    if(button.getAttribute('data-tidy-plan-decision') === 'list'){
+      sendActiveRoomMessage('Show me the full list.', null, null, chatWs.activeRoomId);
+      return;
+    }
+    var roomId = chatWs.activeRoomId;
+    var state = tidyPlanCardStates[eventId] = {busy: true};
+    renderChatThread();
+    api('/api/bot-files-tidy/plans/' + encodeURIComponent(eventId), {method:'POST', body:{}}).then(function(res){
+      if(res.status === 200 && res.data && res.data.event){
+        delete tidyPlanCardStates[eventId];
+        // A small move can finish, and its "done" arrive live, before this
+        // answer does; keep the newer status.
+        var shown = (chatRoomState(roomId).messages || []).filter(function(m){ return m.nativeEvent && m.nativeEvent.id === eventId; })[0];
+        var plan = shown && shown.nativeEvent.metadata && shown.nativeEvent.metadata.tidyPlan;
+        if(!plan || plan.status === 'pending') applyNativeEvent(res.data.event);
+      } else {
+        state.busy = false;
+        state.error = res.data && res.data.error === 'review_changed'
+          ? 'Your files changed since Mia looked. Ask her to look again.'
+          : res.data && res.data.error === 'plan_replaced' ? 'Mia updated this plan. Use the newest Go ahead button.'
+          : res.data && res.data.error === 'already_answered' ? 'This tidy-up was already answered.' : 'That didn\u2019t go through. Try again.';
+      }
+      if(chatWs.activeRoomId === roomId) renderChatThread();
+    }).catch(function(){
+      state.busy = false;
+      state.error = 'That didn\u2019t go through. Try again.';
+      if(chatWs.activeRoomId === roomId) renderChatThread();
+    });
+  });
 
   function canReviewInstructionProposal(message, proposal){
     if(!proposal || !message || !message.nativeEvent || !currentUser) return false;
@@ -11918,18 +13506,19 @@
     var proposal = message && message.nativeEvent.metadata && message.nativeEvent.metadata.automationProposal;
     if(!proposal) return;
     var cardState = automationCardStates[eventId] = automationCardStates[eventId] || {};
-    var fields = window.MiaAutomationProposalCard.readFields(card);
-    cardState.draft = fields;
+    var resume = proposal.action === 'resume';
+    var fields = resume ? null : window.MiaAutomationProposalCard.readFields(card);
+    if(!resume) cardState.draft = fields;
     cardState.busy = true;
     cardState.error = '';
     renderChatThread();
     api('/api/bots/' + encodeURIComponent(proposal.botId) + '/automation-proposals/' + encodeURIComponent(eventId), {
       method: 'POST',
-      body: decision === 'accept' ? {decision: 'accept', automation: fields} : {decision: 'dismiss'}
+      body: decision === 'accept' ? (resume ? {decision: 'accept'} : {decision: 'accept', automation: fields}) : {decision: 'dismiss'}
     }).then(function(res){
       cardState.busy = false;
       if(res.status !== 200 || !res.data.event){
-        cardState.error = res.status === 409 ? 'This card was already answered.' : ((res.data && res.data.message) || 'That didn’t save. Check the fields and try again.');
+        cardState.error = window.MiaAutomationProposalCard.saveErrorText(res.status, res.data);
         if(res.status === 409 && res.data.proposal){
           var answered = Object.assign({}, message.nativeEvent, {metadata: Object.assign({}, message.nativeEvent.metadata, {automationProposal: res.data.proposal})});
           delete automationCardStates[eventId];
@@ -11970,6 +13559,7 @@
       if(res.status === 200 && res.data && res.data.event){
         delete instructionCardStates[eventId];
         applyNativeEvent(res.data.event);
+        if(decision === 'accept') publishCompanyBotEdit(proposal.botId);
         return;
       }
       if(res.status === 409){
@@ -11984,12 +13574,13 @@
         }
         cardState = instructionCardStates[eventId] = {error: 'These instructions changed. Ask the bot for a fresh update.'};
       } else {
-        cardState.error = 'That didn’t save. Try again.';
+        cardState.error = (res.data && res.data.message) || 'That didn’t save. Try again.';
       }
       renderChatThread();
-    }).catch(function(){
+    }).catch(function(error){
       cardState.busy = false;
-      cardState.error = 'That didn’t save. Try again.';
+      cardState.error = error && error.message === 'unauthorized'
+        ? 'You’re signed out, so nothing was saved. Sign in and try again.' : 'That didn’t save. Try again.';
       renderChatThread();
     });
   }
@@ -12028,25 +13619,40 @@
     }
     thread.addEventListener('input', keepDraft);
     thread.addEventListener('change', keepDraft);
+    // A finished run card the person unfolded stays unfolded across re-renders.
+    thread.addEventListener('toggle', function(e){
+      var eventId = e.target.getAttribute && e.target.getAttribute('data-automation-run-card');
+      if(eventId) (automationRunCards[eventId] = automationRunCards[eventId] || {}).open = e.target.open;
+    }, true);
   })();
 
   // esc()+linkify for message bodies: URLs become real links, everything else
   // stays escaped exactly as before. Trailing punctuation (incl. the ")" in
   // "(https://…/)" asides) is left outside the link; a ")" is kept only when
   // the URL itself contains a "(" (wikipedia-style paths).
+  var BARE_URL_RE = /https?:\/\/[^\s<>"]+/g;
+  // A web address ends before trailing punctuation and markdown markers:
+  // in **https://example.com/** the closing ** is bold, not part of the link.
+  function trimUrlTail(url){
+    while(/[).,;:!?’”*_]$/.test(url)){
+      if(url.slice(-1) === ')' && url.indexOf('(') !== -1) break;
+      url = url.slice(0, -1);
+    }
+    return url;
+  }
+  function bareLinkHtml(url){
+    return '<a href="' + esc(url) + '" data-chat-web-link>' + esc(url) + '</a>';
+  }
   function linkifyEsc(text){
     var s = String(text == null ? '' : text);
-    var re = /https?:\/\/[^\s<>"]+/g;
+    var re = new RegExp(BARE_URL_RE.source, 'g');
     var out = '', last = 0, match;
     while((match = re.exec(s))){
-      var url = match[0];
-      while(/[).,;:!?’”]$/.test(url)){
-        if(url.slice(-1) === ')' && url.indexOf('(') !== -1) break;
-        url = url.slice(0, -1);
-      }
+      var url = trimUrlTail(match[0]);
       out += esc(s.slice(last, match.index));
-      out += '<a href="' + esc(url) + '" data-chat-web-link>' + esc(url) + '</a>';
+      out += bareLinkHtml(url);
       last = match.index + url.length;
+      re.lastIndex = last;
     }
     out += esc(s.slice(last));
     return out;
@@ -12111,20 +13717,34 @@
     return text.split(/(\*\*`[^`\n]+`\*\*|`[^`\n]+`)/g).map(function(seg){
       if(/^\*\*`[^`\n]+`\*\*$/.test(seg)) return '<strong><code>' + esc(seg.slice(3, -3)) + '</code></strong>';
       if(/^`[^`\n]+`$/.test(seg)) return '<code>' + esc(seg.slice(1, -1)) + '</code>';
+      // Bare web addresses become tokens before math, bold and italics, like
+      // [label](url) links above, so a ** or _ can never land inside a link's
+      // address and leave a tag open for every message after it.
+      var bare = [];
+      if(!insideLink) seg = seg.replace(BARE_URL_RE, function(match){
+        // An address ends where a [label](url) link right after it begins.
+        var token = match.indexOf('MIAOSLINKTOKEN');
+        var url = trimUrlTail(token === -1 ? match : match.slice(0, token));
+        bare.push(bareLinkHtml(url));
+        return 'MIAOSURLTOKEN' + (bare.length - 1) + 'END' + match.slice(url.length);
+      });
       var math = [];
       // $…$ follows the usual markdown rule so money stays money: no digit or
       // space after the opening $, no space before the closing $, and no
       // letter or digit right after it. \(…\) is always math.
-      seg = seg.replace(/\\\(([^\n]+?)\\\)|\$(?![\s\d])([^$\n]*[^$\s])\$(?![A-Za-z0-9])/g, function(_match, parenMath, dollarMath){
+      seg = seg.replace(/\\\(([^\n]+?)\\\)|\$(?![\s\d])([^$\n]*[^$\s])\$(?![A-Za-z0-9])/g, function(match, parenMath, dollarMath){
+        // A link between the markers stays a link, not math.
+        if(/MIAOS(?:LINK|URL)TOKEN\d+END/.test(match)) return match;
         var index = math.length;
         math.push(renderMathExpression(parenMath === undefined ? dollarMath : parenMath, false));
         return 'MIAOSMATHTOKEN' + index + 'END';
       });
-      var html = insideLink ? esc(seg) : linkifyEsc(seg);
+      var html = esc(seg);
       html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
       // word-boundary guards keep snake_case and URL underscores untouched
       html = html.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, '$1<em>$2</em>');
       html = html.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,;:!?]|$)/g, '$1<em>$2</em>');
+      html = html.replace(/MIAOSURLTOKEN(\d+)END/g, function(_token, index){ return bare[Number(index)] || ''; });
       return html.replace(/MIAOSMATHTOKEN(\d+)END/g, function(_token, index){ return math[Number(index)] || ''; });
     }).join('').replace(/MIAOSLINKTOKEN(\d+)END/g, function(_token, index){ return links[Number(index)] || ''; });
   }
@@ -12185,10 +13805,13 @@
       if(t === ''){ i++; continue; }
       if(/^```/.test(t)){
         var code = [];
+        // What Mia drew in AI mode is a page, not something to read as code.
+        var drawn = /^```canvas\b/i.test(t);
         i++;
         while(i < lines.length && !/^```\s*$/.test(lines[i].trim())){ code.push(lines[i]); i++; }
         if(i < lines.length) i++;
-        blocks.push('<pre class="chat-md-code"><code>' + esc(code.join('\n')) + '</code></pre>');
+        blocks.push(drawn ? '<p><em>Mia drew a view here. Open Flow mode and step back to see it.</em></p>'
+          : '<pre class="chat-md-code"><code>' + esc(code.join('\n')) + '</code></pre>');
         continue;
       }
       if(mathStartsAt(i)){
@@ -12264,8 +13887,8 @@
   }
 
   // Editing is deliberately narrower than deletion: only a human-authored
-  // prompt belonging to the signed-in user may be re-sent. The original
-  // event is not changed; the edit action creates a new root prompt.
+  // prompt belonging to the signed-in user may be re-sent. The edit action
+  // deletes the original and sends the edited text as a new root prompt.
   function chatMsgEditable(m){
     if(m.system || m.pending || m.sendFailed || !isHumanSender(m.sender)) return false;
     var senderEmail = parseSignedHumanBody(m.body).agent;
@@ -12355,6 +13978,12 @@
     return '<div class="chat-msg-run"><span class="chat-msg-run-mark">' + mark.svg + '</span><b>' + esc(provider) + '</b><span>· ' + esc(rest) + '</span></div>';
   }
 
+  // A company bot's "Working on it…" reply for a run this computer is
+  // following gives way to the live thinking row below the messages, so a
+  // bot at work shows once. Others in the channel still see the reply.
+  function shownByThinkingRow(state, m){
+    return !!(state.thinking && m.hubWorking && hubChat.dispatches && hubChat.dispatches[m.hubMessageId]);
+  }
   function moveLiveProgressBelow(messages, superseded){
     var live = messages.filter(function(m, index){
       if(!m.nativeProgress || m.nativeDiagnostic || superseded(m)) return false;
@@ -12399,7 +14028,7 @@
         return;
       }
       openWebBrowserTool();
-      localBrowserNavigate(result.url);
+      localBrowserOpenInNewTab(result.url);
     }).catch(function(error){
       showBenchToast(error && error.message || 'Attachment could not be opened.');
     });
@@ -12465,14 +14094,6 @@
   // only Delete applies (no thread-on-thread). opts.footerHtml: extra markup
   // (thread pill / thread box) appended inside the body column, below the
   // text — only ever passed for main-timeline rows.
-  document.addEventListener('click',function(event){
-    var button=event.target.closest('[data-hub-admission-action]');
-    if(!button || !hubWorkspace())return;
-    var roomId=chatWs.activeRoomId,workspace=activeWorkspaceKey;
-    window.MiaHubBots.decide({teamId:workspace.slice(4),channelId:roomId,
-      refresh:function(){if(activeWorkspaceKey===workspace && chatWs.activeRoomId===roomId)return hubBotsChanged(roomId);}},
-      button.getAttribute('data-bot-id'),Number(button.getAttribute('data-version')),button.getAttribute('data-hub-admission-action'),button);
-  });
   // The bots this room can @: a company channel's own bots, else Mia's bots.
   function roomMentionBots(){
     if(hubWorkspace()){
@@ -12487,39 +14108,48 @@
     if(!hubWorkspace()) return [];
     return (hubChat.members || []).filter(function(member){ return member && member.email; }).map(function(member){
       return {email: String(member.email), name: humanMentionName({email: member.email, displayName: member.display_name})};
-    }).filter(function(person){ return person.name && person.name !== 'You'; });
+    }).filter(function(person){ return person.name; });
   }
   // "@Name" shows who it is: a bot's Mote in its color, a person's picture
-  // or initials. Works on rendered text: only a mention at a word start
-  // outside a tag.
+  // or initials. A bot often tags a person by their email instead, so
+  // "@their email" shows the same chip under their name, just as when a
+  // person picks them from the @ menu. Works on rendered text: only a
+  // mention at a word start outside a tag, and never inside code.
   function withMentionChips(html){
+    var people = roomMentionPeople();
     var named = roomMentionBots().filter(function(bot){ return bot.name; }).map(function(bot){
       return {name: bot.name, face: agentAvatarHtml(bot.name, bot.id, 16, null, bot.color)};
-    }).concat(roomMentionPeople().map(function(person){
+    }).concat(people.filter(function(person){ return person.name !== 'You'; }).map(function(person){
       return {name: person.name, face: '<span class="chat-msg-mention-face">' + humanAvatarContent(person.email) + '</span>'};
+    })).concat(people.map(function(person){
+      return {name: person.email, label: person.name, face: '<span class="chat-msg-mention-face">' + humanAvatarContent(person.email) + '</span>'};
     })).sort(function(a, b){ return b.name.length - a.name.length; });
     if(!named.length) return html;
     // One pass over every name, longest first, so "@Admin Bot" never also
-    // matches a bot called "Admin" inside the icon it just became.
+    // matches a bot called "Admin" inside the icon it just became. A name
+    // followed by "@" or ".word" is the start of a longer address, not a mention.
     var names = named.map(function(item){ return esc(item.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); });
-    var pattern = new RegExp('(^|[\\s>(])@(' + names.join('|') + ')(?![\\w-])', 'gi');
-    return html.replace(pattern, function(_match, before, name){
-      var item = named.filter(function(entry){ return esc(entry.name).toLowerCase() === name.toLowerCase(); })[0];
-      return before + '<span class="chat-msg-mention">' + item.face + '@' + name + '</span>';
-    });
+    var pattern = new RegExp('(^|[\\s>(])@(' + names.join('|') + ')(?![\\w@-]|\\.\\w)', 'gi');
+    // Code stays exactly as written, so an @ inside backticks is left alone.
+    return html.split(/(<pre[\s\S]*?<\/pre>|<code>[\s\S]*?<\/code>)/).map(function(part, index){
+      if(index % 2) return part;
+      return part.replace(pattern, function(_match, before, name){
+        var item = named.filter(function(entry){ return esc(entry.name).toLowerCase() === name.toLowerCase(); })[0];
+        return before + '<span class="chat-msg-mention">' + item.face + '@' + (item.label ? esc(item.label) : name) + '</span>';
+      });
+    }).join('');
   }
   function chatMsgHtml(m, grouped, opts){
     opts = opts || {};
+    // A Continue button press: the words go to the bot, the person sees what they did.
+    if(m.continuePressed && !m.deleted) return '<div class="chat-msg-system"><p>' + esc(isHumanSender(m.sender) ? 'You pressed Continue' : 'Continue') + '</p></div>';
     if(m.system){
+      // A site's notification is a message from the site: its own icon with
+      // Mia's dot, never an emoji, and it can be replied to in a thread.
+      if(window.MiaSiteNotices && window.MiaSiteNotices.isNotice(m)) return window.MiaSiteNotices.noticeHtml(m, {inThread: !!opts.inThread, direct: isDirectChatRoom(), timeText: chatRelTime(m.ts), footerHtml: opts.footerHtml});
+      // A row from when bringing a bot was a request an admin answered.
       if(m.hubBotRequest && hubWorkspace()){
-        var request=m.hubBotRequest;
-        var roster=chatRoomState(chatWs.activeRoomId).hubBots;
-        if(Array.isArray(roster)){
-          var current=roster.find(function(bot){return bot.id===request.id;});
-          if(current && current.admission)request=current.admission;
-          else if(!current)return '<div class="chat-msg-system"><p>Bot sharing request removed.</p></div>';
-        }
-        return window.MiaHubBots.admissionHtml(request,displayNameForEmail(request.requester_email));
+        return '<div class="chat-msg-system"><p>' + esc(displayNameForEmail(m.hubBotRequest.requester_email)) + (m.hubBotRequest.status === 'accepted' ? ' added ' : ' asked to add ') + esc(m.hubBotRequest.name) + '.</p></div>';
       }
       if(m.hubWorkflowApproval && hubWorkspace() && window.MiaTeamWorkflowsUi){
         return '<div class="chat-msg-system twf-approval-row">' + window.MiaTeamWorkflowsUi.channelCardHtml(m.hubWorkflowApproval) + '</div>';
@@ -12586,6 +14216,9 @@
       tag = agentTagFor(name);
       text = stripLegacyBackgroundStatus(parsed.text);
     }
+    // The copy button copies the message as written (markdown, Drive links),
+    // before display-only rewrites below.
+    var copySourceText = text;
     var driveDisplay = isHuman ? googleDriveMessageDisplay(text) : {text:text, files:[]};
     text = driveDisplay.text;
     if(!text && !hasMedia && !driveDisplay.files.length) return '';
@@ -12605,23 +14238,29 @@
     var liveProgress = !isHuman && isLatestLiveProgressMessage(m);
     // Shared-channel text renders exactly like Solo: mdLite escapes all HTML
     // and only turns markdown into formatting, so teammates' text is safe.
+    var workingLine = liveProgress && m.nativeWorking && window.MiaActivity;
+    if(workingLine) setTimeout(tickChatWorkingLines, 0);
     var messageHtml = text ? (liveProgress
-      ? '<span class="chat-thinking-shimmer">' + esc(text) + '</span>'
+      ? '<span class="chat-thinking-shimmer"' + (workingLine ? ' data-working-line="' + esc(m.nativeDispatchId) + '" data-started-at="' + Number(m.ts || 0) + '"' : '') + '>' +
+        esc(workingLine ? chatWorkingLineText(m.nativeDispatchId, Number(m.ts || 0)) : text) + '</span>'
       : (isPreReasoning ? chatPreReasoningHtml(text, compactBrowserMessage) : (isLongMessage ? chatExpandableMessageHtml(text, false, compactBrowserMessage) : mdLite(text)))) : '';
     if(text && !liveProgress && !isPreReasoning) messageHtml = withMentionChips(messageHtml);
     var mediaHtml = '';
     if(m.askBeforeDo) messageHtml = askBeforeDoHtml(m.askBeforeDo);
     else if(!isHuman && !m.pending && (chatOutputLimitNotice(text) || chatPausedNotice(text))) messageHtml = chatContinueHtml(m.id, text);
+    // "Stopped by you" carries the stop button's own square (site-notices.js).
+    else if(!isHuman && !m.pending && window.MiaSiteNotices && window.MiaSiteNotices.stoppedText(text)) messageHtml = window.MiaSiteNotices.stoppedHtml(text);
     messageHtml += googleDriveMessageChips(driveDisplay.files);
     if(m.hubRunLabel) messageHtml += providerRunChipHtml(m.hubRunLabel);
     if(hasMedia) mediaHtml = '<div class="chat-msg-artifacts">' + attachments.map(chatArtifactCardHtml).join('') + '</div>';
-    var head = visuallyGrouped ? '' : '<div class="chat-msg-head"><span class="chat-msg-name">' + esc(name) + '</span>' +
-      (tag ? '<span class="chat-msg-tag">' + esc(tag) + '</span>' : '') +
-      '<span class="chat-msg-time"' + (m.pending || m.sendFailed || !m.ts ? '' : ' data-ts="' + Number(m.ts) + '"') + '>' + timeText + '</span></div>';
     // A background task's live activity line ("✓ research done, building
     // table") — muted so a thread of them reads as a progress feed, not a
     // stack of full agent messages.
     var isActivity = !isHuman && /^✓ /.test(text || '');
+    var copyHtml = chatMsgCopyButtonHtml(m, copySourceText, !!(liveProgress || isActivity || m.askBeforeDo));
+    var head = visuallyGrouped ? '' : '<div class="chat-msg-head"><span class="chat-msg-name">' + esc(name) + '</span>' +
+      (tag ? '<span class="chat-msg-tag">' + esc(tag) + '</span>' : '') +
+      '<span class="chat-msg-time"' + (m.pending || m.sendFailed || !m.ts ? '' : ' data-ts="' + Number(m.ts) + '"') + '>' + timeText + '</span>' + copyHtml + '</div>';
     var directRoom = isDirectChatRoom();
     var messageClass = liveProgress ? ' chat-msg-thinking' : (isPreReasoning ? ' chat-pre-reasoning' : (isLongMessage ? ' chat-expandable-message' : ''));
     var retryAttempted = !!chatRetryAttempts[m.id];
@@ -12631,9 +14270,37 @@
       ? '<div class="chat-msg-retry-row"><button type="button" class="chat-msg-retry" data-chat-retry data-retry-event-id="' + esc(m.id) + '"' +
           (retryAttempted ? ' disabled' : '') + '>' + (retryAttempted ? 'Retried' : 'Retry') + '</button></div>'
       : '';
+    // The add-reaction button rides on the bubble's border (see
+    // .chat-msg-react-add), so it follows the bubble's width; a message with
+    // no text bubble keeps it on the message body.
+    var hasBubble = !!(text || driveDisplay.files.length);
+    var reactAddHtml = canReactToMessage(m) ? '<button type="button" class="chat-msg-react-add" data-react-add title="Add a reaction" aria-label="Add a reaction"><svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><path d="M6.8 11.8c.8 1.3 1.9 2 3.2 2s2.4-.7 3.2-2"/><path d="M7.5 7.8v.4M12.5 7.8v.4"/></svg></button>' : '';
     return '<div class="chat-msg-row' + (visuallyGrouped ? ' grouped' : '') + (m.pending ? ' pending' : '') + (directRoom ? ' is-direct' : '') + (opts.inThread ? ' in-thread' : '') + (isOwnHuman ? ' is-you' : '') + '" data-event-id="' + esc(m.id) +
       '" data-can-thread="' + (showThreadAction ? '1' : '') + '" data-can-delete="' + (showDeleteAction ? '1' : '') + '" data-can-edit="' + (showEditAction ? '1' : '') + '">' + markCol +
-      '<div class="chat-msg-body">' + head + (text || driveDisplay.files.length ? '<div class="chat-msg-text' + (isActivity ? ' chat-msg-activity' : '') + messageClass + '">' + messageHtml + '</div>' : '') + mediaHtml + retryHtml + (m.hubAuthor ? '' : chatMsgExtras(m)) + (m.reactions ? window.MiaEmoji.reactionsHtml(m.reactions, reactionSelf(m), esc, canReactToMessage(m)) : '') + (opts.footerHtml || '') + (canReactToMessage(m) ? '<button type="button" class="chat-msg-react-add" data-react-add title="Add a reaction" aria-label="Add a reaction"><svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><path d="M6.8 11.8c.8 1.3 1.9 2 3.2 2s2.4-.7 3.2-2"/><path d="M7.5 7.8v.4M12.5 7.8v.4"/></svg></button>' : '') + '</div></div>';
+      '<div class="chat-msg-body">' + head + (visuallyGrouped ? copyHtml : '') + (hasBubble ? '<div class="chat-msg-text' + (isActivity ? ' chat-msg-activity' : '') + messageClass + '">' + messageHtml + reactAddHtml + '</div>' : '') + mediaHtml + retryHtml + (m.hubAuthor ? '' : chatMsgExtras(m)) + (m.reactions ? window.MiaEmoji.reactionsHtml(m.reactions, reactionSelf(m), esc, canReactToMessage(m)) : '') + (opts.footerHtml || '') + (hasBubble ? '' : reactAddHtml) + '</div></div>';
+  }
+
+  // One copy button per message, in its header (or floating at the top of a
+  // grouped follow-up that has no header). The source text is kept here by
+  // message id rather than in the DOM, so a click copies exactly what was
+  // written. Re-rendered rows refresh their entry; the oldest entries drop
+  // off so the map stays small.
+  var CHAT_COPY_TEXT_LIMIT = 2000;
+  var chatCopyTextById = new Map();
+  function chatMsgCopyButtonHtml(m, sourceText, isStatusRow){
+    var text = String(sourceText || '');
+    if(!m || m.system || m.deleted || isStatusRow || !m.id || !text.trim()) return '';
+    var id = String(m.id);
+    chatCopyTextById.delete(id);
+    chatCopyTextById.set(id, text);
+    while(chatCopyTextById.size > CHAT_COPY_TEXT_LIMIT) chatCopyTextById.delete(chatCopyTextById.keys().next().value);
+    return '<button type="button" class="chat-msg-copy" data-chat-copy="' + esc(id) + '" title="Copy message" aria-label="Copy message">' +
+      '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ROW_MENU_ICONS.copy + '</svg></button>';
+  }
+  function copyChatMessageText(messageId){
+    var text = chatCopyTextById.get(String(messageId || ''));
+    if(!text) return Promise.resolve(false);
+    return copySidebarText(text, 'Copied');
   }
 
   // Bot setup only creates the bot. A schedule the user asked for is handed
@@ -12761,54 +14428,7 @@
       showBenchToast('A bot can carry up to ' + limit + ' skills.');
     }
     picker.setAttribute('data-selected', JSON.stringify(chosen));
-    if(picker.id === 'styledAgentEditSkills') editState.skills = chosen;
-  });
-
-  var skillEditing = null;
-  function renderSkillsPane(){
-    var list = el('#settingsSkillsList');
-    if(!list) return;
-    el('#settingsSkillForm').hidden = !skillEditing;
-    el('#settingsSkillNew').hidden = !!skillEditing;
-    var skills = skillsLibrary ? skillsLibrary.skills : [];
-    list.innerHTML = skills.length ? skills.map(function(skill){
-      var bots = (skill.bots || []).map(function(bot){ return bot.name; }).join(', ');
-      return '<div class="styled-settings-row"><div><div class="styled-settings-row-label">' + esc(skill.name) + '</div>' +
-        '<div class="styled-settings-row-desc">' + esc(skill.description || 'No description') + (bots ? ' · Used by ' + esc(bots) : '') + '</div></div>' +
-        '<div class="skills-row-actions"><button class="styled-settings-pill-btn" data-skill-edit="' + esc(skill.id) + '">Edit</button><button class="styled-settings-pill-btn" data-skill-remove="' + esc(skill.id) + '">Remove</button></div></div>';
-    }).join('') : '<div class="styled-settings-row"><div class="styled-settings-row-desc">Skills teach a bot how to do a job. A skill you edit here changes for every bot that carries it.</div></div>';
-  }
-  function refreshSkillsPane(){ return loadSkillsLibrary().then(renderSkillsPane).catch(function(){ showBenchToast('Could not load your skills.'); }); }
-  function openSkillForm(skill){
-    skillEditing = skill;
-    el('#settingsSkillName').value = skill.name || '';
-    el('#settingsSkillDescription').value = skill.description || '';
-    el('#settingsSkillBody').value = skill.body || '';
-    el('#settingsSkillError').textContent = '';
-    renderSkillsPane();
-  }
-  var settingsSkillNew = el('#settingsSkillNew');
-  if(settingsSkillNew) settingsSkillNew.addEventListener('click', function(){ openSkillForm({}); });
-  var settingsSkillCancel = el('#settingsSkillCancel');
-  if(settingsSkillCancel) settingsSkillCancel.addEventListener('click', function(){ skillEditing = null; renderSkillsPane(); });
-  var settingsSkillSave = el('#settingsSkillSave');
-  if(settingsSkillSave) settingsSkillSave.addEventListener('click', function(){
-    var body = {name: el('#settingsSkillName').value, description: el('#settingsSkillDescription').value, body: el('#settingsSkillBody').value};
-    var path = skillEditing && skillEditing.id ? '/api/skills/' + encodeURIComponent(skillEditing.id) : '/api/skills';
-    api(path, {method: skillEditing && skillEditing.id ? 'PUT' : 'POST', body: body}).then(function(res){
-      if(res.status !== 200){ el('#settingsSkillError').textContent = (res.data && res.data.message) || 'Could not save this skill.'; return; }
-      skillEditing = null;
-      return refreshSkillsPane();
-    }).catch(function(){ el('#settingsSkillError').textContent = 'Could not save this skill.'; });
-  });
-  var settingsSkillsList = el('#settingsSkillsList');
-  if(settingsSkillsList) settingsSkillsList.addEventListener('click', function(e){
-    var edit = e.target.getAttribute('data-skill-edit'), remove = e.target.getAttribute('data-skill-remove');
-    if(edit) api('/api/skills/' + encodeURIComponent(edit)).then(function(res){ if(res.status === 200) openSkillForm(res.data.skill); });
-    if(remove) api('/api/skills/' + encodeURIComponent(remove), {method:'DELETE'}).then(function(res){
-      if(res.status === 409) showBenchToast('Take this skill off ' + (res.data.bots || []).map(function(bot){ return bot.name; }).join(', ') + ' first.');
-      return refreshSkillsPane();
-    });
+    if(picker.id === 'styledAgentEditSkills'){ editState.skills = chosen; renderEditSkillFolders(); }
   });
 
   function agentSetupProposalText(draft){
@@ -12840,7 +14460,8 @@
     return '<div class="chat-msg-row is-direct agent-setup-review-row"><span class="chat-msg-mark agent' + (view.markClass ? ' ' + view.markClass : '') + '">' + (view.avatarHtml || agentSetupAvatarHtml(28)) + '</span>' +
       '<div class="chat-msg-body"><div class="chat-msg-head"><span class="chat-msg-name">' + esc(view.name || draft.name || 'New Bot') + '</span><span class="chat-msg-tag">' + esc(view.tag || 'Bot') + '</span><span class="chat-msg-time">just now</span></div>' +
       '<div class="agent-setup-card">' +
-        '<div class="agent-setup-card-intro">' + esc(view.intro || 'Here’s what I inferred. Edit anything before activating me.') + '</div>' +
+        '<div class="agent-setup-card-head"><div class="agent-setup-card-intro">' + esc(view.intro || 'Here’s what I inferred. Edit anything before activating me.') + '</div>' +
+          '<div class="agent-setup-colors" role="group" aria-label="Bot color">' + agentColorSwatchesHtml(flow.avatarColor, 'agentSetupColorInput', 'agent-setup-color', true) + '</div></div>' +
         '<label class="agent-setup-field"><span>Name</span><input id="agentSetupName" type="text" maxlength="40" value="' + esc(draft.name || '') + '"></label>' +
         '<label class="agent-setup-field"><span>Instructions</span><textarea id="agentSetupInstructions" rows="10" maxlength="' + MAX_BOT_BRIEF_CHARS + '">' + esc(agentSetupDraftInstructions(draft)) + '</textarea></label>' +
         '<div class="agent-setup-field"><span>Skills</span>' + skillPickerHtml('agentSetupSkills', draft.skills) + '</div>' +
@@ -12857,6 +14478,11 @@
   function captureAgentSetupDraft(flow){
     flow = flow || agentSetup;
     if(!flow.draft) return;
+    // A draft Flow draws has its fields there, not on a card of the app.
+    if(flow.drawnByFlow){
+      if(flow.draft.instructions == null) flow.draft.instructions = agentSetupDraftInstructions(flow.draft);
+      return;
+    }
     var name = el('#agentSetupName'), instructions = el('#agentSetupInstructions');
     var automationWanted = el('#agentSetupAutomationWanted');
     flow.draft.name = name ? name.value.trim() : flow.draft.name;
@@ -12865,11 +14491,45 @@
     if(automationWanted) flow.draft.automationWanted = !!automationWanted.checked;
   }
 
+  // The color picked on the setup card is the one the bot is created with.
+  // The New Bot chat shows it at once on the bot's icon, in place, so the
+  // card (and an open color panel) is not rebuilt under the person.
+  function setAgentSetupColor(flow, color, thread){
+    color = normalizeAgentAvatarColor(color);
+    if(!color || flow.creation || flow.phase === 'activating') return;
+    flow.avatarColor = color;
+    if(flow !== agentSetup) return;
+    var name = agentSetupIdentity(flow).name;
+    thread.querySelectorAll('.chat-msg-mark.agent .mote-avatar-img').forEach(function(img){ img.style.filter = moteColorFilterFor(name, color); });
+    renderChatSidebar();
+    renderChatHeaderBar();
+  }
+
   function wireAgentSetupReview(thread, flow, actions){
     flow = flow || agentSetup;
     actions = actions || {activate: activateAgentSetup, later: cancelAgentSetupFlow};
     if(flow.creation || flow.phase === 'activating'){
-      thread.querySelectorAll('.agent-setup-card input, .agent-setup-card textarea, .agent-setup-card select').forEach(function(field){ field.disabled = true; });
+      thread.querySelectorAll('.agent-setup-card input, .agent-setup-card textarea, .agent-setup-card select, .agent-setup-colors button').forEach(function(field){ field.disabled = true; });
+    }
+    var colors = el('.agent-setup-colors', thread);
+    if(colors){
+      colors.addEventListener('click', function(e){
+        var button = e.target.closest('[data-agent-color]');
+        if(!button || button.disabled) return;
+        els('[data-agent-color]', colors).forEach(function(other){
+          other.classList.toggle('selected', other === button);
+          other.setAttribute('aria-pressed', other === button ? 'true' : 'false');
+        });
+        var custom = el('.agent-setup-color-custom', colors);
+        if(custom) custom.classList.remove('selected');
+        setAgentSetupColor(flow, button.getAttribute('data-agent-color'), thread);
+      });
+      // `input`, not `change`: a Mac color panel sends `change` only when it closes.
+      colors.addEventListener('input', function(e){
+        if(e.target.type !== 'color') return;
+        markCustomAgentColor(e.target);
+        setAgentSetupColor(flow, e.target.value, thread);
+      });
     }
     // Edits are kept as they are typed, so leaving the chat does not lose them.
     thread.querySelectorAll('.agent-setup-card input, .agent-setup-card textarea').forEach(function(field){
@@ -13111,31 +14771,53 @@
     });
   }
 
+  // The one way to get a bot's main chat in the view on screen, used by bot
+  // setup and by opening a bot from My Bots in a company. In Solo,
+  // POST /api/bots already provisions it on the server. In a company it is
+  // your private chat with the bot, stored in Solo and tagged with the
+  // company (the server-provisioned chat sits outside the company's view).
+  // Refresh before creating anything so the client never races that hook
+  // and creates a duplicate room for the same bot.
   function createNativeAgentConversation(agent, requestOptions){
-    // POST /api/bots provisions this native conversation on the server.
-    // Refresh before creating anything so the client never races that hook
-    // and creates a duplicate room for the same bot.
-    return loadNativeConversations(requestOptions).then(function(conversations){
+    // Only the abort signal is passed on: api() writes headers into the
+    // options it is given, and one request's workspace must not leak into
+    // the next.
+    var signal = requestOptions && requestOptions.signal;
+    function options(extra){ return Object.assign(signal ? {signal:signal} : {}, extra || {}); }
+    var workspace = activeWorkspaceKey, team = hubWorkspace();
+    return loadNativeConversations(options()).then(function(conversations){
       var existing = (conversations || []).filter(function(conversation){
         var metadata = conversation.metadata || {};
-        return conversation.type === 'bot' && metadata.botId === agent.id && nativeConversationInView(conversation);
+        return conversation.type === 'bot' && metadata.botId === agent.id && metadata.conversationMode !== 'fresh' && nativeConversationInView(conversation);
       })[0];
       if(existing) return existing;
-      return api('/api/conversations', Object.assign({}, requestOptions || {}, {method:'POST', body:{
-        type: 'bot',
-        name: agent.name,
-        metadata: {
-          botId: agent.id,
-          departments: Array.isArray(agent.departments) ? agent.departments : [],
-          source: 'bot-setup'
-        }
-      }})).then(function(res){
+      var metadata = {botId: agent.id, departments: Array.isArray(agent.departments) ? agent.departments : [], source: 'bot-setup'};
+      var made;
+      if(!team){
+        made = api('/api/conversations', options({method:'POST', body:{type:'bot', name:agent.name, metadata:metadata}}));
+      } else {
+        // The server lets a bot answer a chat outside its own workspace only
+        // when the chat says it is a team bot chat.
+        metadata.teamWorkspace = workspace;
+        metadata.source = 'team-bot-chat';
+        made = window.MiaHubChat.sessionToken().then(function(token){
+          return api('/api/conversations?workspace=solo', options({method:'POST', headers:{'x-hub-token':token}, body:{type:'bot', name:agent.name, metadata:metadata}}));
+        });
+      }
+      return made.then(function(res){
         if((res.status !== 201 && res.status !== 200) || !res.data || !res.data.conversation){
           throw new Error(res.data && (res.data.message || res.data.error) || 'native bot conversation could not be created');
         }
         return res.data.conversation;
       });
     });
+  }
+
+  // A new bot's chat opens only when it belongs to the view on screen (a
+  // company shows only chats tagged with it); otherwise loadChatRoom would
+  // quietly do nothing.
+  function createdBotChatOpens(conversation){
+    return !!conversation && nativeConversationInView(conversation) && !inHubRoom(conversation.id);
   }
 
   // Checks a reviewed draft and builds the POST /api/bots body. Shared by the
@@ -13207,8 +14889,8 @@
     });
     createdBotRecords.push(created);
     syncChatBotRecords(createdBotRecords);
-    if(hubWorkspace())chatWs.myBotRecords=(chatWs.myBotRecords||[]).concat(created);
-    chatWs.nativeConversations.push(conversation);
+    // "Open bot chat" after a failed open adopts the same chat again.
+    if(!(chatWs.nativeConversations || []).some(function(item){ return item.id === conversation.id; })) chatWs.nativeConversations.push(conversation);
     applyNativeConversationList(chatWs.nativeConversations);
     renderChatSidebar();
     renderChatHeaderBar();
@@ -13244,11 +14926,19 @@
       agentSetup.teamTarget = null;
       clearAgentSetupRequest(false);
       agentSetup.created = created;
-      agentSetup.liveRoomId = conversation.id;
-      agentSetup.phase = 'idle';
       adoptCreatedBot(created, conversation);
       if(onCreated) try { onCreated({botId:String(created.id), name:String(created.name || '')}); } catch(_){}
-      if(teamTarget) return addCreatedBotToTeam(created, conversation, teamTarget);
+      if(teamTarget){
+        agentSetup.liveRoomId = conversation.id;
+        agentSetup.phase = 'idle';
+        return addCreatedBotToTeam(created, conversation, teamTarget);
+      }
+      // The bot exists but its chat cannot open here (say, another workspace
+      // was opened meanwhile): show the card's "Open bot chat" recovery
+      // rather than a button stuck on Activating.
+      if(!createdBotChatOpens(conversation)) return finishAgentSetupFailure(attempt, 'activating', false);
+      agentSetup.liveRoomId = conversation.id;
+      agentSetup.phase = 'idle';
       if(!agentSetupAutomationRequest(draft)) chatRoomState(conversation.id).localWelcome = buildAgentSetupWelcomeMessage(conversation.id, created, draft);
       loadChatRoom(conversation.id, 'agent', created.name);
       handOffAgentSetupAutomation(conversation.id, draft);
@@ -13270,7 +14960,32 @@
   function applyChatActivity(conversationId, activity){
     if(!conversationId || !window.MiaActivity) return;
     chatActivityByRoom[conversationId] = window.MiaActivity.reduceActivity(chatActivityByRoom[conversationId], activity);
-    if(conversationId === chatWs.activeRoomId) renderChatActivityPanel();
+    if(conversationId === chatWs.activeRoomId){
+      renderChatActivityPanel();
+      tickChatWorkingLines();
+    }
+  }
+
+  // The "working" row in the thread shows the same live signal to everyone:
+  // the current activity, the step number and the time so far.
+  var chatWorkingLineTimer = null;
+
+  function chatWorkingLineText(dispatchId, startedAt){
+    var state = chatWs.activeRoomId ? chatActivityByRoom[chatWs.activeRoomId] : null;
+    return window.MiaActivity.workingLine(state && state.dispatchId === dispatchId ? state : null, startedAt, Date.now());
+  }
+
+  function tickChatWorkingLines(){
+    var nodes = document.querySelectorAll('[data-working-line]');
+    if(!nodes.length){
+      if(chatWorkingLineTimer){ clearInterval(chatWorkingLineTimer); chatWorkingLineTimer = null; }
+      return;
+    }
+    for(var i = 0; i < nodes.length; i++){
+      var text = chatWorkingLineText(nodes[i].getAttribute('data-working-line'), Number(nodes[i].getAttribute('data-started-at') || 0));
+      if(nodes[i].textContent !== text) nodes[i].textContent = text;
+    }
+    if(!chatWorkingLineTimer) chatWorkingLineTimer = setInterval(tickChatWorkingLines, 1000);
   }
 
   function renderChatActivityPanel(){
@@ -13387,7 +15102,10 @@
     // capability answered.
     // Thread replies (m.threadRoot set) never appear in this main pass —
     // they render nested under their root instead, via chatThreadFooterHtml.
-    var mainMessages = moveLiveProgressBelow(state.messages.filter(function(m){ return !m.threadRoot && (m.system || isHumanSender(m.sender) || displayBotBody(m.body) || chatMessageHasAttachments(m)); }), isSupersededNativeProgressMessage);
+    var mainMessages = moveLiveProgressBelow(state.messages.filter(function(m){ return !m.threadRoot && !shownByThinkingRow(state, m) && (m.system || isHumanSender(m.sender) || displayBotBody(m.body) || chatMessageHasAttachments(m)); }), isSupersededNativeProgressMessage);
+    mainMessages = MiaChatSteps.groupSteps(mainMessages);
+    // A site's notifications in a row fold into one line (site-notices.js).
+    if(window.MiaSiteNotices) mainMessages = window.MiaSiteNotices.groupNotices(mainMessages);
     var dateDivider = '';
     if(mainMessages.length){
       var dividerDate = new Date(mainMessages[0].ts || Date.now());
@@ -13398,14 +15116,29 @@
     }
     var prevHumanKey = null;
     var html = mainMessages.map(function(m){
+      if(m.steps) return chatStepsHtml(m);
+      if(m.siteNotices){
+        prevHumanKey = null;
+        return window.MiaSiteNotices.groupHtml(m, {direct: isDirectChatRoom(), footerFor: function(item){ return chatThreadFooterHtml(state, item.id); }});
+      }
       var isHuman = !m.system && isHumanSender(m.sender);
       var key = isHuman ? chatHumanSenderKey(m) : null;
       var grouped = key !== null && key === prevHumanKey;
       prevHumanKey = key;
-      var footerHtml = m.system ? '' : chatThreadFooterHtml(state, m.id);
+      var footerHtml = m.system && !(window.MiaSiteNotices && window.MiaSiteNotices.isNotice(m)) ? '' : chatThreadFooterHtml(state, m.id);
+      if(m.botMcpSuggestion && !m.deleted && window.MiaBotMcpSuggestion
+          && window.MiaBotMcpSuggestion.requestText(m.botMcpSuggestion.app)){
+        footerHtml = '<div class="chat-msg-retry-row"><button type="button" class="chat-msg-retry" data-bot-mcp-suggestion="' + esc(m.id) + '">Ask Mia to review this app</button></div>' + footerHtml;
+      }
       footerHtml = miaOnboardingChoicesHtml(m, state) + footerHtml;
       return chatMsgHtml(m, grouped, {footerHtml: footerHtml});
     }).join('');
+    // "<bot> is ready" belongs where the bot was made: once a newer message
+    // lands it is part of the past, so it stops following the chat's end.
+    if(botDraftFlow && botDraftFlow.phase === 'created' && mainMessages.some(function(m){ return (m.ts || 0) > (botDraftFlow.createdAtMs || 0); })){
+      state.botDraft = null;
+      botDraftFlow = null;
+    }
     html += miaBotDraftHtml(botDraftFlow, thread);
     if(state.thinking){
       // Who's replying, not what room this is: state.thinkingAgentName (set
@@ -13436,12 +15169,39 @@
         else sendActiveRoomMessage(label);
       });
     });
+    els('[data-bot-mcp-suggestion]', thread).forEach(function(button){
+      button.addEventListener('click', function(){
+        var message = state.messages.find(function(item){ return item.id === button.getAttribute('data-bot-mcp-suggestion'); });
+        var app = message && message.botMcpSuggestion && message.botMcpSuggestion.app;
+        var text = window.MiaBotMcpSuggestion && window.MiaBotMcpSuggestion.requestText(app);
+        if(!text) return;
+        button.disabled = true;
+        sendActiveRoomMessage(text, null, null, roomId);
+      });
+    });
     wireNewsOnboarding(thread);
     wireMiaBotDraft(thread, roomId, botDraftFlow);
     wireChatExpandableMessages(thread);
+    wireChatSteps(thread);
     wireChatArtifactPreviews(thread);
     wireChatHistoryControl(thread, roomId);
     syncChatThreadPanel();
+  }
+
+  // A run's thinking and tool calls, folded into one line (see chat-steps.js).
+  // The chat is redrawn on every event, so which runs the user opened is kept here.
+  var chatStepsOpen = {};
+  function chatStepsHtml(group){
+    var live = (chatWs.tasks || []).some(function(task){ return task.id === group.dispatchId && task.kind === 'native-dispatch'; });
+    return MiaChatSteps.html(group, {esc: esc, live: live, open: chatStepsOpen[group.dispatchId] === true});
+  }
+  function wireChatSteps(root){
+    els('[data-chat-steps]', root).forEach(function(details){
+      details.addEventListener('toggle', function(){
+        var id = details.getAttribute('data-chat-steps');
+        if(details.open) chatStepsOpen[id] = true; else delete chatStepsOpen[id];
+      });
+    });
   }
 
   // Slack-style thread pill ("↳ N replies · last …") under a root message's
@@ -13454,21 +15214,95 @@
     var threadEvents = (state.messages || []).filter(function(rm){ return rm.threadRoot === rootId; });
     var replies = threadEvents.filter(function(rm){ return rm.system || isHumanSender(rm.sender) || displayBotBody(rm.body) || chatMessageHasAttachments(rm); });
     if(!replies.length && !(root && root.taskRoot) && !threadEvents.length) return '';
+    var pillAttrs = ' data-thread-toggle data-root-id="' + esc(rootId) + '" role="button" tabindex="0"';
     if(!replies.length){
-      return '<div class="chat-thread-pill" data-thread-toggle data-root-id="' + esc(rootId) + '">&#8618; Open thread</div>';
+      return '<div class="chat-thread-pill is-empty"' + pillAttrs + '>&#8618; Open thread</div>';
     }
     var last = replies[replies.length - 1];
-    return '<div class="chat-thread-pill" data-thread-toggle data-root-id="' + esc(rootId) + '">&#8618; ' +
-      replies.length + (replies.length === 1 ? ' reply' : ' replies') +
+    var unread = state.openThreadRoot !== rootId && chatThreadHasUnread(rootId, replies);
+    var countText = replies.length + (replies.length === 1 ? ' reply' : ' replies');
+    return '<div class="chat-thread-pill' + (unread ? ' is-unread' : '') + '"' + pillAttrs +
+      ' aria-label="' + esc(countText + (unread ? ', new replies' : '') + ', open thread') + '">&#8618; ' +
+      (unread ? '<strong>' + countText + '</strong>' : countText) +
       ' &middot; last ' + esc(chatRelTime(last.ts)) + '</div>';
+  }
+
+  // When this user last looked at each thread, keyed by root message id and
+  // kept per account and workspace like the sidebar's unread marks. A thread
+  // is unread when someone else replied after that time; your own replies
+  // never make a thread unread. Only the most recent threads are kept.
+  var CHAT_THREAD_READS_LIMIT = 500;
+  var chatThreadReads = null, chatThreadReadsKey = '';
+  function chatThreadReadsStorageKey(){
+    return 'miaChatThreadReads:' + String(currentUser || 'preview').toLowerCase() + ':' + activeWorkspaceKey;
+  }
+  function loadChatThreadReads(){
+    var key = chatThreadReadsStorageKey();
+    if(chatThreadReads && chatThreadReadsKey === key) return chatThreadReads;
+    chatThreadReadsKey = key;
+    try {
+      var raw = localStorage.getItem(key);
+      var parsed = raw ? JSON.parse(raw) : {};
+      chatThreadReads = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch(err){ chatThreadReads = {}; }
+    return chatThreadReads;
+  }
+  function saveChatThreadReads(){
+    var reads = loadChatThreadReads();
+    var ids = Object.keys(reads);
+    if(ids.length > CHAT_THREAD_READS_LIMIT){
+      ids.sort(function(a, b){ return (Number(reads[a]) || 0) - (Number(reads[b]) || 0); });
+      ids.slice(0, ids.length - CHAT_THREAD_READS_LIMIT).forEach(function(id){ delete reads[id]; });
+    }
+    try { localStorage.setItem(chatThreadReadsKey, JSON.stringify(reads)); } catch(err) {}
+  }
+  // Moves a thread's "last seen" forward (never back) and saves when it changed.
+  function markChatThreadRead(rootId, ts){
+    if(!rootId) return false;
+    var reads = loadChatThreadReads();
+    var when = Number(ts) || 0;
+    if(when <= (Number(reads[rootId]) || 0)) return false;
+    reads[rootId] = when;
+    saveChatThreadReads();
+    return true;
+  }
+  function chatMessageIsOwn(m){
+    if(!m || m.system) return false;
+    if(m.hubMessage) return hubOwnMessage(m);
+    if(m.pending || m.sendFailed) return true;
+    if(!isHumanSender(m.sender)) return false;
+    var email = parseSignedHumanBody(m.body).agent;
+    return !email || email.toLowerCase() === String(currentUser || '').toLowerCase();
+  }
+  function chatThreadHasUnread(rootId, replies){
+    var seen = Number(loadChatThreadReads()[rootId]) || 0;
+    return (replies || []).some(function(reply){
+      return !reply.system && !chatMessageIsOwn(reply) && (Number(reply.ts) || 0) > seen;
+    });
+  }
+  function newestChatThreadReplyTs(state, rootId){
+    return (state.messages || []).reduce(function(newest, m){
+      return m.threadRoot === rootId ? Math.max(newest, Number(m.ts) || 0) : newest;
+    }, 0);
+  }
+  // Re-renders just one root's pill in the main timeline, e.g. so it drops
+  // its unread look the moment its thread opens.
+  function refreshChatThreadPill(roomId, rootId){
+    var thread = el('#chatThread');
+    if(!thread || !roomId || roomId !== chatWs.activeRoomId) return;
+    var state = chatRoomState(roomId);
+    els('[data-thread-toggle]', thread).forEach(function(pill){
+      if(pill.getAttribute('data-root-id') !== rootId) return;
+      var html = chatThreadFooterHtml(state, rootId);
+      if(html) pill.outerHTML = html;
+    });
   }
 
   // Keeps the docked #chatThreadPanel in sync with the active room's
   // openThreadRoot: shows/hides it and (re)renders just the root+replies
-  // region. Deliberately never touches #ctpComposerInput or its DOM
-  // subtree — that input is a persistent, static element (see index.html),
-  // so a poll-driven re-render here can't steal its focus or clobber
-  // whatever the user is mid-typing, unlike an innerHTML rebuild would.
+  // region. The composer it hosts is moved in, never rebuilt (see
+  // placeChatComposer), so a poll-driven re-render here can't steal its
+  // focus or clobber whatever the user is mid-typing.
   // One right-hand slot: while the thread or tasks panel is showing, the
   // automations/plugins pane is hidden by CSS (body.ctp-open) rather than
   // closed, so it reappears untouched when the docked panel goes away.
@@ -13504,6 +15338,50 @@
     chatInfo.open = true;
   }
 
+  // One composer for a chat and its threads. While a thread is open the
+  // chat's composer (attachments, Drive, emoji, model, dictation, @mentions)
+  // moves into the thread panel and replies there, so a thread read in the
+  // right panel beside the browser has the full prompt box. Closing the
+  // thread brings it back. The chat and each thread keep their own draft.
+  var composerThread = null, composerHome = null, composerRoomPlaceholder = '';
+  function threadDraftKey(roomId, rootId){ return roomId + '\u0000thread:' + rootId; }
+  function composerThreadRoot(){
+    return composerThread && composerThread.roomId === chatWs.activeRoomId ? composerThread.rootId : null;
+  }
+  function placeChatComposer(roomId, rootId){
+    var wrap = el('.chat-composer-wrap'), slot = el('#ctpComposerSlot'), input = el('#ccInput');
+    if(!wrap || !slot || !input) return;
+    if(!composerHome){
+      composerHome = document.createElement('div');
+      composerHome.className = 'chat-composer-away';
+      composerHome.hidden = true;
+      composerHome.innerHTML = '<span>You\u2019re writing in the thread.</span><button type="button" data-composer-back>Back to the chat</button>';
+      composerHome.querySelector('[data-composer-back]').addEventListener('click', function(){ closeChatThread(); input.focus(); });
+      wrap.parentNode.insertBefore(composerHome, wrap);
+    }
+    var mentions = el('#chatMentionPopover');
+    var wanted = roomId && rootId ? {roomId: roomId, rootId: rootId} : null;
+    var same = composerThread && wanted && composerThread.roomId === wanted.roomId && composerThread.rootId === wanted.rootId;
+    if(!same && (composerThread || wanted)){
+      var fromKey = composerThread ? threadDraftKey(composerThread.roomId, composerThread.rootId) : wanted.roomId;
+      var toKey = wanted ? threadDraftKey(wanted.roomId, wanted.rootId) : composerThread.roomId;
+      if(!composerThread) composerRoomPlaceholder = input.placeholder;
+      swapChatDraft(fromKey, toKey);
+      composerThread = wanted;
+      if(wanted){
+        if(mentions) slot.appendChild(mentions);
+        slot.appendChild(wrap);
+      } else {
+        if(mentions) composerHome.parentNode.insertBefore(mentions, composerHome);
+        composerHome.after(wrap);
+        input.placeholder = composerRoomPlaceholder;
+      }
+      composerHome.hidden = !wanted;
+      wrap.classList.toggle('is-thread-reply', !!wanted);
+      syncInlineChatSuggestion();
+    }
+    if(wanted) input.placeholder = 'Reply in thread\u2026';
+  }
   function syncChatThreadPanel(){
     var panel = el('#chatThreadPanel');
     if(!panel) return;
@@ -13513,17 +15391,24 @@
     var root = rootId && state.messages.find(function(m){ return m.id === rootId; });
     if(!roomId || !rootId || !root){
       panel.hidden = true;
+      placeChatComposer(null, null);
       syncRightPanelSlot();
       return;
     }
     panel.hidden = false;
+    placeChatComposer(roomId, rootId);
     syncRightPanelSlot();
+    // Replies that arrive while the thread is open are seen as they land.
+    markChatThreadRead(rootId, newestChatThreadReplyTs(state, rootId));
     el('#ctpRoomName').textContent = chatWs.activeLabel || '';
     el('#ctpRoot').innerHTML = chatMsgHtml(root, false, {inThread: true});
     var replies = state.messages.filter(function(rm){ return rm.threadRoot === rootId && (rm.system || isHumanSender(rm.sender) || displayBotBody(rm.body) || chatMessageHasAttachments(rm)); });
-    el('#ctpDivider').textContent = replies.length + (replies.length === 1 ? ' reply' : ' replies');
+    // A run's thinking and tool calls are not replies.
+    var replyCount = replies.filter(function(rm){ return !rm.nativeDiagnostic; }).length;
+    el('#ctpDivider').textContent = replyCount + (replyCount === 1 ? ' reply' : ' replies');
     var prevKey = null;
-    el('#ctpReplies').innerHTML = replies.map(function(m){
+    el('#ctpReplies').innerHTML = MiaChatSteps.groupSteps(replies).map(function(m){
+      if(m.steps) return chatStepsHtml(m);
       var isHuman = !m.system && isHumanSender(m.sender);
       var key = isHuman ? chatHumanSenderKey(m) : null;
       var grouped = key !== null && key === prevKey;
@@ -13534,6 +15419,7 @@
       return chatMsgHtml(m, false, {inThread: true});
     }).join('');
     wireChatExpandableMessages(el('#chatThreadPanel'));
+    wireChatSteps(el('#chatThreadPanel'));
     wireChatArtifactPreviews(el('#chatThreadPanel'));
     wireChatRetryActions(el('#chatThreadPanel'));
   }
@@ -13548,9 +15434,12 @@
     if(!roomId || !rootId) return;
     closeChatTasksPanel();
     closeChatUtilityPane();
-    chatRoomState(roomId).openThreadRoot = rootId;
+    var state = chatRoomState(roomId);
+    state.openThreadRoot = rootId;
+    markChatThreadRead(rootId, Math.max(Date.now(), newestChatThreadReplyTs(state, rootId)));
     syncChatThreadPanel();
-    var input = el('#ctpComposerInput');
+    refreshChatThreadPill(roomId, rootId);
+    var input = el('#ccInput');
     if(input) input.focus();
   }
   // Returns true when it actually closed something, so an Escape handler
@@ -13560,8 +15449,10 @@
     var roomId = chatWs.activeRoomId;
     var state = roomId && chatRoomState(roomId);
     if(!state || !state.openThreadRoot) return false;
+    var rootId = state.openThreadRoot;
     state.openThreadRoot = null;
     syncChatThreadPanel();
+    refreshChatThreadPill(roomId, rootId);
     return true;
   }
 
@@ -13619,32 +15510,40 @@
     var roomId = chatWs.activeRoomId;
     if(!roomId || !eventId) return;
     appConfirm('Delete this message?').then(function(ok){
-      if(!ok) return;
-      if(inHubRoom(roomId)) return deleteHubMessage(roomId, eventId);
-      var state = chatRoomState(roomId);
-      if(state.messages.some(function(m){ return m.id === eventId && m.sendFailed; })){
-        state.messages = state.messages.filter(function(m){ return m.id !== eventId; });
-        renderChatSidebar(); renderChatThread();
-        return;
-      }
-      api(nativeConversationPath(roomId, '/events/' + encodeURIComponent(eventId)), {method:'DELETE'}).then(function(res){
-        if(res.status !== 200) return;
-        if(res.data && res.data.event) applyNativeEvent(res.data.event);
-      }).catch(function(){});
+      if(ok) removeChatMessage(roomId, eventId);
     });
   }
+  // Deletes one message the user may delete; the promise settles either way.
+  function removeChatMessage(roomId, eventId){
+    if(inHubRoom(roomId)) return deleteHubMessage(roomId, eventId);
+    var state = chatRoomState(roomId);
+    if(state.messages.some(function(m){ return m.id === eventId && m.sendFailed; })){
+      state.messages = state.messages.filter(function(m){ return m.id !== eventId; });
+      renderChatSidebar(); renderChatThread();
+      return Promise.resolve();
+    }
+    return api(nativeConversationPath(roomId, '/events/' + encodeURIComponent(eventId)), {method:'DELETE'}).then(function(res){
+      if(res.status === 200 && res.data && res.data.event) applyNativeEvent(res.data.event);
+    }).catch(function(){});
+  }
 
-  // Opens the editable copy of a user's prompt. A confirmed edit is sent as
-  // a new root message so Mia/the team see it at the end of the conversation;
-  // no stored event is rewritten and no automatic redo is triggered.
+  // Opens the editable copy of a user's prompt. A confirmed edit takes the
+  // original's place: the original is deleted and the edited text is sent as
+  // a new message at the end of the conversation. A reply already given to
+  // the original stays.
   function handleEditChatMessage(eventId){
     var roomId = chatWs.activeRoomId;
     var original = inHubRoom(roomId) ? hubEditablePrompt(roomId, eventId) : editableChatPromptForEvent(roomId, eventId);
     if(!roomId || !original) return;
-    appPrompt(original, {title: 'Edit and resend', message: 'Your edited text is sent as a new message. The original stays.', submitLabel: 'Send'}).then(function(result){
+    appPrompt(original, {title: 'Edit and resend', message: 'Your edited text replaces this message.', submitLabel: 'Send'}).then(function(result){
       if(!result || !result.ok || !result.text.trim()) return;
-      if(chatWs.activeRoomId !== roomId) return;
-      sendActiveRoomMessage(result.text.trim());
+      // From a bot's reply, the message replaced is the request behind it.
+      var asked = (chatRoomState(roomId).messages || []).filter(function(m){ return m.id === eventId; })[0];
+      var originalId = asked && asked.hubReplyTo ? asked.hubReplyTo : eventId;
+      // The edited text is sent even when the original could not be deleted.
+      Promise.resolve(removeChatMessage(roomId, originalId)).then(function(){
+        if(chatWs.activeRoomId === roomId) sendActiveRoomMessage(result.text.trim());
+      });
     });
   }
 
@@ -13890,36 +15789,14 @@
     return agentHasLiveWork({id: row.agentId, name: row.name});
   }
 
-  function chatRosterAgentCountLabel(rows){
-    var agents = rows || [];
-    if(agents.length === 1){
-      return agents[0].principalType === 'bot' ? '1 bot' : '1 agent';
-    }
-    return agents.length + ' agents &amp; bots';
-  }
-
-  function chatRosterPeopleCountLabel(rows){
-    var count = (rows || []).length;
-    return count + (count === 1 ? ' user' : ' users');
-  }
-
   // Solo has only you and your own agents, so the roster says nothing new.
-  function renderChatRosterChips(data){
-    if(!data || activeWorkspaceKey === 'solo') return '';
-    var html = '';
-    if(data.peopleUnavailable){
-      html += '<span class="ch-roster-chip ch-roster-unavailable" title="Human membership unavailable" aria-label="Human membership unavailable">' +
-        '<span class="ch-roster-count">users unavailable</span></span>';
-    }
-    if(data.people.length){
-      html += '<button type="button" class="ch-roster-chip' + (chatRoster.open === 'people' ? ' open' : '') + '" id="chatRosterPeopleBtn" title="People in this chat">' +
-        '<span class="ch-roster-count">' + chatRosterPeopleCountLabel(data.people) + '</span></button>';
-    }
-    if(data.agents.length){
-      html += '<button type="button" class="ch-roster-chip' + (chatRoster.open === 'agents' ? ' open' : '') + '" id="chatRosterAgentsBtn" title="Agents and bots in this chat">' +
-        '<span class="ch-roster-count">' + chatRosterAgentCountLabel(data.agents) + '</span></button>';
-    }
-    return html;
+  // Elsewhere the two lists open from the chat's menu, not from counts in the bar.
+  function chatRosterMenuKinds(data){
+    if(!data || activeWorkspaceKey === 'solo') return [];
+    var kinds = [];
+    if(data.people.length) kinds.push('people');
+    if(data.agents.length) kinds.push('agents');
+    return kinds;
   }
 
   // Working agents get the same blinking orange task dot used in the
@@ -13953,17 +15830,15 @@
   }
 
   function wireChatRosterControls(header, rosterData){
-    var peopleBtn = el('#chatRosterPeopleBtn', header);
-    if(peopleBtn) peopleBtn.addEventListener('click', function(e){
-      e.stopPropagation();
-      chatRoster.open = chatRoster.open === 'people' ? null : 'people';
-      renderChatHeaderBar();
-    });
-    var agentsBtn = el('#chatRosterAgentsBtn', header);
-    if(agentsBtn) agentsBtn.addEventListener('click', function(e){
-      e.stopPropagation();
-      chatRoster.open = chatRoster.open === 'agents' ? null : 'agents';
-      renderChatHeaderBar();
+    // The menu can sit on the page itself, outside the header, while open.
+    ['people', 'agents'].forEach(function(kind){
+      var item = document.getElementById(kind === 'people' ? 'chatRosterPeopleItem' : 'chatRosterAgentsItem');
+      if(item) item.addEventListener('click', function(e){
+        e.stopPropagation();
+        resetChannelMenuState();
+        chatRoster.open = kind;
+        renderChatHeaderBar();
+      });
     });
     var closeBtn = el('#chatRosterCloseBtn', header);
     if(closeBtn) closeBtn.addEventListener('click', function(e){
@@ -14193,7 +16068,7 @@
   }
 
   // A team channel lists what the Hub knows about the open channel: its
-  // people with their roles, its bots with owner and approval state, and your
+  // people with their roles, its bots with who shared them, and your
   // own bots that are not in it yet. Solo's local agent and archive stay out.
   function renderHubPeoplePane(pane){
     var roomId = chatWs.activeRoomId, state = roomId ? chatRoomState(roomId) : {};
@@ -14217,14 +16092,11 @@
         '<span class="manage-agent-description">' + esc(email) + '</span></span><span class="hub-people-role">' + (member.role === 'admin' ? 'Admin' : 'Member') + '</span></div>';
     });
     var botRows = bots.map(function(bot){
-      var rejected = bot.admission && bot.admission.status === 'rejected';
-      var status = bot.published ? 'live' : rejected ? 'rejected' : 'waiting for approval';
-      var canRemove = isTeamAdmin || bot.owner_id === me.clerk_user_id;
+      var canRemove = isTeamAdmin || bot.is_owner || bot.owner_id === me.clerk_user_id;
       return '<div class="manage-agent-row hub-bot-row"><button type="button" class="manage-agent-open" data-hub-panel-mention="' + esc(bot.id) + '">' +
         '<span class="manage-agent-avatar">' + agentAvatarHtml(bot.name, bot.id, 38, null, null, false) + '</span>' +
         '<span class="manage-agent-copy"><span class="manage-agent-name">' + esc(bot.name) + '</span>' +
-        '<span class="manage-agent-description' + (bot.published ? '' : ' hub-bot-pending') + '">by ' + esc(ownerName(bot.owner_id)) + ' · ' + status + '</span></span></button>' +
-        (!bot.published && !rejected && isTeamAdmin ? '<button type="button" class="manage-agent-section-link" data-hub-panel-review>Review</button>' : '') +
+        '<span class="manage-agent-description">by ' + esc(ownerName(bot.owner_id)) + '</span></span></button>' +
         (canRemove ? '<button type="button" class="manage-agent-section-link" data-hub-panel-remove="' + esc(bot.id) + '" aria-label="Remove ' + esc(bot.name) + ' from this channel">Remove</button>' : '') + '</div>';
     });
     var availableRows = available.map(function(bot){
@@ -14240,12 +16112,10 @@
       '<div class="manage-agents-body">' +
       (channel ? '<div class="hub-people-context">' + esc(workspaceLabel()) + ' · ' + esc(channel.kind === 'dm' ? 'Direct message' : channel.kind === 'group' ? hubChannelTitle(channel) : '#' + channel.name) + '</div>' : '<div class="hub-people-context">Open a channel to see its people and bots.</div>') +
       (channel ? section('People in this channel', members.length, people, isTeamAdmin ? '<button type="button" class="manage-agent-section-link" id="hubPanelInvite">Invite people</button>' : '') +
-        section('Bots in this channel', bots.length, botRows, '<button type="button" class="manage-agent-section-link" id="hubPanelVersions">Bot versions &amp; runs</button>') +
+        section('Bots in this channel', bots.length, botRows) +
         (availableRows.length ? section('Your bots not in this channel', available.length, availableRows) : '') : '') + '</div>';
     var close = el('#manageAgentsPaneClose', pane);
     if(close) close.addEventListener('click', closeManageAgentsPane);
-    var versions = el('#hubPanelVersions', pane);
-    if(versions) versions.addEventListener('click', function(){ window.MiaHubBots.open({teamId: activeWorkspaceKey.slice(4), channelId: roomId, refresh: function(){ return hubBotsChanged(roomId); }}); });
     var invite = el('#hubPanelInvite', pane);
     // Invitations, like every team membership change, live in the Admin Center.
     if(invite) invite.addEventListener('click', function(){ location.href = '/admin?workspace=' + encodeURIComponent(activeWorkspaceKey) + '#/invites'; });
@@ -14255,13 +16125,12 @@
         if(bot) insertHubMention(bot.name);
       });
     });
-    els('[data-hub-panel-review]', pane).forEach(function(button){
-      button.addEventListener('click', function(){ window.MiaHubBots.open({teamId:activeWorkspaceKey.slice(4), channelId:roomId, refresh:function(){ return hubBotsChanged(roomId); }}); });
-    });
     els('[data-hub-panel-remove]', pane).forEach(function(button){
       button.addEventListener('click', function(){
+        var id = button.getAttribute('data-hub-panel-remove');
+        var market = bots.some(function(item){ return item.id === id && item.market; });
         button.disabled = true;
-        hubCall('DELETE', hubPath() + '/channels/' + roomId + '/bots/' + button.getAttribute('data-hub-panel-remove'))
+        hubCall('DELETE', hubPath() + '/channels/' + roomId + (market ? '/market-bots/' : '/bots/') + id)
           .then(function(){ return hubBotsChanged(roomId); })
           .catch(function(){ button.disabled = false; showBenchToast('Couldn\'t remove this bot. Try again.'); });
       });
@@ -14405,7 +16274,10 @@
     });
   }
 
-  function renderAutomationDetailPane(pane, bot, automation, isNew){
+  // host: given when the editor sits in the Automations page (the middle)
+  // instead of the right panel; it says where Back, Cancel, Save and Delete
+  // lead. Without it the editor belongs to the right panel.
+  function renderAutomationDetailPane(pane, bot, automation, isNew, host){
     automation = automation || {name:'New automation', enabled:false, frequency:'none'};
     var promptMissing = automation.enabled === true && !automationHasTask(automation);
     var frequency = automation.frequency === 'daily' && automation.weekdaysOnly ? 'weekdays' : ['interval', 'daily', 'weekly', 'monthly'].indexOf(automation.frequency) !== -1 ? automation.frequency : 'interval';
@@ -14429,14 +16301,6 @@
       return '<option value="' + day + '"' + (String(automation.day || 'Monday') === day ? ' selected' : '') + '>' + day + '</option>';
     }).join('');
     var currentModel = automation.model && automation.modelProvider ? automation.modelProvider + '|' + automation.model : '';
-    var modelEntries = chatConnectedModelEntries();
-    var modelOptions = '<option value="">Bot\'s model' + (bot && bot.model ? ' (' + esc(bot.model) + ')' : '') + '</option>' +
-      modelEntries.map(function(entry){
-        var value = entry.provider + '|' + entry.model;
-        return '<option value="' + esc(value) + '"' + (value === currentModel ? ' selected' : '') + '>' + esc(entry.family + ' ' + entry.variant + ' · ' + entry.providerLabel) + '</option>';
-      }).join('') +
-      (currentModel && !modelEntries.some(function(entry){ return entry.provider + '|' + entry.model === currentModel; })
-        ? '<option value="' + esc(currentModel) + '" selected>' + esc(automation.model) + ' (not connected)</option>' : '');
     pane.setAttribute('aria-label', title + ' automation details');
     pane.classList.remove('plugins-open', 'agents-open', 'bot-store-open');
     pane.classList.add('open', 'automation-detail-open');
@@ -14453,13 +16317,40 @@
         '<label class="cip-field" data-frequency-control="weekly"><span class="cip-field-label">Weekday</span><select id="automationEditWeekday">' + weekdayOptions + '</select></label>' +
         '<label class="cip-field" data-frequency-control="monthly"><span class="cip-field-label">Day of month</span><input type="number" id="automationEditMonthDay" min="1" max="31" value="' + esc(automation.day || 1) + '"></label>' +
         '<label class="cip-field" data-frequency-control="time"><span class="cip-field-label">Time' + (Number.isInteger(automation.utcOffsetMinutes) ? ' · ' + newsTimeZoneLabel(automation.utcOffsetMinutes) : '') + '</span><input type="time" id="automationEditTime" value="' + esc(automation.time || '09:00') + '"></label>' +
-        '<label class="cip-field"><span class="cip-field-label">Model</span><select id="automationEditModel">' + modelOptions + '</select></label>' +
+        '<div class="cip-field"><span class="cip-field-label">Model</span><input type="hidden" id="automationEditModel" value="' + esc(currentModel) + '"><div id="automationEditModelPicker"></div></div>' +
         '<div class="cip-field"><span class="cip-field-label">Steps · done in order</span><ol class="cip-automation-steps" id="automationEditSteps">' + automationStepRowsHtml(Array.isArray(automation.steps) ? automation.steps : []) + '</ol></div>' +
         '<label class="cip-field"><span class="cip-field-label">Prompt</span><textarea id="automationEditPrompt" rows="6">' + esc(automation.prompt || '') + '</textarea></label>' +
+        '<div class="cip-field" id="automationAppGrant"><span class="cip-field-label">Connected apps for this automation</span><div id="automationAppGrantChoices" role="group" aria-label="Connected apps">Loading connected apps…</div><small>Saving approves the selected apps for this automation. Other apps stay unavailable.</small></div>' +
         '<div class="cip-automation-form-error" id="automationDetailError" role="alert"></div>' +
         '<div class="cip-editor-actions">' + (!isNew ? '<button type="button" class="styled-btn-secondary danger" id="automationDetailDelete">Delete</button>' : '') + '<button type="button" class="styled-btn-secondary" id="automationDetailCancel">Cancel</button><button type="submit" class="styled-btn-primary" id="automationDetailSave">' + (isNew ? 'Add automation' : 'Save') + '</button></div>' +
       '</form>' + metadata + '</div>';
     var form = el('#automationDetailForm', pane);
+    var grantChoices = el('#automationAppGrantChoices', pane);
+    var grantLoaded = false;
+    (isNew ? api('/api/automation-app-review/available')
+      : api('/api/bots/' + encodeURIComponent(bot.id) + '/automations/' + encodeURIComponent(automation.id) + '/app-grant'))
+    .then(function(result){
+      if(result.status === 404){
+        el('#automationAppGrant', pane).hidden = true;
+        return;
+      }
+      if(result.status !== 200) throw new Error('Could not load connected apps.');
+      var ready = (result.data && result.data.availableApps) || [];
+      var selected = new Set((result.data && result.data.appIds) || []);
+      var grantStatus = result.data && result.data.status;
+      grantChoices.innerHTML = ready.length ? ready.map(function(app){
+        return '<label class="cip-automation-app-choice"><input type="checkbox" value="' + esc(app.id) + '"' +
+          (selected.has(app.id) ? ' checked' : '') + '> ' + esc(app.name) + '</label>';
+      }).join('') : 'No connected apps are ready.';
+      if(!isNew && automation.enabled === true && grantStatus !== 'valid'){
+        grantChoices.insertAdjacentHTML('afterbegin', '<p class="cip-automation-prompt-warning" role="status">'
+          + 'This scheduled run is paused until you review its app access and save. You can choose no apps.</p>');
+      }
+      grantLoaded = true;
+    }).catch(function(){
+      grantChoices.textContent = 'Could not load connected apps. Close and try again before approving app access.';
+    });
+    mountAutomationModelPicker(el('#automationEditModelPicker', pane), el('#automationEditModel', pane), bot, automation);
     wireAutomationStepRows(el('#automationEditSteps', pane));
     var enabledInput = el('#automationEditEnabled', pane);
     var frequencyInput = el('#automationEditFrequency', pane);
@@ -14484,6 +16375,11 @@
       var errorNode = el('#automationDetailError', pane);
       var save = el('#automationDetailSave', pane);
       errorNode.textContent = '';
+      if(!el('#automationAppGrant', pane).hidden && !grantLoaded){
+        errorNode.textContent = 'Wait for connected apps to load before saving.';
+        return;
+      }
+      var approvedAppIds = els('input:checked', grantChoices).map(function(input){ return input.value; });
       var payload;
       try {
         payload = normalizedAutomationEditorPayload(bot, isNew ? null : automation.id, {
@@ -14507,10 +16403,26 @@
       api('/api/bots/' + encodeURIComponent(bot.id), {method:'PUT', body:payload}).then(function(res){
         if(res.status !== 200 || !res.data || !res.data.bot) throw new Error((res.data && res.data.error) || 'Could not save automation.');
         var saved = res.data.bot;
-        chatWs.botRecords = (chatWs.botRecords || []).map(function(record){ return String(record.id) === String(saved.id) ? saved : record; });
-        chatWs.allAgents = (chatWs.allAgents || []).map(function(record){ return String(record.id) === String(saved.id) ? Object.assign({}, record, saved) : record; });
         var savedAutomations = botAutomationList(saved);
         var savedAutomation = isNew ? savedAutomations[savedAutomations.length - 1] : savedAutomations.filter(function(item){ return String(item.id) === String(automation.id); })[0];
+        if(!el('#automationAppGrant', pane).hidden && savedAutomation){
+          return api('/api/bots/' + encodeURIComponent(saved.id) + '/automations/' + encodeURIComponent(savedAutomation.id) + '/app-grant',
+            {method:'PUT', body:{appIds: approvedAppIds}}).then(function(grant){
+            if(grant.status !== 200) throw new Error((grant.data && grant.data.message) || 'Automation saved, but app approval failed. Review its connected apps before it runs.');
+            return { saved: saved, savedAutomation: savedAutomation };
+          });
+        }
+        return { saved: saved, savedAutomation: savedAutomation };
+      }).then(function(result){
+        var saved = result.saved;
+        chatWs.botRecords = (chatWs.botRecords || []).map(function(record){ return String(record.id) === String(saved.id) ? saved : record; });
+        chatWs.allAgents = (chatWs.allAgents || []).map(function(record){ return String(record.id) === String(saved.id) ? Object.assign({}, record, saved) : record; });
+        var savedAutomation = result.savedAutomation;
+        if(host){
+          renderChatSidebar();
+          host.done();
+          return;
+        }
         chatInfo.automationBotId = saved.id;
         chatInfo.automationId = savedAutomation ? savedAutomation.id : null;
         renderAutomationDetailPane(pane, saved, savedAutomation, false);
@@ -14522,13 +16434,19 @@
         save.textContent = isNew ? 'Add automation' : 'Save';
       });
     });
-    var back = el('#automationDetailBack', pane);
+    if(host){
+      ['#automationDetailBack', '#automationDetailClose', '#automationDetailCancel'].forEach(function(selector){
+        var button = el(selector, pane);
+        if(button) button.addEventListener('click', function(){ host.done(); });
+      });
+    }
+    var back = host ? null : el('#automationDetailBack', pane);
     if(back) back.addEventListener('click', function(){
       chatInfo.automationBotId = null;
       chatInfo.automationId = null;
       renderChatInfoPane();
     });
-    var close = el('#automationDetailClose', pane);
+    var close = host ? null : el('#automationDetailClose', pane);
     if(close) close.addEventListener('click', function(){
       chatInfo.automationBotId = null;
       chatInfo.automationId = null;
@@ -14537,7 +16455,7 @@
       renderChatInfoPane();
       renderChatHeaderBar();
     });
-    var cancel = el('#automationDetailCancel', pane);
+    var cancel = host ? null : el('#automationDetailCancel', pane);
     if(cancel) cancel.addEventListener('click', function(){
       chatInfo.automationBotId = null;
       chatInfo.automationId = null;
@@ -14552,6 +16470,7 @@
         if(res.status !== 200 || !res.data || !res.data.bot) throw new Error((res.data && res.data.error) || 'Could not delete automation.');
         var saved = res.data.bot;
         chatWs.botRecords = (chatWs.botRecords || []).map(function(record){ return String(record.id) === String(saved.id) ? saved : record; });
+        if(host){ host.deleted(); return; }
         chatInfo.automationBotId = null;
         chatInfo.automationId = null;
         renderChatInfoPane();
@@ -14563,64 +16482,88 @@
     });
   }
 
-  // Bot Store: a read-only marketplace of predefined bots (bots-catalog/ in
-  // the repo, served via GET /api/bots/catalog and GET /api/bots/catalog/:id).
-  // Installing one POSTs manifest.bot through the exact same create path
-  // startAgentSetupChat's review card uses, then greets the new room with
-  // manifest.welcome the same way buildAgentSetupWelcomeMessage does for a
-  // hand-built bot — see createNativeAgentConversation / chatRoomState(...).localWelcome.
-  function closeBotStorePane(){
-    if(chatInfo.mode !== 'bot-store') return;
-    chatInfo.mode = 'automations';
-    chatInfo.open = false;
-    renderChatInfoPane();
-    syncSidebarToolButtons();
+  // The Bot marketplace opens over the app like Settings (bot-marketplace.js).
+  // Mia's shelf is the catalog (bots-catalog/ in the repo, GET /api/bots/catalog);
+  // each company's shelf is the bots people brought into its channels. A bot
+  // you get is your bot everywhere (marketSource records the version it has).
+  function openBotStorePane(shelf){
+    if(!STYLED_SKIN || !window.MiaBotMarketplace) return;
+    // The native browser view covers HTML overlays, as for Settings.
+    closeLocalBrowser();
+    window.MiaBotMarketplace.open({
+      esc: esc,
+      avatarHtml: function(name, color){ return agentAvatarHtml(name, null, 40, null, color || null); },
+      loadCatalog: loadBotStoreCatalog,
+      installCatalog: installBotStoreBot,
+      installedByName: botStoreInstalledAgentByName,
+      companies: function(){
+        return hubCall('GET', '/v1/me').then(function(me){
+          return (me.teams || []).filter(function(team){ return team.membership && /^[a-f0-9]{32}$/.test(team.teamId); })
+            .map(function(team){ return {teamId: team.teamId, name: String(team.name || 'Company')}; });
+        });
+      },
+      currentTeamId: function(){ return hubWorkspace() ? activeWorkspaceKey.slice(4) : ''; },
+      // The Hub names people by member id; show their name when it's someone here.
+      personName: function(subject){
+        var member = (hubChat.members || []).filter(function(item){ return item.clerk_user_id === subject; })[0];
+        return member ? displayNameForEmail(member.email) : '';
+      },
+      hubCall: hubCall,
+      localBots: function(){ return chatWs.botRecords || []; },
+      getMarketBot: getMarketBotCopy,
+      updateMarketBot: updateMarketBotCopy,
+      // Your skills, each a folder (the same library bots carry skills from).
+      loadSkills: function(){ return loadSkillsLibrary().then(function(library){ return library.skills || []; }); },
+      loadSkill: function(id){
+        return api('/api/skills/' + encodeURIComponent(id)).then(function(res){
+          if(res.status !== 200 || !res.data || !res.data.skill) throw new Error('skill unavailable');
+          return res.data.skill;
+        });
+      },
+      saveSkill: function(id, skill){
+        return api(id ? '/api/skills/' + encodeURIComponent(id) : '/api/skills', {method: id ? 'PUT' : 'POST', body: skill}).then(function(res){
+          if(res.status !== 200 || !res.data || !res.data.skill) throw new Error(res.data && res.data.message || 'Couldn\'t save this skill.');
+          loadSkillsLibrary().catch(function(){});
+          return res.data.skill;
+        });
+      },
+      removeSkill: function(id){
+        return api('/api/skills/' + encodeURIComponent(id), {method:'DELETE'}).then(function(res){
+          if(res.status === 409) throw new Error('Take this skill off ' + (res.data.bots || []).map(function(bot){ return bot.name; }).join(', ') + ' first.');
+          if(res.status !== 200) throw new Error(res.data && res.data.message || 'Couldn\'t remove this skill.');
+          loadSkillsLibrary().catch(function(){});
+        });
+      },
+      openLocal: function(id){
+        var agent = (chatWs.allAgents || []).filter(function(item){ return item.id === id; })[0];
+        if(agent) navigateToAgentChat(agent, true);
+      },
+      toast: showBenchToast,
+      askMia: askMiaAbout
+    }, shelf);
   }
 
-  // The skills form keeps living in one element, so its handlers survive the pane redrawing.
-  var skillsShell = el('#skillsShell');
-  function renderSkillsUtilityPane(pane){
-    pane.setAttribute('aria-label', 'Skills');
-    pane.classList.remove('plugins-open', 'agents-open', 'automation-detail-open');
-    pane.classList.add('open', 'bot-store-open');
-    pane.innerHTML = '<div class="cip-pane-head"><span class="cip-pane-title">Skills</span><span class="cip-pane-spacer" aria-hidden="true"></span><div class="cip-pane-actions">' +
-      '<button type="button" class="cip-pane-btn" id="skillsPaneClose" aria-label="Close Skills" title="Close Skills"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></svg></button></div></div>';
-    var body = document.createElement('div');
-    body.className = 'bot-store-body';
-    if(skillsShell) body.appendChild(skillsShell);
-    pane.appendChild(body);
-    el('#skillsPaneClose', pane).addEventListener('click', closeSkillsPane);
-  }
-  function openSkillsPane(){
-    if(!STYLED_SKIN) return;
-    prepareChatUtilityPane('skills');
-    renderChatInfoPane();
-    refreshSkillsPane();
-  }
-  function closeSkillsPane(){
-    if(chatInfo.mode !== 'skills') return;
-    chatInfo.mode = 'automations';
-    chatInfo.open = false;
-    renderChatInfoPane();
-    syncSidebarToolButtons();
+  // Opens Mia's chat with the start of a message filled in: Solo's, or in a
+  // company, your own Mia chat there.
+  function askMiaAbout(start){
+    var mia = chatWs.gatewayAgent || {id:'gateway', name:'Mia'};
+    clearChatBack();
+    chatRoster.open = null;
+    clearChatActive();
+    Promise.resolve(selectAgentRoom(mia)).then(function(){
+      var input = el('#ccInput');
+      if(!input || chatWs.activeKind !== 'agent') return;
+      input.value = start;
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+    });
   }
 
-  function openBotStorePane(){
-    if(!STYLED_SKIN) return;
-    prepareChatUtilityPane('bot-store');
-    renderChatInfoPane();
-    loadBotStoreCatalog();
-  }
-
+  // -> Promise<manifests>; the catalog and every manifest, fetched once.
   function loadBotStoreCatalog(force){
-    if(botStoreState.entries && !force){
-      if(chatInfo.mode === 'bot-store') renderChatInfoPane();
-      return;
-    }
-    botStoreState.loading = true;
-    botStoreState.error = '';
-    if(chatInfo.mode === 'bot-store') renderChatInfoPane();
-    api('/api/bots/catalog').then(function(res){
+    if(botStoreState.entries && !force) return Promise.resolve(botStoreState.entries);
+    return api('/api/bots/catalog').then(function(res){
       if(res.status !== 200 || !res.data || !Array.isArray(res.data.bots)) throw new Error('catalog unavailable');
       return Promise.all(res.data.bots.map(function(entry){
         return api('/api/bots/catalog/' + encodeURIComponent(entry.id));
@@ -14629,12 +16572,7 @@
       botStoreState.entries = results
         .filter(function(res){ return res.status === 200 && res.data && res.data.bot; })
         .map(function(res){ return res.data; });
-      botStoreState.loading = false;
-    }).catch(function(){
-      botStoreState.loading = false;
-      botStoreState.error = 'The Bot Marketplace is unavailable right now.';
-    }).then(function(){
-      if(chatInfo.mode === 'bot-store') renderChatInfoPane();
+      return botStoreState.entries;
     });
   }
 
@@ -14648,48 +16586,138 @@
     })[0] || null;
   }
 
-  function botStoreCardHtml(manifest){
-    var bot = manifest.bot || {};
-    var store = manifest.store || {};
-    var requires = store.requires || {};
-    var connectors = Array.isArray(requires.connectors) ? requires.connectors : [];
-    var installed = botStoreInstalledAgentByName(bot.name);
-    var installing = botStoreState.installingId === manifest.id;
-    return '<div class="bot-store-card" data-bot-store-card="' + esc(manifest.id) + '">' +
-      '<span class="bot-store-card-avatar">' + agentAvatarHtml(bot.name || manifest.id, null, 40, null, store.avatarColor || bot.avatarColor || null) + '</span>' +
-      '<div class="bot-store-card-body">' +
-        '<div class="bot-store-card-head"><span class="bot-store-card-name">' + esc(bot.name || manifest.id) + '</span><span class="bot-store-card-version">v' + esc(manifest.version || '') + '</span></div>' +
-        '<div class="bot-store-card-tagline">' + esc(store.tagline || '') + '</div>' +
-        '<div class="bot-store-card-meta"><span>' + esc(store.category || 'general') + '</span><span aria-hidden="true">&middot;</span><span>' + esc(manifest.author || 'Mia') + '</span></div>' +
-        (connectors.length ? '<div class="bot-store-card-requires">Requires: ' + esc(connectors.join(', ')) + '</div>' : '') +
-      '</div>' +
-      (installed
-        ? '<span class="bot-store-card-installed">Installed</span>'
-        : '<button type="button" class="bot-store-card-install" data-bot-store-install="' + esc(manifest.id) + '"' + (installing ? ' disabled' : '') + '>' + (installing ? 'Installing…' : 'Install') + '</button>') +
-      '</div>';
+  // A bot's skills, from Mia's catalog or a company, become skill folders in
+  // your library, files and all. -> Promise<skill ids>
+  function createLibrarySkills(skills){
+    return (Array.isArray(skills) ? skills : []).slice(0, 10).reduce(function(done, skill){
+      return done.then(function(ids){
+        return api('/api/skills', {method:'POST', body:{name: skill.name, description: skill.description || '', body: skill.body || '',
+          files: Array.isArray(skill.files) ? skill.files : []}}).then(function(res){
+          if(res.status !== 200 || !res.data || !res.data.skill) throw new Error(res.data && res.data.message || 'its skill "' + (skill.name || 'skill') + '" could not be added.');
+          return ids.concat([res.data.skill.id]);
+        });
+      });
+    }, Promise.resolve([]));
   }
 
-  function renderBotStorePane(pane){
-    pane.setAttribute('aria-label', 'Bot Marketplace');
-    pane.classList.remove('plugins-open', 'agents-open', 'automation-detail-open', 'bot-store-open');
-    pane.classList.add('open', 'bot-store-open');
-    var body;
-    if(botStoreState.loading && !botStoreState.entries){
-      body = '<div class="bot-store-status">Loading bots…</div>';
-    } else if(botStoreState.error){
-      body = '<div class="bot-store-status bot-store-error">' + esc(botStoreState.error) + '</div>';
-    } else if(!botStoreState.entries || !botStoreState.entries.length){
-      body = '<div class="bot-store-status">No bots available right now.</div>';
-    } else {
-      body = '<div class="bot-store-list">' + botStoreState.entries.map(botStoreCardHtml).join('') + '</div>';
-    }
-    pane.innerHTML = '<div class="cip-pane-head"><span class="cip-pane-title">Bot Marketplace</span><span class="cip-pane-spacer" aria-hidden="true"></span><div class="cip-pane-actions">' +
-      '<button type="button" class="cip-pane-btn" id="botStorePaneClose" aria-label="Close Bot Marketplace" title="Close Bot Marketplace"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 5 7 7-7 7"></path></svg></button></div></div>' +
-      '<div class="bot-store-body">' + body + '</div>';
-    var close = el('#botStorePaneClose', pane);
-    if(close) close.addEventListener('click', closeBotStorePane);
-    els('[data-bot-store-install]', pane).forEach(function(button){
-      button.addEventListener('click', function(){ installBotStoreBot(button.getAttribute('data-bot-store-install')); });
+  // Getting a company's shared bot makes it your bot: its latest version
+  // becomes a bot of yours, with its source recorded so it keeps up with the company.
+  // -> Promise<created bot record>
+  function getMarketBotCopy(teamId, bot){
+    var model = selectedConnectedBotModel();
+    if(!model) return Promise.reject(new Error('connect and choose a model first.'));
+    return hubCall('GET', '/v1/teams/' + teamId + '/market/bots/' + encodeURIComponent(bot.id)).then(function(result){
+      // The Hub answers {bot, definition, versions}; definition is the latest version.
+      var latest = result && (result.definition || result.latest) || {};
+      var instructions = String(latest.instructions || '').trim();
+      if(!instructions) throw new Error('this bot has no instructions yet.');
+      return createLibrarySkills(latest.skills).then(function(skillIds){
+        return api('/api/bots', {method:'POST', body:{name: String(latest.name || bot.name), instructions: instructions, model: model, status: 'running', departments: [],
+          avatarColor: latest.avatar_color || bot.color || null, skills: skillIds,
+          marketSource: {teamId: teamId, botId: bot.id, version: Number(latest.version || bot.version || 0), folder: marketFolderOn(result.bot)}}});
+      });
+    }).then(function(res){
+      var created = res.data && res.data.bot;
+      if(res.status !== 201 || !created) throw new Error(res.data && (res.data.message || res.data.error) || 'try again.');
+      return createNativeAgentConversation(created, {}).then(function(conversation){
+        syncChatBotRecords((chatWs.botRecords || []).filter(function(record){ return String(record.id) !== String(created.id); }).concat([created]));
+        chatWs.nativeConversations.push(conversation);
+        applyNativeConversationList(chatWs.nativeConversations);
+        renderChatSidebar();
+        return loadAgents().then(function(){ return created; }, function(){ return created; });
+      });
+    });
+  }
+
+  // The bots you got from a company keep up with it by themselves: when the
+  // company's copy has a newer version, yours takes it. A version you
+  // published yourself is already what you have.
+  function updateMarketBotCopies(teamId){
+    var me = hubChat.membership && hubChat.membership.clerk_user_id;
+    return hubCall('GET', '/v1/teams/' + teamId + '/market/bots').then(function(result){
+      var bots = (result.bots || []).filter(function(bot){ return bot && !bot.archived_at; });
+      if(activeWorkspaceKey === 'hub:' + teamId) showMarketBotNames(bots);
+      return shareMarketFolders(teamId, bots).then(function(){ return linkSharedBots(teamId, bots); }).then(function(){
+        var copies = (chatWs.botRecords || []).filter(function(bot){ return bot && bot.marketSource && bot.marketSource.teamId === teamId; });
+        return copies.reduce(function(done, copy){
+          var latest = bots.filter(function(bot){ return bot.id === copy.marketSource.botId; })[0];
+          if(!latest) return done;
+          done = done.then(function(){ return keepMarketFolderState(copy, latest); }).catch(function(){ /* The next change or company open retries. */ });
+          if(latest.published_by === me || !(Number(latest.latest_version) > Number(copy.marketSource.version || 0))) return done;
+          return done.then(function(){ return updateMarketBotCopy(teamId, latest, copy); }).catch(function(){ /* The next change or company open retries. */ });
+        }, Promise.resolve());
+      });
+    }).catch(function(){ /* The next change or company open retries. */ }).then(showBotMemoryIntro);
+  }
+  // Renamed or recolored company bots show their current name and color in
+  // the sidebar and on every message they wrote, old ones included.
+  function showMarketBotNames(bots){
+    hubChat.marketBots = bots;
+    if(hubChat.companyBotResults) hubChat.companyBots = companyBotsFromChannels(hubChat.companyBotResults);
+    renderChatSidebar();
+    if(typeof renderChatThread === 'function') renderChatThread();
+  }
+  // Every company bot has a shared folder, where its memory lives, unless an
+  // admin turned it off. A bot that never had one gets it from the first owner
+  // or admin whose Mia sees it; one that was turned off stays off.
+  function marketFolderOn(bot){ return !!(bot && bot.folder && bot.folder.enabled); }
+  function shareMarketFolders(teamId, bots){
+    return bots.reduce(function(done, bot){
+      if(bot.folder || !(bot.is_owner || bot.can_publish)) return done;
+      return done.then(function(){
+        return hubCall('PUT', '/v1/teams/' + teamId + '/market/bots/' + encodeURIComponent(bot.id) + '/folder', {enabled: true});
+      }).then(function(folder){ bot.folder = {enabled: !folder || folder.enabled !== false}; }, function(){ /* The next company open retries. */ });
+    }, Promise.resolve());
+  }
+  // A bot you shared to the company is the company's bot in your own chat with
+  // it too: it gets the same link a downloaded copy has, so it reads and adds
+  // to the same shared folder and memory there.
+  function linkSharedBots(teamId, bots){
+    return window.MiaHubChat.localCall('GET', '/available').then(function(result){
+      return (result.bots || []).reduce(function(done, mine){
+        var shared = (mine.sharedAs || []).filter(function(copy){ return copy.teamId === teamId; })[0];
+        var bot = shared && bots.filter(function(item){ return item.id === shared.registrationId; })[0];
+        var record = bot && (chatWs.botRecords || []).filter(function(item){ return String(item.id) === String(mine.id); })[0];
+        if(!record || record.marketSource) return done;
+        var source = {teamId: teamId, botId: bot.id, version: Number(bot.latest_version || 0), folder: marketFolderOn(bot)};
+        return done.then(function(){
+          return api('/api/bots/' + encodeURIComponent(record.id), {method: 'PUT', body: {marketSource: source}});
+        }).then(function(res){ if(res.status === 200) record.marketSource = source; }, function(){ /* The next company open retries. */ });
+      }, Promise.resolve());
+    }, function(){ /* The next company open retries. */ });
+  }
+  // Your copy follows the company: its shared folder is on when the company's is.
+  function keepMarketFolderState(copy, bot){
+    var on = marketFolderOn(bot), source = copy.marketSource;
+    if((source.folder === true) === on) return Promise.resolve();
+    return api('/api/bots/' + encodeURIComponent(copy.id), {method: 'PUT', body: {marketSource: Object.assign({}, source, {folder: on})}}).then(function(res){
+      if(res.status === 200) copy.marketSource = Object.assign({}, source, {folder: on});
+    });
+  }
+  // Fetch both sides again so a stale list cannot overwrite a newer local
+  // copy or apply an update after company access was removed.
+  function updateMarketBotCopy(teamId, bot, copy){
+    return hubCall('GET', '/v1/teams/' + teamId + '/market/bots/' + encodeURIComponent(bot.id)).then(function(result){
+      var latest = result && (result.definition || result.latest) || {};
+      var version = Number(latest.version || 0);
+      if(!Number.isSafeInteger(version) || version < 1 || !String(latest.instructions || '').trim()) throw new Error('this company version is unavailable.');
+      return api('/api/bots/' + encodeURIComponent(copy.id)).then(function(local){
+        var current = local && local.data && local.data.bot;
+        var source = current && current.marketSource;
+        if(local.status !== 200 || !source || source.teamId !== teamId || source.botId !== bot.id) throw new Error('this local copy has changed.');
+        if(version <= Number(source.version || 0)) return current;
+        return createLibrarySkills(latest.skills).then(function(skillIds){
+          return api('/api/bots/' + encodeURIComponent(current.id), {method:'PUT', body:{
+            instructions: String(latest.instructions), skills: skillIds,
+            expectedInstructionsRevision: current.instructionsRevision,
+            marketSource: {teamId: teamId, botId: bot.id, version: version, folder: source.folder === true}
+          }}).then(function(saved){
+            if(saved.status !== 200 || !saved.data || !saved.data.bot) throw new Error(saved.data && (saved.data.message || saved.data.error) || 'try again.');
+            syncChatBotRecords((chatWs.botRecords || []).filter(function(record){ return String(record.id) !== String(saved.data.bot.id); }).concat([saved.data.bot]));
+            return loadAgents().then(function(){ return saved.data.bot; }, function(){ return saved.data.bot; });
+          });
+        });
+      });
     });
   }
 
@@ -14719,22 +16747,27 @@
     };
   }
 
+  // -> Promise<true when installed and opened>
   function installBotStoreBot(id){
-    if(!id || botStoreState.installingId) return;
+    if(!id || botStoreState.installingId) return Promise.resolve(false);
     var manifest = (botStoreState.entries || []).filter(function(entry){ return entry.id === id; })[0];
-    if(!manifest){ showBenchToast('That bot is unavailable right now'); return; }
+    if(!manifest){ showBenchToast('That bot is unavailable right now'); return Promise.resolve(false); }
     var already = botStoreInstalledAgentByName(manifest.bot && manifest.bot.name);
     if(already){
-      closeBotStorePane();
       navigateToAgentChat(already, true);
-      return;
+      return Promise.resolve(true);
     }
+    // A template's model is a placeholder: the bot runs on the person's chosen
+    // model, the same as a bot they create or get from a company.
+    var model = selectedConnectedBotModel();
+    if(!model){ showBenchToast('Could not install bot: connect and choose a model first.'); return Promise.resolve(false); }
     botStoreState.installingId = id;
-    if(chatInfo.mode === 'bot-store') renderChatInfoPane();
-    api('/api/bots/catalog/' + encodeURIComponent(id)).then(function(res){
+    return api('/api/bots/catalog/' + encodeURIComponent(id)).then(function(res){
       if(res.status !== 200 || !res.data || !res.data.bot) throw new Error('manifest unavailable');
       var freshManifest = res.data;
-      return api('/api/bots', {method:'POST', body: freshManifest.bot}).then(function(createRes){
+      return createLibrarySkills(freshManifest.skills).then(function(skillIds){
+        return api('/api/bots', {method:'POST', body: Object.assign({}, freshManifest.bot, {model: model}, skillIds.length ? {skills: skillIds} : {})});
+      }).then(function(createRes){
         if(createRes.status !== 201 || !createRes.data || !createRes.data.bot){
           throw new Error(createRes.data && (createRes.data.message || createRes.data.error) || 'install failed');
         }
@@ -14745,21 +16778,20 @@
           });
           createdBotRecords.push(created);
           syncChatBotRecords(createdBotRecords);
-          if(hubWorkspace())chatWs.myBotRecords=(chatWs.myBotRecords||[]).concat(created);
           chatWs.nativeConversations.push(conversation);
           applyNativeConversationList(chatWs.nativeConversations);
           chatRoomState(conversation.id).localWelcome = buildBotStoreWelcomeMessage(conversation.id, created, freshManifest.welcome);
           botStoreState.installingId = null;
-          closeBotStorePane();
           renderChatSidebar();
           renderChatHeaderBar();
           loadChatRoom(conversation.id, 'agent', created.name);
+          return true;
         });
       });
     }).catch(function(err){
       botStoreState.installingId = null;
-      if(chatInfo.mode === 'bot-store') renderChatInfoPane();
       showBenchToast('Could not install bot: ' + (err && err.message ? err.message : 'please try again.'));
+      return false;
     });
   }
 
@@ -14779,7 +16811,8 @@
     var places = bench ? agentDepartments(bench).length : 0;
     return '<section class="cip-section"><div class="cip-routines-head"><span class="cip-routines-title">Bot settings</span></div>' +
       row('Model', '<span id="cipModelValue">' + esc(tags ? tags.textContent.trim() : '') + '</span>', 'data-bot-setting="model"') +
-      (agent ? row('Brief', '', 'data-bot-setting="edit"') + row('Workplaces', places ? String(places) : '', 'data-bot-setting="edit"') + row('Avatar color', color, 'data-bot-setting="edit"') : '') + '</section>';
+      (agent ? row('Instructions', '', 'data-bot-setting="edit"') + row('Workplaces', places ? String(places) : '', 'data-bot-setting="edit"') + row('Avatar color', color, 'data-bot-setting="edit"') : '') +
+      (bench && !hubWorkspace() ? '<button type="button" class="cip-setting-row cip-setting-danger" data-bot-setting="archive"><span class="cip-setting-label">Archive bot</span></button>' : '') + '</section>';
   }
   // The same editor the details pane opens, from the conversation's menu.
   function openActiveBotSettings(){
@@ -14791,6 +16824,57 @@
       openEditCinema(bench.id);
     });
   }
+  // In Bot settings, a bot's skills show as folders. Clicking a file edits it
+  // right there and saves it into the skill's folder, for every bot that
+  // carries the skill. skills: the folders on screen; onSaved redraws them.
+  function beginSkillFileEdit(target, skills, onSaved){
+    if(target.hidden) return;
+    var editor = document.createElement('div');
+    editor.className = 'bot-card-editor';
+    editor.innerHTML = '<textarea class="bot-market-input mono" aria-label="' + esc(target.getAttribute('data-file-path')) + '"></textarea>'
+      + '<div class="bot-card-editor-actions"><span class="bot-card-editor-hint">⌘Enter to save · Esc to cancel</span>'
+      + '<button type="button" class="bot-market-btn" data-card-cancel>Cancel</button><button type="button" class="bot-market-btn primary" data-card-save>Save</button></div>'
+      + '<div class="bot-market-error" role="alert"></div>';
+    var field = editor.querySelector('textarea');
+    field.value = target.textContent;
+    field.rows = Math.min(24, Math.max(6, field.value.split('\n').length + 1));
+    target.hidden = true;
+    target.insertAdjacentElement('afterend', editor);
+    field.focus();
+    function done(){ editor.remove(); target.hidden = false; }
+    function save(){
+      if(field.value === target.textContent){ done(); return; }
+      var saveBtn = editor.querySelector('[data-card-save]');
+      saveBtn.disabled = true; saveBtn.textContent = 'Saving…';
+      saveSkillFile(skills, target.getAttribute('data-skill-id'), target.getAttribute('data-file-path'), field.value).then(onSaved, function(error){
+        saveBtn.disabled = false; saveBtn.textContent = 'Save';
+        editor.querySelector('.bot-market-error').textContent = error && error.message || 'That didn\'t save. Try again.';
+      });
+    }
+    editor.querySelector('[data-card-cancel]').addEventListener('click', done);
+    editor.querySelector('[data-card-save]').addEventListener('click', save);
+    field.addEventListener('keydown', function(event){
+      if(event.key === 'Escape'){ event.preventDefault(); event.stopPropagation(); done(); }
+      else if(event.key === 'Enter' && (event.metaKey || event.ctrlKey)){ event.preventDefault(); save(); }
+    });
+  }
+  // SKILL.md is the skill's body; any other file is saved with the rest.
+  // -> Promise<the saved skill, also put back in skills>
+  function saveSkillFile(skills, skillId, path, value){
+    var index = skills.map(function(item){ return item.id; }).indexOf(skillId), skill = skills[index];
+    if(!skill) return Promise.reject(new Error('This skill isn\'t available right now.'));
+    var main = /^skill\.md$/i.test(path);
+    var update = {name: skill.name, description: skill.description || '', body: main ? value : skill.body};
+    if(!main) update.files = (skill.files || []).map(function(file){ return {path: file.path, body: file.path === path ? value : file.body}; });
+    return api('/api/skills/' + encodeURIComponent(skillId), {method:'PUT', body: update}).then(function(res){
+      if(res.status !== 200) throw new Error(res.data && (res.data.message || res.data.error) || 'That didn\'t save. Try again.');
+      return api('/api/skills/' + encodeURIComponent(skillId));
+    }).then(function(res){
+      if(res.status === 200 && res.data && res.data.skill) skills[index] = res.data.skill;
+      return skills[index];
+    });
+  }
+
   function bindDetailsBotSettings(pane, agent){
     els('[data-bot-setting]', pane).forEach(function(button){
       button.addEventListener('click', function(event){
@@ -14800,9 +16884,11 @@
           if(picker) picker.click();
           return;
         }
+        var archive = button.getAttribute('data-bot-setting') === 'archive';
         loadBenchAgents().then(function(){
           var bench = detailsBotRecord(agent);
           if(!bench){ showBenchToast('Bot editor is unavailable right now'); return; }
+          if(archive) return deleteBenchAgent(bench);
           openEditCinema(bench.id);
           chatInfo.editFromDetails = chatInfo.mode === 'agent-edit';
         });
@@ -14817,8 +16903,8 @@
       restorePluginShell();
       chatInfo.mode = 'automations';
     }
-    var specialMode = chatInfo.mode === 'plugins' || chatInfo.mode === 'agents' || chatInfo.mode === 'agent-edit' || chatInfo.mode === 'automation-detail' || chatInfo.mode === 'bot-store' || chatInfo.mode === 'skills';
-    if(!STYLED_SKIN || !chatInfo.open || (!chatWs.activeRoomId && chatInfo.mode !== 'agents' && chatInfo.mode !== 'plugins' && chatInfo.mode !== 'agent-edit' && chatInfo.mode !== 'bot-store' && chatInfo.mode !== 'skills') || (!specialMode && !isInfoPaneAvailable())){
+    var specialMode = chatInfo.mode === 'plugins' || chatInfo.mode === 'agents' || chatInfo.mode === 'agent-edit' || chatInfo.mode === 'automation-detail';
+    if(!STYLED_SKIN || !chatInfo.open || (!chatWs.activeRoomId && chatInfo.mode !== 'agents' && chatInfo.mode !== 'plugins' && chatInfo.mode !== 'agent-edit') || (!specialMode && !isInfoPaneAvailable())){
       restorePluginShell();
       pane.classList.remove('open', 'agents-open', 'agent-edit-open', 'automation-detail-open', 'bot-store-open');
       pane.innerHTML = '';
@@ -14826,10 +16912,6 @@
     }
     if(chatInfo.mode === 'agent-edit'){
       renderStyledAgentEditPane(pane);
-      return;
-    }
-    if(chatInfo.mode === 'bot-store'){
-      renderBotStorePane(pane);
       return;
     }
     if(chatInfo.mode === 'automation-detail'){
@@ -14849,10 +16931,6 @@
       renderManageAgentsPane(pane);
       return;
     }
-    if(chatInfo.mode === 'skills'){
-      renderSkillsUtilityPane(pane);
-      return;
-    }
     if(chatInfo.mode === 'plugins'){
       var shell = getPluginShell();
       pane.setAttribute('aria-label', 'Connected apps');
@@ -14861,12 +16939,14 @@
       pane.innerHTML = '<div class="cip-pane-head styled-plugin-pane-head"><span class="cip-pane-title">Connected apps</span><span class="cip-pane-spacer" aria-hidden="true"></span><div class="cip-pane-actions">' +
         '<button type="button" class="cip-pane-btn" id="styledPluginPaneClose" aria-label="Close connected apps" title="Close connected apps"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 5 7 7-7 7"></path></svg></button></div></div>';
       if(shell) pane.appendChild(shell);
+      if(window.MiaMcpAppsUI) window.MiaMcpAppsUI.load();
       var pluginClose = el('#styledPluginPaneClose', pane);
       if(pluginClose) pluginClose.addEventListener('click', closePluginPane);
       return;
     }
     pane.classList.remove('plugins-open', 'agents-open', 'automation-detail-open', 'bot-store-open');
     pane.setAttribute('aria-label', 'Details');
+    if(companyBotForRoom(chatWs.activeRoomId)) return renderCompanyBotDetails(pane);
     var agent = chatWs.activeKind === 'agent'
       ? chatWs.allAgents.filter(function(a){ return a.roomId === chatWs.activeRoomId || a.nativeConversationId === chatWs.activeRoomId || a.name === chatWs.activeLabel; })[0]
       : null;
@@ -14889,11 +16969,12 @@
     chatInfo.filesKey = JSON.stringify([chatWs.activeRoomId, fileRows.map(function(row){ return row.id; })]);
     pane.innerHTML = '<div class="cip-pane-head"><span class="cip-pane-title">' + esc(name) + '</span><span class="cip-pane-spacer" aria-hidden="true"></span><div class="cip-pane-actions">' +
       '<button type="button" class="cip-pane-btn" id="chatInfoClose" aria-label="Hide details" title="Hide details"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 5 7 7-7 7"></path></svg></button></div></div>' +
-      '<div class="cip-details">' + detailsFilesHtml(fileRows) +
+      '<div class="cip-details">' + detailsCopiesHtml() + detailsFilesHtml(fileRows) +
       '<section class="cip-section"><div class="cip-routines-head"><span class="cip-routines-title">Automations</span>' +
       '<button type="button" class="cip-routines-add" id="chatInfoAddRoutineTop" aria-label="Add automation">+</button></div>' +
       (running || routines ? '<div class="cip-routine-list">' + running + routines + '</div>' : '<div class="cip-section-empty">No automations yet.</div>') + '</section>' +
       detailsBotSettingsHtml(agent) + '</div>';
+    bindDetailsCopies(pane);
     bindDetailsFiles(pane, fileRows);
     bindDetailsBotSettings(pane, agent);
     var close = el('#chatInfoClose', pane);
@@ -14910,6 +16991,55 @@
     el('#chatInfoAddRoutineTop', pane).addEventListener('click', function(){
       if(!agent) return showBenchToast('Open a bot conversation to add an automation.');
       if(!openAutomationDetail(agent.id, null, true)) showBenchToast('This bot already has 10 automations.');
+    });
+  }
+
+  // A company bot chat's details: the same pane as a Solo bot chat, with what
+  // a member can see of someone else's bot (its instructions and
+  // skills, where it is) in place of the automations, which belong to its owner.
+  var companyBotDefinitions = {};
+  function companyBotForRoom(roomId){
+    var channel = inHubRoom() && roomId ? hubChannel(roomId) : null;
+    if(!channel || channel.kind !== 'bot' || !channel.bot) return null;
+    var id = String(channel.bot.source_bot_id || channel.bot.id || '');
+    return (hubChat.companyBots || []).filter(function(bot){ return bot.botIds.indexOf(id) >= 0; })[0] || {name: channel.bot.name || 'Bot', botIds: [id], channels: [], places: []};
+  }
+  function renderCompanyBotDetails(pane){
+    var bot = companyBotForRoom(chatWs.activeRoomId);
+    var place = (bot.places || []).filter(function(item){ return !!hubChannel(item.channelId); })[0] || (bot.places || [])[0];
+    var key = place ? place.channelId + '/' + place.botId : '';
+    var loaded = key ? companyBotDefinitions[key] : {definition: null};
+    if(key && !loaded){
+      companyBotDefinitions[key] = {loading: true};
+      hubCall('GET', hubPath() + '/channels/' + place.channelId + '/bots/' + place.botId + '/definition').then(function(result){
+        companyBotDefinitions[key] = {definition: result && result.definition || null};
+      }).catch(function(){ companyBotDefinitions[key] = {failed: true}; }).then(function(){
+        if(chatInfo.open && companyBotForRoom(chatWs.activeRoomId) === bot) renderChatInfoPane();
+      });
+      loaded = companyBotDefinitions[key];
+    }
+    var definition = loaded && loaded.definition;
+    var about = loaded && loaded.loading ? '<div class="cip-section-empty">Loading…</div>'
+      : !definition ? '<div class="cip-section-empty">' + (loaded && loaded.failed ? 'Couldn\'t load this bot\'s instructions.' : 'This bot has no instructions yet.') + '</div>'
+      : '<details class="cip-bot-instructions"><summary>Instructions</summary><div class="cip-bot-text">' + mdLite(definition.instructions || '') + '</div></details>' +
+        (definition.skills || []).map(function(skill){
+          return '<details class="cip-bot-instructions"><summary>Skill: ' + esc(skill.name) + '</summary>' + (skill.description ? '<p>' + esc(skill.description) + '</p>' : '') + '<div class="cip-bot-text">' + mdLite(skill.body || '') + '</div></details>';
+        }).join('');
+    var where = (bot.channels || []).map(function(channel){ return '#' + esc(channel.name || 'channel'); }).join(', ');
+    var fileRows = chatFileRows();
+    pane.classList.add('open');
+    chatInfo.filesKey = JSON.stringify([chatWs.activeRoomId, fileRows.map(function(row){ return row.id; })]);
+    pane.innerHTML = '<div class="cip-pane-head"><span class="cip-pane-title">' + esc(bot.name) + '</span><span class="cip-pane-spacer" aria-hidden="true"></span><div class="cip-pane-actions">' +
+      '<button type="button" class="cip-pane-btn" id="chatInfoClose" aria-label="Hide details" title="Hide details"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 5 7 7-7 7"></path></svg></button></div></div>' +
+      '<div class="cip-details">' + detailsFilesHtml(fileRows) +
+      '<section class="cip-section"><div class="cip-routines-head"><span class="cip-routines-title">About this company bot</span></div>' +
+      '<div class="cip-section-empty">Runs on the computer of whoever asks it, with that person\'s own apps and sign-ins' + (where ? ', in ' + where : '') + '.</div>' + about + '</section></div>';
+    bindDetailsFiles(pane, fileRows);
+    el('#chatInfoClose', pane).addEventListener('click', function(){
+      chatInfo.open = false;
+      localStorage.setItem('styledInfoPaneOpen', '0');
+      renderChatInfoPane();
+      renderChatHeaderBar();
     });
   }
 
@@ -15127,7 +17257,7 @@
         var channel=hubChannel(chatWs.activeRoomId), rect=event.currentTarget.getBoundingClientRect();
         if(!channel)return;
         if(hubChannelMenu){closeHubChannelMenu();return;}
-        openHubChannelMenu(channel,rect.right-200,rect.bottom+4);
+        openHubChannelMenu(channel,rect.right,rect.bottom+4,'here');
       });
       if(el('#chatMobileBack'))el('#chatMobileBack').addEventListener('click',closeMobileChatRoom);
       return;
@@ -15154,9 +17284,9 @@
     // browser, so closing them here tore the editor down the moment
     // openProfile re-rendered this header after opening it.
     var collabMode = document.body.classList.contains('browser-collab-mode');
-    var collabOverlayMode = chatInfo.mode === 'agent-edit' || chatInfo.mode === 'bot-store' || chatInfo.mode === 'automation-detail';
+    var collabOverlayMode = chatInfo.mode === 'agent-edit' || chatInfo.mode === 'automation-detail';
     if(collabMode && !collabOverlayMode) chatInfo.open = false;
-    else if(!collabMode && STYLED_SKIN && chatInfo.mode !== 'plugins' && chatInfo.mode !== 'agents' && chatInfo.mode !== 'agent-edit' && chatWs.activeKind === 'agent') chatInfo.open = !isMobileChat() && chatInfoOpenPreference();
+    else if(!collabMode && STYLED_SKIN && chatInfo.mode !== 'plugins' && chatInfo.mode !== 'agents' && chatInfo.mode !== 'agent-edit' && chatWs.activeKind === 'agent') chatInfo.open = !isMobileChat() && (chatInfoOpenPreference() || (typeof activeBotHasWorkingCopies === 'function' && activeBotHasWorkingCopies()));
     if(STYLED_SKIN && chatInfo.mode !== 'plugins' && chatInfo.mode !== 'agents' && chatInfo.mode !== 'agent-edit' && !isInfoPaneAvailable()) chatInfo.open = false;
     syncSidebarToolButtons();
     // Official channels use a square initials mark. The owner's personal avatar
@@ -15168,19 +17298,18 @@
       : '<span class="ch-mark dm">' + ((chatWs.activeKind === 'agent' || chatWs.activeKind === 'agent-setup') ? (chatWs.activeKind === 'agent-setup' ? agentSetupAvatarHtml(24, headerMiaIsWorking ? 'activity' : null, true) : agentAvatarHtml(chatWs.activeLabel, null, 24, headerMiaIsWorking ? 'activity' : null, null, !channelMenuKind())) : esc(benchMark(chatWs.activeLabel || '?'))) + '</span>';
     var title = chatWs.activeLabel;
     var rosterData = chatRosterData();
-    var rosterChips = renderChatRosterChips(rosterData);
     var rosterOverlay = chatRoster.open ? renderChatRosterPanel(rosterData) : '';
     var conversationActions = renderConversationHeaderActions();
     var titleHtml = '<span class="channel-header-title" role="heading" aria-level="1">' + esc(title) + '</span>';
     var menuHtml = channelMenuKind() ? '<div class="channel-menu' + (channelMenu.open ? ' open' : '') + '" id="channelMenu" role="menu">' + (channelMenu.open ? renderChannelMenuHtml() : '') + '</div>' : '';
-    var titleButtonHtml = channelMenuKind()
+    var titleButtonHtml = channelMenuKind() || chatRosterMenuKinds(rosterData).length
       ? '<button type="button" class="ch-title-btn" id="channelTitleBtn" aria-haspopup="menu" aria-controls="channelMenu" aria-expanded="' + (channelMenu.open ? 'true' : 'false') + '">' + markHtml + titleHtml + '<span class="ch-title-caret" aria-hidden="true">&#9662;</span></button>'
       : markHtml + titleHtml;
     if(STYLED_SKIN){
       var mobileBackBtn = '<button type="button" class="ch-mobile-back" id="chatMobileBack" aria-label="Back to chats">' +
         '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"></path></svg></button>';
       header.innerHTML = '<div class="ch-left">' + mobileBackBtn + '<div class="ch-title-row">' + titleButtonHtml + '</div></div>' +
-        '<div class="ch-right">' + rosterChips + conversationActions + rosterOverlay + '</div>';
+        '<div class="ch-right">' + conversationActions + rosterOverlay + '</div>';
       var mobileBack = el('#chatMobileBack', header);
       if(mobileBack) mobileBack.addEventListener('click', closeMobileChatRoom);
       wireChannelMenu(header);
@@ -15193,7 +17322,7 @@
     // Export sits in the header per the mock, but there's nothing to export
     // yet — it's a quiet no-op, never a fake download.
     header.innerHTML = '<div class="ch-left"><div class="ch-title-row">' + titleButtonHtml + menuHtml + '</div></div>' +
-      '<div class="ch-right">' + rosterChips + conversationActions + rosterOverlay + '<button type="button" class="ch-export-btn" id="chatExportBtn">Export</button></div>';
+      '<div class="ch-right">' + conversationActions + rosterOverlay + '<button type="button" class="ch-export-btn" id="chatExportBtn">Export</button></div>';
     wireChannelMenu(header);
     wireChatRosterControls(header, rosterData);
     wireConversationHeaderActions(header);
@@ -15362,12 +17491,12 @@
   function renderDeptAgentSelector(){
     if(inHubRoom()){
       setComposerBoundState(!!chatWs.activeRoomId && chatWs.configured!==false);
-      // Attach, Google Drive and the model menu work the same as in Solo. A
-      // Drive file is shared as a link chip; each teammate opens it with their
-      // own Google access. Shared bots run without Google tools, so they do not
-      // read it on anyone's behalf. Dictation is not offered here yet.
-      ['#ccMicBtn'].forEach(function(selector){var node=el(selector);if(node){node.disabled=true;node.style.display='none';}});
-      ['#ccPlusBtn','#ccModelBtn','#ccDriveBtn'].forEach(function(selector){var node=el(selector);if(node){node.disabled=false;node.style.display='';}});
+      // Attach, Google Drive, dictation and the model menu work the same as in
+      // Solo. A Drive file is shared as a link chip; each teammate opens it with
+      // their own Google access. Shared bots run without Google tools, so they
+      // do not read it on anyone's behalf. Dictation stays on this computer and
+      // only types into the message box.
+      ['#ccPlusBtn','#ccModelBtn','#ccDriveBtn','#ccMicBtn'].forEach(function(selector){var node=el(selector);if(node){node.disabled=false;node.style.display='';}});
       var openChannel=hubChannel(chatWs.activeRoomId);
       var input=el('#ccInput');if(input)input.placeholder=hubPrivateConversation(openChannel) ? 'Message '+hubChannelTitle(openChannel) : 'Message this shared channel';
       setComposerBlocked(hubDmWithFormerMember(openChannel) ? 'This account has been deactivated.' : '');
@@ -15622,13 +17751,15 @@
     var input = el('#ccInput');
     if(!suggestion || !input) return;
     var mentionOpen = typeof chatMention !== 'undefined' && chatMention.open;
-    var show = !inHubRoom() && chatWs.activeKind !== 'agent-setup' && agentSuggestionsEnabled() && !!chatWs.activeRoomId && chatWs.configured !== false && !mentionOpen && !input.value.trim();
+    var show = !composerThreadRoot() && chatWs.activeKind !== 'agent-setup' && agentSuggestionsEnabled() && !!chatWs.activeRoomId && chatWs.configured !== false && !mentionOpen && !input.value.trim();
     var text = suggestion.querySelector('span');
     var suggested = chatInlineSuggestionText();
     if(text) text.textContent = suggested;
     show = show && !!suggested;
     suggestion.hidden = !show;
     suggestion.setAttribute('aria-hidden', show ? 'false' : 'true');
+    // The suggestion is the empty-box prompt; a channel's own placeholder would draw under it.
+    input.classList.toggle('cc-input-suggesting', show);
   }
 
   // Detailed output includes additional execution progress; concise output
@@ -15699,9 +17830,20 @@
     renderComposerTaskControl();
   }
 
+  // A reply starting or ending moves its bot between Working and the rest,
+  // so the sidebar repaints once after the change, not on every event.
+  var sidebarThinkingRenderTimer = null;
+  function scheduleSidebarThinkingRender(){
+    if(sidebarThinkingRenderTimer) return;
+    sidebarThinkingRenderTimer = setTimeout(function(){
+      sidebarThinkingRenderTimer = null;
+      renderChatSidebar();
+    }, 0);
+  }
   function stopChatThinking(roomId){
     var state = chatRoomState(roomId);
     if(state.thinkingTimer){ clearTimeout(state.thinkingTimer); state.thinkingTimer = null; }
+    if(state.thinking) scheduleSidebarThinkingRender();
     state.thinking = false;
     state.thinkingSince = null;
     state.thinkingAgentName = null;
@@ -15710,6 +17852,7 @@
   }
   function startChatThinking(roomId){
     var state = chatRoomState(roomId);
+    if(!state.thinking) scheduleSidebarThinkingRender();
     state.thinking = true;
     state.thinkingSince = Date.now();
     if(chatWs.activeRoomId === roomId){ renderChatHeaderBar(); renderChatThread(); }
@@ -15868,11 +18011,17 @@
     chatRoster.open = null;
     clearChatAttention(roomId);
     if((chatWs.native || chatWs.nativeSocket) && chatWs.nativeSocketConversationId !== roomId) closeNativeChatSocket();
+    // The composer comes back from a thread first, so the room's own draft swaps.
+    placeChatComposer(null, null);
     swapChatDraft(chatWs.activeRoomId, roomId);
     chatWs.activeRoomId = roomId;
     chatWs.activeRoomWorkspace = activeWorkspaceKey;
     chatWs.activeKind = kind;
+    // A thread belongs to its room: switching rooms shows the new room's
+    // open thread, or none, right away rather than after its first render.
+    syncChatThreadPanel();
     chatWs.activeLabel = label;
+    if(typeof startBotCopiesWatch === 'function'){ startBotCopiesWatch(); setTimeout(loadBotCopies, 0); }
     if(chatModelPicker && typeof chatModelPicker.showChatSelection === 'function') chatModelPicker.showChatSelection();
     if(roomId !== AGENT_SETUP_ROOM_ID) saveActiveChatLocation(roomId);
     rememberAgentChat(roomId);
@@ -15927,6 +18076,13 @@
       }
       state.historyInitialized = true;
       state.sidebarPreviewLoaded = true;
+      // The local thinking row only bridges a send to the first worker event.
+      // One that came while this chat was closed and the watch socket was
+      // down (asleep; it replays no history) is only in this page, and the
+      // chat socket below subscribes after it, so retire the row here.
+      if(state.thinking && rawEvents.some(function(event){
+        return (event.senderType === 'agent' || event.senderType === 'bot') && (Date.parse(event.createdAt) || 0) >= Number(state.thinkingSince || 0);
+      })) stopChatThinking(roomId);
       connectNativeChatSocket(roomId);
       renderChatSidebar();
       if(chatWs.activeRoomId === roomId) renderChatThread();
@@ -15939,7 +18095,7 @@
   }
 
   function selectAgentRoom(agent, canNavigate){
-    if(hubWorkspace())return agent && agent.id!=='gateway' ? openTeamBotChat(agent) : Promise.resolve();
+    if(hubWorkspace())return !agent ? Promise.resolve() : agent.id==='gateway' ? openTeamMiaChat() : openTeamBotChat(agent);
     var generation = chatWs.navigationGeneration = Number(chatWs.navigationGeneration || 0) + 1;
     function current(){ return chatWs.navigationGeneration === generation && (!canNavigate || canNavigate()); }
     if(!current()) return;
@@ -16032,6 +18188,7 @@
     var pendingMsg = {
       id: 'pending-' + Date.now(),
       sender: chatSenderLabel(),
+      continuePressed: !!(extraMetadata && extraMetadata.continueCard === true),
       body: String(text || ''),
       ts: Date.now(),
       pending: true,
@@ -16056,7 +18213,7 @@
     state.thinkingAgentName = thinkingAgentName;
     var content = {text: text};
     if(preparedAttachment && preparedAttachment.attachment){
-      content.attachments = [preparedAttachment.attachment];
+      content.attachments = preparedAttachment.attachments || [preparedAttachment.attachment];
     }
     // A running dispatch already owns the animated progress row. A steering
     // message stays sendable, but must not create a second thinking bubble.
@@ -16171,8 +18328,11 @@
     flow.controller = null;
   }
 
+  // Flow draws the draft of its own chat itself and is told here when it changed.
+  var miaBotDraftWatch = {};
   function renderMiaBotDraftRoom(roomId){
     if(chatWs.activeRoomId === roomId) renderChatThread();
+    if(miaBotDraftWatch[roomId]) miaBotDraftWatch[roomId]();
   }
 
   // Opens the card for the newest pending request Mia made in this chat,
@@ -16191,21 +18351,29 @@
   function syncMiaBotSetupRequest(roomId, state){
     if(state.botDraft) return;
     var message = pendingMiaBotSetupMessage(state);
-    if(!message || startedMiaBotSetupRequests[message.nativeEvent.id]) return;
-    var request = message.nativeEvent.metadata.botSetupRequest;
+    if(message) openMiaBotDraft(roomId, message.nativeEvent);
+  }
+
+  // Starts the draft for a reply of Mia's that asks for a bot, in the chat
+  // whose card shows it. Mia's own chat and Flow both start it here.
+  function openMiaBotDraft(roomId, event){
+    var state = chatRoomState(roomId);
+    var request = event && event.metadata && event.metadata.botSetupRequest;
+    if(state.botDraft || !request || request.status !== 'pending' || !event.id || startedMiaBotSetupRequests[event.id]) return null;
     var requester = String(request.requestedBy || '').toLowerCase();
-    if(requester && currentUser && requester !== String(currentUser).toLowerCase()) return;
-    startedMiaBotSetupRequests[message.nativeEvent.id] = true;
-    state.botDraft = {
+    if(requester && currentUser && requester !== String(currentUser).toLowerCase()) return null;
+    startedMiaBotSetupRequests[event.id] = true;
+    var flow = state.botDraft = {
       intent: String(request.request || '').slice(0, MAX_BOT_BRIEF_CHARS),
-      sourceEventId: message.nativeEvent.id,
+      sourceEventId: event.id,
       turns: [], draft: null, phase: 'interpreting', error: '',
       created: null, conversation: null, requestId: 0, controller: null, timer: null
     };
     // Start after this render finishes; the request re-renders the room.
     setTimeout(function(){
-      if(chatRoomState(roomId).botDraft === state.botDraft) requestMiaBotDraft(roomId, state.botDraft);
+      if(chatRoomState(roomId).botDraft === flow) requestMiaBotDraft(roomId, flow);
     }, 0);
+    return flow;
   }
 
   function answerMiaBotSetupRequest(roomId, flow, decision, botId){
@@ -16288,11 +18456,15 @@
     createBotFromSetupPayload(prepared.payload, controller ? {signal:controller.signal} : {}, flow).then(function(result){
       if(stale()) return;
       clearMiaBotDraftRequest(flow, false);
+      adoptCreatedBot(result.created, result.conversation);
+      // The bot exists but its chat cannot open here: offer "Open bot chat"
+      // again instead of an Open button that does nothing.
+      if(!createdBotChatOpens(result.conversation)) return fail(botCreationRecoveryMessage(flow));
       flow.created = result.created;
       flow.conversation = result.conversation;
+      flow.createdAtMs = Date.now();
       flow.phase = 'created';
       answerMiaBotSetupRequest(roomId, flow, 'accepted', result.created && result.created.id);
-      adoptCreatedBot(result.created, result.conversation);
       flow.automationHandedOff = handOffAgentSetupAutomation(result.conversation.id, flow.draft);
       if(!flow.automationHandedOff) chatRoomState(result.conversation.id).localWelcome = buildAgentSetupWelcomeMessage(result.conversation.id, result.created, flow.draft);
       renderMiaBotDraftRoom(roomId);
@@ -16341,7 +18513,10 @@
         name: 'Mia',
         tag: agentTagFor('Mia') || 'Agent',
         intro: 'Review the draft. Edit any field, then accept it.',
-        confirmCopy: 'Ready to create it?',
+        // The bot runs on the model picked in this chat; say which. A bot
+        // keeps a model but no effort, so name the model alone.
+        confirmCopy: 'Ready to create it?' + (selectedConnectedBotModel() && el('#ccModelTags') && el('#ccModelTags').getAttribute('data-model-label')
+          ? ' It will run on ' + el('#ccModelTags').getAttribute('data-model-label') + ', the model picked in this chat.' : ''),
         confirmLabel: 'Accept',
         busyLabel: 'Creating…',
         hideLater: true
@@ -16363,7 +18538,10 @@
     }
     var open = el('[data-mia-bot-open]', thread);
     if(open && flow.conversation && flow.created){
-      open.addEventListener('click', function(){ loadChatRoom(flow.conversation.id, 'agent', flow.created.name); });
+      open.addEventListener('click', function(){
+        if(!createdBotChatOpens(flow.conversation)) return showBenchToast('Couldn’t open ' + (flow.created.name || 'the bot') + '’s chat here. Open it from My Bots.');
+        loadChatRoom(flow.conversation.id, 'agent', flow.created.name);
+      });
     }
   }
 
@@ -16603,6 +18781,21 @@
     } else if(inHubRoom()){
       var disclosure=el('.cmp-confirm-text',pop);
       if(disclosure)disclosure.textContent=hubShareNotice(entry.label,workspaceLabel());
+      // Who can use it: the people of this channel, or one of the company's teams.
+      var teams=hubCompanyTeams.key===activeWorkspaceKey ? hubCompanyTeams.teams : null;
+      if(!teams){
+        var key=activeWorkspaceKey;
+        hubCall('GET',hubPath()+'/company-teams').then(function(result){return result.teams||[];},function(){return [];}).then(function(list){
+          hubCompanyTeams={key:key,teams:list};
+          if(list.length && chatMention.confirmEntry===entry && key===activeWorkspaceKey)renderMentionConfirm();
+        });
+      } else if(teams.length && disclosure){
+        disclosure.insertAdjacentHTML('afterend','<label class="cmp-confirm-access">Who can use it<select data-mention-access>'
+          +'<option value="">Everyone in #'+esc(chatWs.activeLabel||'this channel')+'</option>'
+          +teams.map(function(team){return '<option value="'+esc(team.id)+'"'+(chatMention.confirmAccess===team.id?' selected':'')+'>Only the '+esc(team.name)+' team</option>';}).join('')
+          +'</select></label>');
+        el('[data-mention-access]',pop).addEventListener('change',function(event){chatMention.confirmAccess=event.target.value;});
+      }
     }
     var addBtn = el('[data-mention-confirm="add"]', pop);
     var cancelBtn = el('[data-mention-confirm="cancel"]', pop);
@@ -16610,11 +18803,13 @@
     if(cancelBtn) cancelBtn.addEventListener('mousedown', function(e){ e.preventDefault(); cancelMentionConfirm(); });
   }
 
-  // Sharing gives the team its own copy of the bot's instructions.
+  // What adding a bot to a company means, said before it happens.
   function hubShareNotice(name, team){
-    return 'Share ' + name + ' with ' + team + '? The company gets its own copy: everyone can see its instructions and use it, and it is no longer linked to your Solo ' + name + '. Skills, automations and memories stay with you. An admin approves it once.';
+    return 'You are bringing ' + name + ' to ' + team + '. Everyone who can use it sees its instructions and skills, so check they hold nothing personal. Automations and memories stay with you. Once shared, only a company admin can remove it.';
   }
+  var hubCompanyTeams={key:'',teams:null};
   function cancelMentionConfirm(){
+    chatMention.confirmAccess = '';
     chatMention.confirmEntry = null;
     chatMention.confirmBusy = false;
     renderMentionPopover();
@@ -16639,9 +18834,9 @@
       if(entry.kind!=='agent'){cancelMentionConfirm();return;}
       var workspace=activeWorkspaceKey,generation=chatWs.navigationGeneration;
       function currentHubShare(){return workspace===activeWorkspaceKey && roomId===chatWs.activeRoomId && generation===chatWs.navigationGeneration && chatWs.configured!==false;}
-      shareBotToHubChannel(workspace.slice(4),roomId,entry.id).then(function(published){
+      shareBotToHubChannel(workspace.slice(4),roomId,entry.id,chatMention.confirmAccess?{access:{kind:'teams',team_ids:[chatMention.confirmAccess]}}:null).then(function(published){
         if(!currentHubShare())return;
-        return refreshHubBotState(roomId,true).then(function(){if(!currentHubShare())return;insertMentionText(Object.assign({},entry,{inChat:true}));closeMentionPopover();showBenchToast(hubBotJoinedMessage(entry.label,chatWs.activeLabel||'this channel',published));});
+        return refreshHubBotState(roomId,true).then(function(){if(!currentHubShare())return;insertMentionText(Object.assign({},entry,{inChat:true}));closeMentionPopover();showBenchToast(hubBotJoinedMessage(entry.label,chatWs.activeLabel||'this channel'));});
       }).catch(function(error){if(currentHubShare()){showBenchToast(error.message);cancelMentionConfirm();}}).finally(function(){if(currentHubShare())chatMention.confirmBusy=false;});
       return;
     }
@@ -16706,52 +18901,78 @@
     renderChatSuggestions(); // was deferred while the popover was open
   }
 
-  // Slash commands the composer offers. Hermes runs goal/compact on
+  // Slash commands the composer offers. Hermes runs goal/loop/compact on
   // the chat's own session (Mia's, or a bot's own chat); /clear is a composer action that starts a
   // new conversation and never reaches the backend.
   var COMPOSER_SLASH_COMMANDS = [
     {name: 'goal', args: '<what to achieve>', desc: 'Keep working until it is done'},
+    {name: 'loop', args: '[5m] <what to repeat>', desc: 'Repeat this on a timer while Mia is open'},
     {name: 'compact', args: '', desc: 'Summarize earlier messages to free up context'},
     {name: 'clear', args: '', desc: 'Start a new conversation'}
   ];
-  var HERMES_SLASH_COMMAND_NAMES = ['goal', 'compact', 'compress'];
+  var HERMES_SLASH_COMMAND_NAMES = ['goal', 'loop', 'compact', 'compress'];
 
-  // The newest goal snapshot Hermes attached to one of Mia's or the bot's
-  // messages in this room: an object, null once cleared, or undefined when no
-  // goal was ever set. Anyone can put metadata on their own message, so only
-  // agent and bot events count.
-  function roomGoalState(roomId){
+  // The newest goal or loop snapshot Hermes attached to one of Mia's or the
+  // bot's messages in this room: an object, null once cleared, or undefined
+  // when none was ever set. Anyone can put metadata on their own message, so
+  // only agent and bot events count.
+  function roomGoalState(roomId, name){
+    var key = name || 'goal';
     var messages = roomId ? chatRoomState(roomId).messages : [];
     for(var i = messages.length - 1; i >= 0; i--){
       var event = messages[i].nativeEvent;
       var metadata = event && (event.senderType === 'agent' || event.senderType === 'bot') && event.metadata;
-      if(metadata && Object.prototype.hasOwnProperty.call(metadata, 'goal')) return metadata.goal;
+      if(metadata && Object.prototype.hasOwnProperty.call(metadata, key)) return metadata[key];
     }
     return undefined;
   }
 
-  // Shows a running or paused goal above the composer. The goal keeps
-  // working after the user leaves the chat, so its controls stay in reach.
+  // "every 5m", "every 1h 30m", or "at its own pace" for a loop that picks its own waits.
+  function loopCadenceText(loop){
+    if(loop.mode === 'self_paced') return 'at its own pace';
+    var seconds = Math.round(Number(loop.interval_seconds) || 0);
+    if(seconds <= 0) return '';
+    var parts = [[3600, 'h'], [60, 'm'], [1, 's']].map(function(unit){
+      var count = Math.floor(seconds / unit[0]);
+      seconds -= count * unit[0];
+      return count ? count + unit[1] : '';
+    }).filter(Boolean);
+    return 'every ' + parts.join(' ');
+  }
+
+  // Shows a running or paused goal, and a running or paused loop, above the
+  // composer. Both keep working after the user leaves the chat, so their
+  // controls stay in reach.
   function renderGoalChip(){
-    var chip = el('#ccGoalChip');
+    var offered = chatWs.activeKind === 'agent' && composerSlashCommands().length;
+    var goal = offered ? roomGoalState(chatWs.activeRoomId) : null;
+    var loop = offered ? roomGoalState(chatWs.activeRoomId, 'loop') : null;
+    var live = function(state, title){ return !!(state && title && (state.status === 'active' || state.status === 'paused')); };
+    drawControlChip('#ccGoalChip', 'goal', live(goal, goal && goal.title) ? {
+      label: 'Goal', title: goal.title, paused: goal.status === 'paused', end: 'clear', endLabel: 'Clear',
+      note: Number(goal.max_turns) > 0 ? 'turn ' + (Number(goal.turns_used) || 0) + '/' + Number(goal.max_turns) : ''
+    } : null);
+    drawControlChip('#ccLoopChip', 'loop', live(loop, loop && loop.prompt) ? {
+      label: 'Loop', title: loop.prompt, paused: loop.status === 'paused', end: 'stop', endLabel: 'Stop',
+      note: [loopCadenceText(loop), Number(loop.times) > 0 ? 'run ' + (Number(loop.ticks_fired) || 0) + '/' + Number(loop.times) : ''].filter(Boolean).join(' · ')
+    } : null);
+  }
+  function drawControlChip(selector, command, state){
+    var chip = el(selector);
     if(!chip) return;
-    var goal = chatWs.activeKind === 'agent' && composerSlashCommands().length ? roomGoalState(chatWs.activeRoomId) : null;
-    var live = !!(goal && goal.title && (goal.status === 'active' || goal.status === 'paused'));
-    chip.hidden = !live;
-    if(!live){ chip.innerHTML = ''; return; }
-    var paused = goal.status === 'paused';
-    var turns = Number(goal.max_turns) > 0 ? 'turn ' + (Number(goal.turns_used) || 0) + '/' + Number(goal.max_turns) : '';
-    chip.innerHTML = '<span class="cc-goal-dot' + (paused ? ' paused' : '') + '" aria-hidden="true"></span>' +
-      '<span class="cc-goal-label">' + (paused ? 'Goal paused' : 'Goal') + '</span>' +
-      '<span class="cc-goal-title" title="' + esc(goal.title) + '">' + esc(goal.title) + '</span>' +
-      (turns ? '<span class="cc-goal-turns">' + esc(turns) + '</span>' : '') +
-      '<button type="button" class="cc-goal-btn" data-goal-action="' + (paused ? 'resume' : 'pause') + '">' + (paused ? 'Resume' : 'Pause') + '</button>' +
-      '<button type="button" class="cc-goal-btn" data-goal-action="clear">Clear</button>';
+    chip.hidden = !state;
+    if(!state){ chip.innerHTML = ''; return; }
+    chip.innerHTML = '<span class="cc-goal-dot' + (state.paused ? ' paused' : '') + '" aria-hidden="true"></span>' +
+      '<span class="cc-goal-label">' + (state.paused ? state.label + ' paused' : state.label) + '</span>' +
+      '<span class="cc-goal-title" title="' + esc(state.title) + '">' + esc(state.title) + '</span>' +
+      (state.note ? '<span class="cc-goal-turns">' + esc(state.note) + '</span>' : '') +
+      '<button type="button" class="cc-goal-btn" data-' + command + '-action="' + (state.paused ? 'resume' : 'pause') + '">' + (state.paused ? 'Resume' : 'Pause') + '</button>' +
+      '<button type="button" class="cc-goal-btn" data-' + command + '-action="' + state.end + '">' + state.endLabel + '</button>';
     var roomId = chatWs.activeRoomId;
-    els('[data-goal-action]', chip).forEach(function(btn){
+    els('[data-' + command + '-action]', chip).forEach(function(btn){
       btn.addEventListener('click', function(){
         btn.disabled = true;
-        sendActiveRoomMessage('/goal ' + btn.getAttribute('data-goal-action'), null, null, roomId);
+        sendActiveRoomMessage('/' + command + ' ' + btn.getAttribute('data-' + command + '-action'), null, null, roomId);
       });
     });
   }
@@ -16926,7 +19147,7 @@
       closeMentionPopover();
       return;
     }
-    chatMention.confirmEntry = entry;
+    chatMention.confirmEntry = entry; chatMention.confirmAccess = "";
     chatMention.confirmBusy = false;
     renderMentionPopover();
   }
@@ -17014,7 +19235,7 @@
       event.stopPropagation();
       var href = link.href;
       openWebBrowserTool();
-      localBrowserNavigate(href);
+      localBrowserOpenInNewTab(href);
     }
     var thread = el('#chatThread');
     if(thread) thread.addEventListener('click', openInsideMia);
@@ -17026,39 +19247,168 @@
     els('.chat-recent-row.active', el('#panel-chat')).forEach(function(r){ r.classList.remove('active'); });
   }
 
-  function loadNativeSidebarPreviews(options){
+  // Every sidebar row shows its room's latest line before the room is opened.
+  // A room with nothing loaded fetches its newest page once (a Hub channel
+  // from the Hub, a chat on this computer from the local backend); live
+  // updates keep the line current after that. Hub requests go a few at a
+  // time so a company with many channels does not burst the Hub.
+  var SIDEBAR_HUB_PREVIEW_PARALLEL = 4;
+  function sidebarPreviewRoomIds(){
+    if(!hubWorkspace()) return chatSidebarRoomIds();
+    // Only channels with a row: a bot channel opens from its bot's row and a
+    // closed conversation has none.
+    var ids = hubChat.channels.filter(function(channel){
+      return channel.pinned || (channel.kind !== 'bot' && !hubConversationClosed(channel));
+    }).map(function(channel){ return channel.id; });
+    (chatWs.myBotRecords || []).forEach(function(bot){
+      var chat = teamBotChat(bot);
+      if(chat && ids.indexOf(chat.id) < 0) ids.push(chat.id);
+    });
+    var mia = teamMiaChat();
+    if(mia && ids.indexOf(mia.id) < 0) ids.push(mia.id);
+    return ids;
+  }
+  function loadNativeRoomPreview(roomId, state){
+    return api(nativeEventsUrl(roomId, 0, 10, true)).then(function(res){
+      if(res.status !== 200) return false;
+      var rawMessages = (res.data && res.data.events) || [];
+      var messages = nativeEventsToMessages(rawMessages);
+      if(!state.messages.length){
+        state.messages = messages;
+        state.lastTs = rawMessages.reduce(function(timestamp, event){
+          return Math.max(timestamp, Date.parse(event.createdAt) || 0);
+        }, state.lastTs || 0);
+        state.lastSequence = rawMessages.reduce(function(sequence, event){
+          return Math.max(sequence, Number(event.sequence || 0));
+        }, state.lastSequence || 0);
+      }
+      state.sidebarPreviewLoaded = true;
+      return true;
+    });
+  }
+  // The same newest page the channel shows when opened; opening it replaces
+  // these rows with its own load.
+  // A company left mid-queue is tried again when it opens next.
+  function loadHubRoomPreview(roomId, state, workspace){
+    if(workspace !== activeWorkspaceKey){ state.hubPreviewTried = false; return Promise.resolve(false); }
+    return hubCall('GET', hubPath() + '/channels/' + roomId + '/messages/before/0').then(function(result){
+      if(workspace !== activeWorkspaceKey){ state.hubPreviewTried = false; return false; }
+      if(state.historyInitialized || !hubChannel(roomId)) return false;
+      applyHubRows(roomId, result.messages || []);
+      state.hubPreviewFetched = true;
+      // A page of only hidden rows or thread replies is not an empty channel.
+      state.sidebarPreviewLoaded = !result.hasMore || !!roomPreview(roomId);
+      return true;
+    });
+  }
+  function loadSidebarPreviews(options){
     options = options || {};
-    if(chatWs.configured === false) return Promise.resolve();
-    var requests = chatSidebarRoomIds().map(function(roomId){
+    var hub = hubWorkspace(), workspace = activeWorkspaceKey;
+    if(!hub && chatWs.configured === false) return Promise.resolve();
+    var hubQueue = [];
+    var requests = sidebarPreviewRoomIds().map(function(roomId){
       var state = chatRoomState(roomId);
-      if(state.messages.length){
+      var fromHub = hub && !!hubChannel(roomId);
+      if(fromHub ? state.historyInitialized : state.messages.length){
         state.sidebarPreviewLoaded = true;
         return Promise.resolve();
       }
-      if(state.sidebarPreviewLoaded || state.sidebarPreviewLoading) return Promise.resolve();
+      // Tried once per room; a failed try waits for the next reconnect.
+      if(state.sidebarPreviewLoaded || state.sidebarPreviewLoading || (fromHub && state.hubPreviewTried)) return Promise.resolve();
       state.sidebarPreviewLoading = true;
-      return api(nativeEventsUrl(roomId, 0, 10, true)).then(function(res){
-        if(res.status !== 200) return;
-        var rawMessages = (res.data && res.data.events) || [];
-        var messages = nativeEventsToMessages(rawMessages);
-        if(!state.messages.length){
-          state.messages = messages;
-          state.lastTs = rawMessages.reduce(function(timestamp, event){
-            return Math.max(timestamp, Date.parse(event.createdAt) || 0);
-          }, state.lastTs || 0);
-          state.lastSequence = rawMessages.reduce(function(sequence, event){
-            return Math.max(sequence, Number(event.sequence || 0));
-          }, state.lastSequence || 0);
-        }
-        state.sidebarPreviewLoaded = true;
-        if(options.render !== false) renderChatSidebar();
+      if(fromHub){
+        state.hubPreviewTried = true;
+        hubQueue.push({roomId: roomId, state: state});
+        return Promise.resolve();
+      }
+      return finishSidebarPreview(state, loadNativeRoomPreview(roomId, state));
+    });
+    function finishSidebarPreview(state, request){
+      return request.then(function(changed){
+        if(changed && options.render !== false) renderChatSidebar();
       }).catch(function(){}).then(function(){
         state.sidebarPreviewLoading = false;
       });
-    });
+    }
+    function nextHubPreview(){
+      var job = hubQueue.shift();
+      if(!job) return Promise.resolve();
+      return finishSidebarPreview(job.state, loadHubRoomPreview(job.roomId, job.state, workspace)).then(nextHubPreview);
+    }
+    var workers = Math.min(SIDEBAR_HUB_PREVIEW_PARALLEL, hubQueue.length);
+    for(var i = 0; i < workers; i++) requests.push(nextHubPreview());
     return Promise.all(requests);
   }
 
+  // Sidebar row text, the same for every chat row in Solo and in a company:
+  // name, activity, unread, time, and the latest line.
+  // A room's last-message time only appears once we've actually loaded it
+  // this session (chatWs.byRoom[roomId].lastTs) — no fabricated numbers
+  // for rooms we haven't fetched yet.
+  function roomTimeTag(roomId){
+    var state = roomId && chatWs.byRoom[roomId];
+    if(!state || !state.lastTs) return '';
+    return '<span class="chat-dm-time" data-ts="' + Number(state.lastTs) + '">' + esc(chatRelTime(state.lastTs)) + '</span>';
+  }
+  function lastTsFor(roomId){
+    var state = roomId && chatWs.byRoom[roomId];
+    return (state && state.lastTs) || 0;
+  }
+  // My Bots in Solo and in a company are ordered here, from the same unread
+  // dot, working dot and time their rows show. A bot you just opened keeps
+  // its unread place until you leave it, so its row doesn't jump from under
+  // your click.
+  function orderSidebarBots(items, roomIdFor, createdAtFor){
+    if(!window.MiaSidebarBotOrder) return items;
+    return window.MiaSidebarBotOrder.orderBots(items, function(item){
+      var roomId = roomIdFor(item) || null;
+      return {
+        unread: chatNeedsAttention(roomId) || (!!roomId && roomId === sidebarUnreadHoldRoomId && roomId === chatWs.activeRoomId),
+        working: sidebarEntryHasActivity({roomId: roomId}),
+        lastTs: lastTsFor(roomId),
+        createdAt: createdAtFor(item)
+      };
+    });
+  }
+  // One latest line for every sidebar row: Solo chats, company channels, DMs
+  // and bot chats. A Hub thread reply stays in its thread, as in the channel.
+  function roomPreview(roomId){
+    var state = roomId && chatWs.byRoom[roomId];
+    if(!state || !state.messages || !state.messages.length) return '';
+    for(var i = state.messages.length - 1; i >= 0; i--){
+      var text = messagePreviewText(state.messages[i]);
+      if(text) return text;
+    }
+    return '';
+  }
+  function messagePreviewText(m){
+    if(!m || m.system || (m.hubMessage && m.threadRoot) || !(m.body || chatMessageHasAttachments(m))) return '';
+    if(!m.body) return m.hubFile || m.hubUpload ? 'Image' : 'Attachment';
+    // A Hub row says who wrote it; the active room must not decide that.
+    var human = m.hubMessage ? String(m.sender || '').indexOf('hub-bot:') !== 0 : isHumanSender(m.sender);
+    // Bot messages must go through displayBotBody to strip internal plumbing
+    // text and legacy filler placeholders, matching the main thread renderer.
+    var body = human ? m.body : displayBotBody(m.body);
+    if(!body) return '';
+    var drive = googleDriveMessageDisplay(body);
+    if(!drive.text.trim() && drive.files.length) return 'Google Drive file';
+    var parsed = human ? parseSignedHumanBody(drive.text) : parseSignedBody(drive.text);
+    var text = parsed && parsed.text ? parsed.text : drive.text;
+    return excerpt(markdownPreviewText(text).replace(/\s+/g, ' ').trim(), 58);
+  }
+  // Every row keeps a second line so titles sit on one line across the
+  // sidebar. A room known to be empty says so; one still loading stays blank.
+  function sidebarRowText(name, roomId, hasActivity){
+    var unread = chatNeedsAttention(roomId);
+    var indicator = renderChatActivityIndicator(hasActivity, unread);
+    var preview = roomPreview(roomId);
+    var state = roomId && chatWs.byRoom[roomId];
+    var previewHtml = preview ? esc(preview) : state && (state.sidebarPreviewLoaded || state.historyInitialized) ? 'No messages yet' : '&nbsp;';
+    return '<span class="row-text' + (unread ? ' is-unread' : '') + '"><span class="row-line1"><span class="row-label">' + esc(name) + '</span>' + indicator + roomTimeTag(roomId) +
+      '</span><span class="row-preview' + (preview ? '' : ' empty') + '">' + previewHtml + '</span></span>';
+  }
+
+  var sidebarBotRows = [];
   function renderChatSidebar(){
     // Keep the placeholder bars until the live list has answered.
     if(sidebarPlaceholderShown){
@@ -17068,61 +19418,15 @@
     var botsGroup = el('#chatBotsGroup');
     if(botsGroup) botsGroup.hidden = hubWorkspace();
     if(hubWorkspace()) return renderHubSidebar();
+    followAgentsToLatestChat();
     var pinnedWrap = el('#chatPinned');
     var botsWrap = el('#chatBots');
     var allWrap = el('#chatAllConversations');
     var allCountEl = el('#chatAllCount');
-    var syncDot = el('#chatSyncDot');
-    var syncFooter = el('#chatSyncFooter');
     if(!pinnedWrap || !allWrap) return;
     updateChatBackButton();
 
-    if(syncDot) syncDot.classList.toggle('offline', chatWs.configured === false);
-    if(syncFooter){
-      syncFooter.style.display='';
-      syncFooter.removeAttribute('role');syncFooter.removeAttribute('aria-live');
-      syncFooter.textContent = chatWs.configured === false ? 'Chat Failure' : (chatWs.configured === true ? 'Chat Online' : 'Connecting…');
-      syncFooter.classList.toggle('chat-sync-fail', chatWs.configured === false);
-    }
-
-    // A room's last-message time only appears once we've actually loaded it
-    // this session (chatWs.byRoom[roomId].lastTs) — no fabricated numbers
-    // for rooms we haven't fetched yet.
-    function roomTimeTag(roomId){
-      var state = roomId && chatWs.byRoom[roomId];
-      if(!state || !state.lastTs) return '';
-      return '<span class="chat-dm-time" data-ts="' + Number(state.lastTs) + '">' + esc(chatRelTime(state.lastTs)) + '</span>';
-    }
-    function lastTsFor(roomId){
-      var state = roomId && chatWs.byRoom[roomId];
-      return (state && state.lastTs) || 0;
-    }
-    function roomPreview(roomId){
-      var state = roomId && chatWs.byRoom[roomId];
-      if(!state || !state.messages || !state.messages.length) return '';
-      var real = state.messages.filter(function(m){ return !m.system && (m.body || chatMessageHasAttachments(m)); });
-      if(!real.length) return '';
-      var last = real[real.length - 1];
-      if(!last.body && chatMessageHasAttachments(last)) return 'Attachment';
-      // Bot messages must go through displayBotBody to strip internal plumbing
-      // text and legacy filler placeholders, matching the main thread renderer.
-      var body = isHumanSender(last.sender) ? last.body : displayBotBody(last.body);
-      if(!body) return '';
-      var parsed = isHumanSender(last.sender) ? parseSignedHumanBody(body) : parseSignedBody(body);
-      var text = parsed && parsed.text ? parsed.text : body;
-      return excerpt(markdownPreviewText(text).replace(/\s+/g, ' ').trim(), 58);
-    }
-    // Every row keeps a second line so titles sit on one line across the
-    // sidebar. A room known to be empty says so; one still loading stays blank.
-    function sidebarRowText(name, roomId, hasActivity){
-      var unread = chatNeedsAttention(roomId);
-      var indicator = renderChatActivityIndicator(hasActivity, unread);
-      var preview = roomPreview(roomId);
-      var state = roomId && chatWs.byRoom[roomId];
-      var previewHtml = preview ? esc(preview) : state && (state.sidebarPreviewLoaded || state.historyInitialized) ? 'No messages yet' : '&nbsp;';
-      return '<span class="row-text' + (unread ? ' is-unread' : '') + '"><span class="row-line1"><span class="row-label">' + esc(name) + '</span>' + indicator + roomTimeTag(roomId) +
-        '</span><span class="row-preview' + (preview ? '' : ' empty') + '">' + previewHtml + '</span></span>';
-    }
+    renderSoloSyncLine();
 
     // Official channels are represented by their own square initials mark,
     // never by the current member list. The room roster is still loaded
@@ -17196,7 +19500,7 @@
         mockupOrder: entry.mockupOrder});
     });
     primeChannelRosters();
-    loadNativeSidebarPreviews();
+    loadSidebarPreviews();
 
     // Keep known people visible even before a human DM room exists, then
     // preserve the existing agent and group-DM rows. A direct human room is
@@ -17263,8 +19567,13 @@
     var allEntries = visibleEntries.filter(function(e){ return !isChatPinned(e.pinKey); });
     // Bots have their own section; Mia stays with the conversations.
     function isBotEntry(e){ return e.kind === 'agent' && !(e.agent && e.agent.id === 'gateway'); }
-    var botEntries = allEntries.filter(isBotEntry);
+    var botEntries = orderSidebarBots(allEntries.filter(isBotEntry), function(e){ return e.roomId; }, function(e){ return e.createdTs || (e.agent && e.agent.createdAt); });
     allEntries = allEntries.filter(function(e){ return !isBotEntry(e); });
+    // AI mode shows these same bots in this same order.
+    sidebarBotRows = pinnedEntries.filter(isBotEntry).concat(botEntries).map(function(e){
+      return { name: e.name, working: sidebarEntryHasActivity(e) };
+    });
+    if(window.MiaAiMode && window.MiaAiMode.bots) window.MiaAiMode.bots();
 
     allCountEl && (allCountEl.textContent = allEntries.length || '');
     if(el('#chatBotsCount')) el('#chatBotsCount').textContent = botEntries.length || '';
@@ -17315,7 +19624,6 @@
     if(botsWrap) botsWrap.innerHTML = botEntries.length ? botEntries.map(conversationRowHtml).join('') : '<div class="chat-sidebar-empty">No bots yet</div>';
     allWrap.innerHTML = dmRowsHtml + hiddenHtml;
     renderChatStarterBots();
-    if(typeof window !== 'undefined' && window.miaPrivateAgents) window.miaPrivateAgents.sync();
     [pinnedWrap, allWrap, botsWrap].filter(Boolean).forEach(function(wrap){
       var homeRow = el('.chat-recent-row[data-chat-kind="home"]', wrap);
       if(homeRow) homeRow.addEventListener('click', function(){ clearChatBack(); clearChatActive(); homeRow.classList.add('active'); selectHomeRoom(); });
@@ -17628,9 +19936,14 @@
 
   function initChatWorkspace(){
     if(window.MiaInterruptedWork) window.MiaInterruptedWork.showOnce({api: api, toast: showBenchToast});
-    // TEMPORARY (0.3.4 only): the one-time bot files tidy-up card. Remove in 0.3.5.
-    if(window.MiaBotFilesTidy) window.MiaBotFilesTidy.showOnce({api: api, toast: showBenchToast});
+    if(window.MiaAutomationAppReview) setTimeout(function(){
+      window.MiaAutomationAppReview.showOnce({api: api, workspaceKey: activeWorkspaceKey,
+        currentWorkspace: function(){ return activeWorkspaceKey; },
+        reviewWithMia: reviewAutomationAppsWithMia});
+    }, 2000);
     if(hubWorkspace()) return initHubChat().then(openPendingPerson);
+    // The one-time bot files tidy-up card no longer opens by itself; plan
+    // cards already in chats still draw. The rest goes with bot-files-tidy.js.
     return Promise.all([
       loadNativeConversations(),
       loadAgents(),
@@ -17640,13 +19953,14 @@
     ]).then(function(results){
       applyNativeConversationList(results[0]);
       chatWs.humans = Array.isArray(results[2]) ? results[2].slice() : [];
-      return loadNativeSidebarPreviews({render:false}).then(function(){
+      return loadSidebarPreviews({render:false}).then(function(){
         startChatPolling();
         renderChatSidebar();
         refreshChatMain();
         var rooms = chatWs.rooms.home ? [chatWs.rooms.home].concat(chatWs.rooms.departments, chatWs.rooms.dms) : chatWs.rooms.departments.concat(chatWs.rooms.dms);
         return loadNativeConversationStates(rooms).then(function(){
           restoreActiveChatLocation();
+          showBotMemoryIntro();
         });
       });
     }).catch(function(){
@@ -17756,10 +20070,13 @@
   }
 
   function pollLiveState(){
-    if(hubWorkspace()) return;
     // Cron sessions begin and end outside Mia, so they do not bump the app's
-    // state version. Poll their narrow status endpoint on every live tick.
+    // state version. Poll their narrow status endpoint on every live tick,
+    // in a company too: your bots' automations run there as in Solo.
     loadActiveAutomationRuns();
+    refreshAutomationRunCards();
+    // A company's channels and people refresh from the Hub instead.
+    if(hubWorkspace()) return;
     api('/api/state/version').then(function(res){
       if(res.status !== 200 || !res.data) return;
       var v = res.data.version;
@@ -17851,44 +20168,6 @@
     if(input) input.addEventListener('keydown', function(event){ if(event.key === 'Enter') createNamedChannel(); });
   })();
 
-  // Personal agents (private-agents-ui.js): the sidebar list and its actions.
-  if(window.miaPrivateAgents) window.miaPrivateAgents.init({
-    container: function(){ return el('#chatPrivateAgents'); },
-    api: api, esc: esc, toast: showBenchToast, confirm: appConfirm,
-    prompt: appPrompt,
-    avatar: function(name, id){ return agentAvatarHtml(name, id, 40, null, null, true); },
-    hubWorkspace: hubWorkspace,
-    currentUser: function(){ return currentUser; },
-    activeRoomId: function(){ return chatWs.activeRoomId; },
-    conversations: function(){ return chatWs.nativeConversations || []; },
-    loadChatRoom: loadChatRoom,
-    adopt: function(conversation){
-      if(!(chatWs.nativeConversations || []).some(function(item){ return item.id === conversation.id; })) chatWs.nativeConversations.push(conversation);
-      applyNativeConversationList(chatWs.nativeConversations);
-      renderChatSidebar();
-    },
-    renamed: function(agentId, name){
-      (chatWs.nativeConversations || []).forEach(function(item){
-        if(window.miaPrivateAgents.agentIdOf(item) === agentId) item.name = name;
-      });
-      if(chatWs.activeKind === 'agent' && window.miaPrivateAgents.agentIdOf((chatWs.nativeConversations || []).filter(function(item){ return item.id === chatWs.activeRoomId; })[0]) === agentId){
-        chatWs.activeLabel = name;
-        renderChatHeaderBar();
-      }
-    },
-    removed: function(agentId){
-      var wasActive = false;
-      chatWs.nativeConversations = (chatWs.nativeConversations || []).filter(function(item){
-        var mine = window.miaPrivateAgents.agentIdOf(item) === agentId;
-        if(mine && item.id === chatWs.activeRoomId) wasActive = true;
-        return !mine;
-      });
-      applyNativeConversationList(chatWs.nativeConversations);
-      renderChatSidebar();
-      if(wasActive && chatWs.gatewayAgent) selectAgentRoom(chatWs.gatewayAgent, null);
-    }
-  });
-
   function openHarnessAgentSetup(){
     loadHarnessSettings(false).then(function(settings){ openHarnessOnboarding(settings); });
   }
@@ -17902,6 +20181,7 @@
     try { return localStorage.getItem('mia.browserSidebarClosed') !== '1'; } catch(_sidebarStorageError) { return true; }
   }
   function setBrowserSidebarOpen(open){
+    document.body.classList.remove('sidebar-hover-drawer');
     document.body.classList.toggle('browser-sidebar-open', open);
     els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(toggle){
       toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
@@ -17937,6 +20217,36 @@
   };
   if(window.miaSyncRightToggle) window.miaSyncRightToggle();
   applyLeftPane();
+  // Hover previews never change the saved pinned/collapsed preference.
+  (function installSidebarHoverDrawer(){
+    var sidebar = el('.chat-sidebar');
+    var timer;
+    if(!sidebar) return;
+    function cancel(){ clearTimeout(timer); }
+    function close(){
+      document.body.classList.remove('sidebar-hover-drawer');
+    }
+    function enter(event){
+      if(event.pointerType && event.pointerType !== 'mouse') return;
+      cancel();
+      var collab = document.body.classList.contains('browser-collab-mode');
+      if(collab ? document.body.classList.contains('browser-sidebar-open') : !document.body.classList.contains('left-pane-closed')) return;
+      document.body.classList.add('sidebar-hover-drawer');
+    }
+    function leave(){ cancel(); timer = setTimeout(close, 220); }
+    els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(toggle){
+      toggle.addEventListener('pointerenter', enter);
+      toggle.addEventListener('pointerleave', leave);
+    });
+    sidebar.addEventListener('pointerenter', cancel);
+    sidebar.addEventListener('pointerleave', leave);
+    sidebar.addEventListener('focusin', cancel);
+    document.addEventListener('keydown', function(event){ if(event.key === 'Escape'){ cancel(); close(); } });
+    document.addEventListener('pointerdown', function(event){
+      if(sidebar.contains(event.target) || event.target.closest('#localBrowserSidebarBtn, #automationsSidebarBtn')) return;
+      cancel(); close();
+    });
+  })();
   (function watchSidebarUnread(){
     var scroll = el('.chat-sidebar-scroll');
     if(!scroll || typeof MutationObserver !== 'function') return;
@@ -17959,7 +20269,8 @@
     // Views (Automations, Artifacts, Browser) are the same in Solo and a
     // team; only creating chats and bots differs.
     // Making a bot works the same in a team: it belongs to the team you are in.
-    var sharedView = action === 'automations' || action === 'artifacts' || action === 'apps' || action === 'web-browser' || action === 'skills' || action === 'new-bot';
+    // The Bot marketplace opens anywhere, on the shelf of the company you are in.
+    var sharedView = action === 'automations' || action === 'artifacts' || action === 'apps' || action === 'web-browser' || action === 'skills' || action === 'new-bot' || action === 'bot-store' || action === 'connected-apps';
     if(hubWorkspace() && !sharedView){if(action==='new-channel')openNewChannelFlow();else if(action==='new-chat')openHubDirectMessagePicker();else showBenchToast('Switch to Solo to use local tools.');return;}
     // Bot creation renders into the same side chat pane browser-collab-mode
     // already uses for agent/bot conversations, so it doesn't need the full
@@ -17971,10 +20282,9 @@
     if(appsPage.open && action !== 'apps' && action !== 'new-bot' && action !== 'bot-store') closeAppsPage();
     if(action === 'new-chat') openDmCompose();
     else if(action === 'new-bot') startAgentSetupChat();
-    else if(action === 'new-agent'){ if(window.miaPrivateAgents) window.miaPrivateAgents.create(); }
     else if(action === 'new-channel') openNewChannelFlow();
     else if(action === 'bot-store') openBotStorePane();
-    else if(action === 'skills') openSkillsPane();
+    else if(action === 'skills') openBotStorePane('skills');
     else if(action === 'connected-apps') openPluginPane();
     else if(action === 'automations') openAutomationsPage();
     else if(action === 'artifacts') openArtifactsPage();
@@ -18143,6 +20453,212 @@
   })();
   window.miaAppNav = appNav;
 
+  // What AI mode's stage needs from the app: which workspace Mia's own chats
+  // live in, and the one formatter replies go through.
+  window.miaAiModeHost = {workspace: localChatWorkspaceKey, team: function(){ return hubWorkspace() ? activeWorkspaceKey : ''; }, format: mdLite, models: function(){ return chatConnectedModelEntries(); }, search: aiModeSearch, chats: aiModePeopleChats, chatLines: aiModeChatLines, chatSend: aiModeChatSend, rooms: aiModeRooms, open: aiModeOpenRoom, openPage: aiModeOpenPage, botChat: aiModeBotChat, botSetup: aiModeBotSetup, botSetupInApp: aiModeBotSetupInApp, spoke: aiModeSpoke, model: aiModeModel};
+  // The person's chats kept on this computer, as AI mode lists and searches
+  // them: their bots first, then their other chats.
+  function aiModeChats(){
+    var rows = [], seen = {};
+    function chat(id, name, sub){
+      if(!id || seen[id] || !name) return;
+      seen[id] = true;
+      rows.push({kind:'chat', id:id, label:String(name), sub:sub});
+    }
+    chatSearchDirectorySnapshot().agents.forEach(function(agent){
+      var record = chatSearchAgentRecord(agent) || agent;
+      chat(record.roomId, record.name || agent.name, 'Chat with a bot');
+    });
+    (chatWs.nativeConversations || []).map(nativeConversationToRoom).forEach(function(room){
+      var created = Date.parse(room.createdAt || '');
+      chat(room.roomId, room.name, 'Chat' + (created ? ', ' + new Date(created).toLocaleDateString(undefined, {month:'short', day:'numeric'}) : ''));
+    });
+    return rows;
+  }
+  // The chats with people, as the sidebar lists them: a company's channels,
+  // groups and direct messages, or Solo's direct messages. Chats with bots
+  // open from the bot itself.
+  // Flow works with the model the person chose for Mia in the app, unless they pick another one in Flow.
+  function aiModeModel(){
+    var pick = readCachedChatModelSelection('');
+    return pick ? {provider: pick.provider, model: pick.model, reasoningEffort: pick.reasoningEffort, speed: pick.speed, fast: pick.speed === 'fast'} : null;
+  }
+  // What the person says in Flow or Flow Tandem goes into a chat with Mia. That
+  // chat is now the one they last used with her, so her sidebar row opens it.
+  function aiModeSpoke(conversationId){
+    var id = String(conversationId || '');
+    if(!id || rememberedAgentChats().gateway === id) return;
+    setAgentChat('gateway', id);
+    if((chatWs.nativeConversations || []).some(function(conversation){ return conversation.id === id; })){ renderChatSidebar(); return; }
+    // A chat Flow just made is not in the list yet.
+    var workspaceKey = activeWorkspaceKey;
+    loadNativeConversations().then(function(list){
+      if(activeWorkspaceKey !== workspaceKey) return;
+      applyNativeConversationList(list);
+      renderChatSidebar();
+    }).catch(function(){});
+  }
+  // Every bot and chat the sidebar can open, for Mia to open by name in Flow Tandem.
+  function aiModeRooms(){
+    var remembered = rememberedAgentChats() || {};
+    var bots = chatSearchDirectorySnapshot().agents.filter(function(agent){ return agent && agent.id && agent.id !== 'gateway' && agent.name; }).map(function(agent){
+      // Its chat, when it has one, so Flow Tandem can hear the bot finish there.
+      var roomId = agent.roomId || agent.nativeConversationId || agent.conversationId || remembered[String(agent.id)] || '';
+      return {kind:'bot', id:String(agent.id), label:String(agent.name), conversationId:String(roomId)};
+    });
+    return bots.concat(aiModePeopleChats());
+  }
+  // Opens it the way a click on its row in the app's search does.
+  function aiModeOpenRoom(row){
+    if(!row || !row.id) return false;
+    closeBrowserSidebarDrawer();
+    closeLocalBrowser();
+    closeAutomationsPage();
+    if(row.kind === 'bot'){
+      var agent = chatSearchDirectorySnapshot().agents.filter(function(candidate){ return String(candidate.id || '') === row.id; })[0];
+      if(!agent) return false;
+      navigateToAgentChat(chatSearchAgentRecord(agent), true);
+    } else if(row.hub) openHubChannel(hubChannel(row.id));
+    else loadChatRoom(row.id, 'dm', row.label);
+    return true;
+  }
+  // The chat of any bot of the person, for Flow's stage: the one it has, or a
+  // new one made the way the setup makes a new bot's chat and listed with the others.
+  function aiModeBotChat(row){
+    var agent = chatSearchDirectorySnapshot().agents.filter(function(candidate){ return String(candidate.id || '') === String(row && row.id || ''); })[0];
+    if(!agent || agent.id === 'gateway') return Promise.reject(new Error('no such bot'));
+    return createNativeAgentConversation(chatSearchAgentRecord(agent)).then(function(conversation){
+      if(!(chatWs.nativeConversations || []).some(function(item){ return item.id === conversation.id; })){
+        chatWs.nativeConversations.push(conversation);
+        applyNativeConversationList(chatWs.nativeConversations);
+        renderChatSidebar();
+      }
+      return conversation.id;
+    });
+  }
+  // A reply of Mia's in Flow that asks for a new bot. The draft, its fields and
+  // the creation are the ones of the card in Mia's chat; Flow only draws them on
+  // its stage. -> {view, edit, accept, dismiss}, or null when there is nothing to start.
+  function aiModeBotSetup(roomId, event, onChange){
+    var flow = roomId ? openMiaBotDraft(roomId, event) : null;
+    if(!flow) return null;
+    flow.drawnByFlow = true;
+    miaBotDraftWatch[roomId] = onChange;
+    function live(){ return chatRoomState(roomId).botDraft === flow; }
+    return {
+      view: function(){
+        var draft = flow.draft || {};
+        return {phase: live() ? flow.phase : 'closed', name: String(draft.name || ''), instructions: draft.instructions != null ? String(draft.instructions) : agentSetupDraftInstructions(draft),
+          automation: agentSetupAutomationRequest(flow.draft),
+          error: String(flow.phase === 'failed' && flow.turns.length ? flow.turns[flow.turns.length - 1].text : flow.error || ''),
+          created: flow.created && flow.conversation ? {name: String(flow.created.name || 'Bot'), conversationId: flow.conversation.id, handedOff: !!flow.automationHandedOff} : null};
+      },
+      edit: function(name, instructions){
+        if(!live() || flow.phase !== 'review' || !flow.draft) return;
+        flow.draft.name = String(name || '').trim();
+        flow.draft.instructions = String(instructions || '').trim();
+      },
+      accept: function(){ if(live()) activateMiaBotDraft(roomId); },
+      dismiss: function(){ if(live()) cancelMiaBotDraft(roomId); }
+    };
+  }
+  // The same reply in Flow Tandem, where the app is on screen: Mia's chat is
+  // opened and the card is shown there, as when she is asked in that chat.
+  function aiModeBotSetupInApp(event){
+    if(!chatWs.gatewayAgent) return Promise.resolve(false);
+    closeBrowserSidebarDrawer();
+    closeLocalBrowser();
+    closeAutomationsPage();
+    return Promise.resolve(navigateToAgentChat(chatWs.gatewayAgent, true)).then(function(){
+      var roomId = chatWs.activeRoomId;
+      if(!roomId || chatWs.activeKind !== 'agent' || !isMiaOrchestrator(chatWs.activeLabel)) return false;
+      if(!openMiaBotDraft(roomId, event)) return false;
+      renderMiaBotDraftRoom(roomId);
+      return true;
+    }, function(){ return false; });
+  }
+  // A web page Mia opens for the person, in a new tab of the app's browser.
+  function aiModeOpenPage(url){
+    var browser = window.miaDesktop && window.miaDesktop.browser;
+    if(!browser || !browser.command) return false;
+    closeAutomationsPage();
+    openAddressInBrowserTab(url, 'That page could not be opened.');
+    return true;
+  }
+  function aiModePeopleChats(){
+    if(hubWorkspace()){
+      return (hubChat.channels || []).filter(function(channel){ return channel.kind !== 'bot'; }).map(function(channel){
+        return {kind:'chat', hub:true, id:channel.id, label:hubChannelLabel(channel),
+          sub:channel.kind === 'dm' ? 'Direct message' : channel.kind === 'group' ? 'Group' : 'Channel'};
+      });
+    }
+    var me = String(currentUser || '').toLowerCase();
+    return ((chatWs.rooms && chatWs.rooms.dms) || []).filter(function(dm){
+      return (dm.members || []).some(function(member){ return member.kind === 'human' && String(member.email || '').toLowerCase() !== me; });
+    }).map(function(dm){
+      // Its chat, so Flow can hear a bot finish there, and whether Mia is one of its members.
+      return {kind:'chat', id:dm.id, label:dmLabel(dm), sub:'Direct message', conversationId:String(dm.roomId || ''),
+        mia:(dm.members || []).some(function(member){ return member.kind !== 'human' && member.agentId === 'gateway'; })};
+    });
+  }
+  // A bot's reply in a company chat, told to Flow once, when its run ends: a reply that arrives
+  // finished, or one that was working and no longer is. A later change to it (a reaction, an edit)
+  // is not a report.
+  var hubBotsWorking = {};
+  function aiModeHubReport(roomId, row, arrived){
+    if(!row || row.author_type !== 'bot') return;
+    var id = String(row.id);
+    if(row.status === 'working' && !row.deleted){ hubBotsWorking[id] = true; return; }
+    var worked = !!hubBotsWorking[id];
+    delete hubBotsWorking[id];
+    var mode = window.MiaAiMode, channel = hubChannel(roomId);
+    // A reply that only arrives now but was written a while ago (a chat catching up) is old news.
+    var at = Date.parse(row.created_at);
+    if(row.deleted || !(worked || arrived && !(Date.now() - at > 120000)) || !channel || !mode || !mode.report) return;
+    mode.report({kind: channel.kind === 'bot' ? 'bot' : 'chat', bot: String(row.author_name || ''), chat: hubChannelLabel(channel), mia: false});
+  }
+  // A company chat's newest page, read the way the sidebar reads it for its
+  // preview: who wrote each message, and what it says. Nothing is marked read.
+  // What is written in Flow's chat box goes out the way the composer sends it, to
+  // the chat that was pulled and, with a root, into that thread.
+  function aiModeChatSend(row, text, rootId){
+    var roomId = row && row.id;
+    text = String(text || '').trim();
+    if(!roomId || !text) return Promise.resolve(false);
+    return Promise.resolve(sendActiveRoomMessage(text, rootId || null, null, roomId)).then(function(res){
+      return !!res && (res.status === 200 || res.status === 201);
+    });
+  }
+  function aiModeChatLines(row){
+    var roomId = row && row.id;
+    if(!roomId || !hubWorkspace() || !hubChannel(roomId)) return Promise.resolve([]);
+    var state = chatRoomState(roomId), me = String(currentUser || '').toLowerCase();
+    var loaded = state.historyInitialized || state.hubPreviewFetched ? Promise.resolve() : loadHubRoomPreview(roomId, state, activeWorkspaceKey);
+    return loaded.then(function(){
+      return (state.messages || []).map(function(m){
+        if(!m || m.system || !m.body) return null;
+        var bot = String(m.sender || '').indexOf('hub-bot:') === 0;
+        var text = bot ? displayBotBody(m.body) : m.body;
+        if(!text) return null;
+        return {who: bot ? (messageBotIdentity(m).name || 'Bot') : String(m.sender || '').toLowerCase() === me ? 'You' : displayNameForEmail(m.sender), text: String(text), id: m.id || '', root: m.threadRoot || ''};
+      }).filter(Boolean);
+    });
+  }
+  // What the AI mode search bar can pull besides Mia's own views: the person's
+  // chats kept on this computer, and their artifacts.
+  var aiModeArtifactsAsked = false;
+  function aiModeSearch(query){
+    var q = String(query || '').trim().toLowerCase();
+    if(!q) return [];
+    if(!aiModeArtifactsAsked){ aiModeArtifactsAsked = true; try { loadArtifacts(); } catch(_artifactsError) {} }
+    var rows = aiModeChats().filter(function(row){ return row.label.toLowerCase().indexOf(q) >= 0; });
+    rows = rows.slice(0, 6);
+    artifactsPage.items.filter(function(item){ return String(item.name || '').toLowerCase().indexOf(q) >= 0; }).slice(0, 4).forEach(function(item){
+      rows.push({kind:'artifact', label:String(item.name), sub:'Artifact', url:item.kind === 'app' ? item.url : item.path});
+    });
+    return rows;
+  }
+
   // The artifacts you opened last, listed first on the Artifacts page.
   var RECENT_ARTIFACTS_STORE = 'mia.recentArtifacts.v1';
   function recentArtifactIds(){
@@ -18164,10 +20680,36 @@
   function chatFileRows(){
     if(!window.MiaViewShelf) return [];
     var state = chatWs.activeRoomId ? chatRoomState(chatWs.activeRoomId) : null;
-    return window.MiaViewShelf.chatFiles(state ? state.messages : [], function(m){
+    var rows = window.MiaViewShelf.chatFiles(state ? state.messages : [], function(m){
       var media = m.media && m.media.url ? m.media : null;
       return m.hubMessage ? hubAttachmentsFor(m) : Array.isArray(m.attachments) && m.attachments.length ? m.attachments : (media ? [media] : []);
     }, chatFileFrom);
+    if(!miaChatOpen()) return rows;
+    loadMiaFolderFiles();
+    return rows.concat(miaFolderFiles.rows).sort(function(a, b){ return b.ts - a.ts; });
+  }
+  // Mia's own folder (<Mia folder>/Mia): the files she saved there show in
+  // her chat's Files beside the ones shared in the chat. Fetched again when
+  // the list is older than a few seconds, then the section redraws.
+  var MIA_FOLDER_FILES_FRESH_MS = 5000;
+  var miaFolderFiles = {rows: [], loadedAt: 0, loading: false};
+  function miaChatOpen(){ return chatWs.activeKind === 'agent' && isMiaOrchestrator(chatWs.activeLabel); }
+  function miaFolderFileRow(file){
+    var tile = window.MiaViewShelf.fileKind(file.name, '');
+    return {kind: 'file', id: 'mia-folder:' + file.name, name: file.name, from: 'Mia\'s folder', ts: Number(file.modifiedAt) || 0,
+      tile: tile.kind, tileLabel: tile.label, url: '/api/mia-files/download?name=' + encodeURIComponent(file.name), previewUrl: '', canPreview: false};
+  }
+  function loadMiaFolderFiles(){
+    if(miaFolderFiles.loading || Date.now() - miaFolderFiles.loadedAt < MIA_FOLDER_FILES_FRESH_MS) return;
+    miaFolderFiles.loading = true;
+    api('/api/mia-files').then(function(res){
+      var files = res && res.data && Array.isArray(res.data.files) ? res.data.files : [];
+      miaFolderFiles.rows = files.map(miaFolderFileRow);
+    }).catch(function(){}).then(function(){
+      miaFolderFiles.loading = false;
+      miaFolderFiles.loadedAt = Date.now();
+      syncDetailsFiles();
+    });
   }
   function shelfWhen(ms){ return window.MiaArtifactsPage ? window.MiaArtifactsPage.when(ms) : ''; }
   // Team files (shared 100 GB store): team conversations only, never Solo.
@@ -18194,7 +20736,7 @@
     return '<section class="cip-section" id="cipFiles"><div class="cip-routines-head"><span class="cip-routines-title">Files</span>' +
       (rows.length ? '<span class="cip-section-count">' + rows.length + '</span>' : '') + '</div>' +
       (more && chatInfo.filesExpanded ? '<input type="search" class="cip-files-search" id="cipFilesSearch" placeholder="Search files" aria-label="Search files" autocomplete="off" spellcheck="false">' : '') +
-      (rows.length ? '<div class="cip-files-list" id="cipFilesList"></div>' : '<div class="cip-section-empty">Files shared in this chat appear here.</div>') +
+      (rows.length ? '<div class="cip-files-list" id="cipFilesList"></div>' : '<div class="cip-section-empty">' + (miaChatOpen() ? 'Files shared in this chat and files Mia saves in her folder appear here.' : 'Files shared in this chat appear here.') + '</div>') +
       (more ? '<button type="button" class="cip-section-link" id="cipFilesAll">' + (chatInfo.filesExpanded ? 'Show less' : 'See all') + '</button>' : '') +
       (teamFiles ? '<button type="button" class="cip-section-link" id="cipTeamFiles">Company files</button>' : '') + '</section>';
   }
@@ -18362,9 +20904,8 @@
       location.hash = '#/chat';
     });
     document.addEventListener('keydown', function(e){
-      if(e.key === 'Escape' && (chatInfo.mode === 'agents' || chatInfo.mode === 'agent-edit' || chatInfo.mode === 'bot-store')){
+      if(e.key === 'Escape' && (chatInfo.mode === 'agents' || chatInfo.mode === 'agent-edit')){
         if(chatInfo.mode === 'agent-edit') closeCinema();
-        else if(chatInfo.mode === 'bot-store') closeBotStorePane();
         else
         closeManageAgentsPane();
       }
@@ -18459,6 +21000,10 @@
     });
     syncDesktopNotificationControl();
   })();
+
+  // Your apps in Connected apps: the MCP apps Mia added (mcp-apps-ui.js).
+  if(window.MiaMcpAppsUI) window.MiaMcpAppsUI.init({api: api, esc: esc, askMia: askMiaAbout,
+    confirm: function(message){ return appConfirm(message, 'Remove'); }});
 
   /* ============ STYLED: Hermes connector catalog ============ */
   (function(){
@@ -18914,6 +21459,11 @@
       ? item('chatShareConversation', 'Copy conversation ID', '<rect x="8" y="8" width="12" height="12" rx="2"></rect><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"></path>') +
         item('chatBookmarkConversation', pinned ? 'Remove bookmark' : 'Bookmark conversation', '<path d="M18 20l-6-4-6 4V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1z"></path>', ' aria-pressed="' + (pinned ? 'true' : 'false') + '"') +
         (activeBotTabsAvailable(activeConversation) ? item('chatShowBotTabsBtn', 'Show this bot\'s tabs', '<rect x="3" y="5" width="18" height="14" rx="2"></rect><path d="M3 9h18M9 5v4"></path>') : '') +
+        chatRosterMenuKinds(chatRosterData()).map(function(kind){
+          return kind === 'people'
+            ? item('chatRosterPeopleItem', 'People in this chat', '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path>')
+            : item('chatRosterAgentsItem', 'Agents and bots in this chat', '<path d="M12 8V4H8"></path><rect width="16" height="12" x="4" y="8" rx="2"></rect><path d="M2 14h2"></path><path d="M20 14h2"></path><path d="M15 13v2"></path><path d="M9 13v2"></path>');
+        }).join('') +
         item('chatHistoryBtn', 'History', '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path><path d="M3 3v5h5"></path><path d="M12 7v5l3 2"></path>') +
         item('chatNewConversationBtn', 'New conversation', '<path d="M12 5v14M5 12h14"></path>', ' title="' + esc(freshTitle) + '"' + (freshDisabled ? ' disabled' : '')) +
         (activeConversation && activeMetadata.botId ? item('chatBotSettingsBtn', 'Bot settings', '<circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path>') : '') +
@@ -19428,6 +21978,8 @@
       var draftText = text;
       var driveFiles = stagedGoogleDriveFiles().slice();
       var driveRoomId = chatWs.activeRoomId;
+      // In a thread panel the composer replies to that thread.
+      var threadRoot = composerThreadRoot();
       text += googleDriveMessageContext(driveFiles);
       var file = chatAttachment.file;
       // A shared live app travels as its address in the message text.
@@ -19440,7 +21992,7 @@
           clearChatAttachmentError();
           input.value = '';
           syncDraftState();
-          Promise.resolve(sendActiveRoomMessage(text, null, null, driveRoomId)).then(function(result){
+          Promise.resolve(sendActiveRoomMessage(text, threadRoot, null, driveRoomId)).then(function(result){
             if(result && (result.status===200 || result.status===201 || result.undelivered)){
               googleDriveDrafts[driveRoomId]=(googleDriveDrafts[driveRoomId]||[]).filter(function(item){return !driveFiles.some(function(sent){return sent.id===item.id;});});
               if(app && chatAttachment.app === app) clearChatAttachment();
@@ -19459,12 +22011,25 @@
         chatAttachment.error = '';
         renderChatAttachment();
         syncDraftState();
-        prepareChatAttachment(file, roomId, null).then(function(prepared){
+        var extras = (chatAttachment.more || []).slice();
+        if(extras.length) chatAttachment.progress = 'Uploading 1 of ' + (extras.length + 1) + '\u2026';
+        renderChatAttachment();
+        // A bot's or Mia's chat takes every file in one message, so the reply
+        // sees them together. A company's Hub takes one file a message, so
+        // there the others follow one by one.
+        var together = extras.length > 0 && !inHubRoom(roomId);
+        var uploaded = !together ? prepareChatAttachment(file, roomId, null)
+          : prepareChatAttachments([file].concat(extras.map(function(item){ return item.file; })), roomId, function(number, total){
+            chatAttachment.progress = 'Uploading ' + number + ' of ' + total + '\u2026';
+            renderChatAttachment();
+          });
+        uploaded.then(function(prepared){
           if(input.value.trim() === draftText) input.value = '';
-          return sendActiveRoomMessage(text, null, prepared, roomId).then(function(result){
+          return sendActiveRoomMessage(text, threadRoot, prepared, roomId).then(function(result){
             if(result && (result.status === 200 || result.status === 201 || result.undelivered)){
               googleDriveDrafts[driveRoomId]=(googleDriveDrafts[driveRoomId]||[]).filter(function(item){return !driveFiles.some(function(sent){return sent.id===item.id;});});
               clearChatAttachment();
+              if(extras.length && !together) return sendMoreChatAttachments(extras, roomId, 2, extras.length + 1);
             } else {
               chatAttachment.busy = false;
               chatAttachment.error = result && result.data && result.data.error || 'Message send failed.';
@@ -19475,16 +22040,44 @@
           });
         }).catch(function(err){
           chatAttachment.busy = false;
-          chatAttachment.error = err && err.message || 'Image upload failed.';
+          chatAttachment.progress = '';
+          chatAttachment.error = err && err.message || 'Upload failed. Press Enter to try again.';
           renderChatAttachment();
           syncDraftState();
+        });
+      }
+      // The other files, one message each, through the same upload. A file that
+      // fails stays in the composer with the ones after it, to send again.
+      function sendMoreChatAttachments(items, roomId, number, total){
+        if(!items.length){ syncDraftState(); return; }
+        var item = items[0];
+        chatAttachment.file = item.file; chatAttachment.previewUrl = item.previewUrl;
+        chatAttachment.more = items.slice(1); chatAttachment.busy = true; chatAttachment.error = '';
+        chatAttachment.progress = 'Uploading ' + number + ' of ' + total + '\u2026';
+        renderChatAttachment(); syncDraftState();
+        return prepareChatAttachment(item.file, roomId, null).then(function(prepared){
+          return sendActiveRoomMessage('', threadRoot, prepared, roomId);
+        }).then(function(result){
+          if(!(result && (result.status === 200 || result.status === 201 || result.undelivered))) throw new Error(result && result.data && result.data.error || 'Message send failed.');
+          var rest = items.slice(1);
+          if(item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+          chatAttachment = {file: null, app: null, previewUrl: null, busy: false, error: '', more: [], progress: ''};
+          renderChatAttachment();
+          return sendMoreChatAttachments(rest, roomId, number + 1, total);
+        }).catch(function(err){
+          chatAttachment.busy = false; chatAttachment.progress = '';
+          var reason = String(err && err.message || 'upload failed').replace(/[.!?]*$/, '.');
+          chatAttachment.error = (item.file.name || 'A file') + ' didn\u2019t send: ' + reason + ' Press Enter to try again.';
+          renderChatAttachment(); syncDraftState();
         });
       }
       // Group tags reach many people at once — confirm the blast radius
       // first. Cancel keeps the draft in the composer untouched.
       var counts = groupTagCounts(text);
-      if(counts && (counts.agents || counts.humans)){ openGroupSendConfirm(counts, reallySend); return; }
-      reallySend();
+      // A bot with a shared folder gets the company's latest files first.
+      var send = function(){ pullSharedFolderBeforeSend(chatWs.activeRoomId).then(reallySend); };
+      if(counts && (counts.agents || counts.humans)){ openGroupSendConfirm(counts, send); return; }
+      send();
     }
     // Send lights up (and the hint swaps to how-to-send) only once there's
     // a real draft — mirrors the mock's sendStyle/hint being keyed off
@@ -19505,13 +22098,22 @@
         if(chatWs.activeRoomId && !chatAttachment.busy) setComposerPlusMenu(el('#ccPlusMenu').hidden ? 'menu' : null);
       });
       fileInput.addEventListener('change', function(){
-        if(stageChatAttachment(fileInput.files && fileInput.files[0])) syncDraftState();
+        if(stageChatAttachments(fileInput.files)) syncDraftState();
+        fileInput.value = '';
       });
       wireComposerPlusMenu(fileInput, syncDraftState);
     }
     composerAttachmentStaged = syncDraftState;
     if(attachStrip){
       attachStrip.addEventListener('click', function(e){
+        var extra = e.target.closest('[data-attach-more]');
+        if(extra && !chatAttachment.busy){
+          var removed = chatAttachment.more.splice(Number(extra.getAttribute('data-attach-more')), 1)[0];
+          if(removed && removed.previewUrl) URL.revokeObjectURL(removed.previewUrl);
+          renderChatAttachment();
+          syncDraftState();
+          return;
+        }
         if(e.target.closest('.cc-attach-remove') && !chatAttachment.busy){
           clearChatAttachment();
           syncDraftState();
@@ -19521,14 +22123,81 @@
     input.addEventListener('paste', function(e){
       var items = e.clipboardData && e.clipboardData.items;
       if(!items) return;
+      // A pasted image joins the files already waiting, as one picked with + does.
+      var pasted = [];
       for(var i = 0; i < items.length; i++){
-        if(items[i].kind === 'file' && /^image\//.test(items[i].type || '')){
-          var pasted = items[i].getAsFile();
-          if(pasted && stageChatAttachment(pasted)) syncDraftState();
-          break;
-        }
+        var image = items[i].kind === 'file' && /^image\//.test(items[i].type || '') ? items[i].getAsFile() : null;
+        if(image) pasted.push(image);
       }
+      if(pasted.length && stageChatAttachments(pasted)) syncDraftState();
     });
+    // Files dragged onto the composer attach as if picked with +: the same
+    // checks, previews, upload progress and errors.
+    var composer = input.closest('.chat-composer-wrap');
+    function draggingFiles(e){ return !!(e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], 'Files') !== -1); }
+    // A link or text dragged from the Mia browser (or any page) carries no
+    // file: it goes into the prompt at the cursor instead.
+    function draggingText(e){
+      var types = e.dataTransfer && e.dataTransfer.types || [];
+      return !draggingFiles(e) && (Array.prototype.indexOf.call(types, 'text/uri-list') !== -1 || Array.prototype.indexOf.call(types, 'text/plain') !== -1);
+    }
+    function droppedText(dataTransfer){
+      var uris = String(dataTransfer.getData('text/uri-list') || '').split(/\r?\n/).filter(function(line){ return line && line.charAt(0) !== '#'; });
+      return (uris.length ? uris.join(' ') : String(dataTransfer.getData('text/plain') || '')).trim();
+    }
+    function insertIntoPrompt(text){
+      var start = input.selectionStart == null ? input.value.length : input.selectionStart;
+      var end = input.selectionEnd == null ? start : input.selectionEnd;
+      var before = input.value.slice(0, start), after = input.value.slice(end);
+      var piece = (before && !/\s$/.test(before) ? ' ' : '') + text + (after && !/^\s/.test(after) ? ' ' : '');
+      input.value = before + piece + after;
+      input.selectionStart = input.selectionEnd = before.length + piece.length;
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+    }
+    if(composer){
+      var dragDepth = 0;
+      composer.addEventListener('dragenter', function(e){
+        if(!draggingFiles(e)) return;
+        e.preventDefault();
+        dragDepth += 1;
+        composer.classList.toggle('is-drop-target', !!chatWs.activeRoomId && !chatAttachment.busy);
+      });
+      composer.addEventListener('dragover', function(e){
+        if(!draggingFiles(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = chatWs.activeRoomId && !chatAttachment.busy ? 'copy' : 'none';
+      });
+      composer.addEventListener('dragleave', function(){
+        dragDepth = Math.max(0, dragDepth - 1);
+        if(!dragDepth) composer.classList.remove('is-drop-target');
+      });
+      composer.addEventListener('dragover', function(e){
+        if(!draggingText(e) || e.target === input) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+      });
+      composer.addEventListener('drop', function(e){
+        if(draggingText(e)){
+          var text = droppedText(e.dataTransfer);
+          if(!text) return;
+          e.preventDefault();
+          insertIntoPrompt(text);
+          input.focus();
+          return;
+        }
+        if(!draggingFiles(e)) return;
+        e.preventDefault();
+        dragDepth = 0;
+        composer.classList.remove('is-drop-target');
+        if(!chatWs.activeRoomId || chatAttachment.busy) return;
+        if(stageChatAttachments(e.dataTransfer.files)) syncDraftState();
+        input.focus();
+      });
+    }
+    // A file dropped anywhere else in the app is ignored instead of opening
+    // in place of the app.
+    document.addEventListener('dragover', function(e){ if(draggingFiles(e) && !(composer && composer.contains(e.target))) e.preventDefault(); });
+    document.addEventListener('drop', function(e){ if(draggingFiles(e) && !(composer && composer.contains(e.target))) e.preventDefault(); });
     input.addEventListener('input', syncDraftState);
     input.addEventListener('focus', syncDraftState);
     sendBtn.addEventListener('click', function(){
@@ -19563,7 +22232,24 @@
       var pill = e.target.closest('[data-thread-toggle]');
       if(pill) openChatThread(pill.getAttribute('data-root-id'));
     });
+    thread.addEventListener('keydown', function(e){
+      if(e.key !== 'Enter' && e.key !== ' ') return;
+      var pill = e.target.closest && e.target.closest('[data-thread-toggle]');
+      if(!pill) return;
+      e.preventDefault();
+      openChatThread(pill.getAttribute('data-root-id'));
+    });
   })();
+
+  // Copy buttons in message headers, in the main timeline and the docked
+  // thread panel alike. A <button>, so Enter and Space work without extra keys.
+  document.addEventListener('click', function(e){
+    var button = e.target && e.target.closest ? e.target.closest('[data-chat-copy]') : null;
+    if(!button) return;
+    e.preventDefault();
+    e.stopPropagation();
+    copyChatMessageText(button.getAttribute('data-chat-copy'));
+  });
 
   // Mote avatars in chat open the matching agent profile. The click is
   // delegated because the timeline and docked thread are rebuilt as messages
@@ -19743,18 +22429,6 @@
   (function(){
     var closeBtn = el('#ctpCloseBtn');
     if(closeBtn) closeBtn.addEventListener('click', closeChatThread);
-    var input = el('#ctpComposerInput');
-    if(input) input.addEventListener('keydown', function(e){
-      if(e.key !== 'Enter') return;
-      e.preventDefault();
-      var text = input.value.trim();
-      var roomId = chatWs.activeRoomId;
-      var state = roomId && chatRoomState(roomId);
-      var rootId = state && state.openThreadRoot;
-      if(!text || !rootId) return;
-      input.value = '';
-      sendActiveRoomMessage(text, rootId);
-    });
   })();
 
   (function(){
@@ -19859,7 +22533,7 @@
     var D = window.MiaDictation;
     if(!micBtn || !D) return;
     var state = 'idle'; // idle | starting | recording | transcribing
-    var recorder = null, stream = null, chunks = [], hideTimer = null;
+    var hideTimer = null;
 
     function show(message, opts){
       opts = opts || {};
@@ -19877,40 +22551,22 @@
       micBtn.classList.toggle('recording', next === 'recording');
       micBtn.disabled = next === 'transcribing' || next === 'starting';
     }
-    function speechFetch(path, opts){
-      opts = opts || {};
-      opts.credentials = 'include';
-      opts.headers = Object.assign({'X-MiaOS-Workspace':activeWorkspaceKey}, opts.headers || {});
-      return fetch(path, opts).then(function(r){
-        return r.json().catch(function(){ return {}; }).then(function(data){ return {status:r.status, data:data}; });
-      });
-    }
-    function releaseMic(){
-      if(stream){ stream.getTracks().forEach(function(track){ track.stop(); }); stream = null; }
-      recorder = null;
-    }
+    // Also what a shared session's transcript listens with.
+    var engine = window.MiaSpeech = D.createEngine({
+      fetch: function(path, init){ return fetch(path, init); },
+      workspace: function(){ return activeWorkspaceKey; }
+    });
+    var recording = D.createRecorder({media: navigator.mediaDevices, MediaRecorder: window.MediaRecorder,
+      AudioContext: window.AudioContext || window.webkitAudioContext, transcribe: engine.transcribe});
     function fail(message){
-      releaseMic(); setState('idle');
+      recording.cancel(); setState('idle');
       show(message, {notice:true, autoHide:7000});
     }
 
-    // Engine/model gate. The model download only ever starts from this
-    // explicit confirmation, and goes to the user's Mia data folder.
     function ensureReady(){
-      return speechFetch('/api/speech/status').then(function(res){
-        var s = res.data || {};
-        if(!s.binaryReady){
-          throw new Error('Dictation is missing from this copy of Mia. Reinstall Mia to get it back.');
-        }
-        if(s.modelReady) return true;
-        if(!window.confirm('Dictation runs on this computer with the whisper.cpp "' + s.model + '" speech model (about 142 MB).\n\nDownload it once from huggingface.co into your Mia data folder? Your audio is never uploaded anywhere.')){
-          return false;
-        }
-        show('Downloading speech model… (one time, about 142 MB)');
-        return speechFetch('/api/speech/model', {method:'POST'}).then(function(done){
-          if(done.status !== 200) throw new Error((done.data && done.data.message) || 'Model download failed.');
-          return true;
-        });
+      return engine.ready({
+        confirm: function(text){ return window.confirm(text); },
+        onDownloading: function(){ show('Downloading speech model… (one time, about 142 MB)'); }
       });
     }
 
@@ -19918,14 +22574,9 @@
       setState('starting');
       ensureReady().then(function(ok){
         if(!ok){ setState('idle'); hide(); return; }
-        return navigator.mediaDevices.getUserMedia({audio:true}).then(function(media){
-          stream = media; chunks = [];
-          recorder = new MediaRecorder(media);
-          recorder.ondataavailable = function(ev){ if(ev.data && ev.data.size) chunks.push(ev.data); };
-          recorder.onstop = onRecorded;
-          recorder.start();
+        return recording.start().then(function(){
           setState('recording');
-          show('Recording… click the mic again to stop');
+          show('Recording… click Send to send it, or the mic to stop and edit');
         });
       }).catch(function(error){
         var denied = error && (error.name === 'NotAllowedError' || error.name === 'SecurityError');
@@ -19933,27 +22584,20 @@
       });
     }
 
-    function onRecorded(){
-      var blob = new Blob(chunks, {type: (recorder && recorder.mimeType) || 'audio/webm'});
-      releaseMic();
+    // thenSend: the person clicked Send while recording, so what was said
+    // goes into the box and out through the composer's own send.
+    function onRecorded(thenSend){
       setState('transcribing');
       show('Transcribing…');
-      blob.arrayBuffer().then(function(bytes){
-        var ctx = new (window.AudioContext || window.webkitAudioContext)();
-        return ctx.decodeAudioData(bytes).then(function(audio){
-          ctx.close();
-          var channels = [];
-          for(var c = 0; c < audio.numberOfChannels; c++) channels.push(audio.getChannelData(c));
-          return D.toWav16k(channels, audio.sampleRate);
-        });
-      }).then(function(wav){
-        return speechFetch('/api/speech/transcribe', {method:'POST', headers:{'Content-Type':'audio/wav'}, body:wav});
-      }).then(function(res){
-        if(res.status !== 200) throw new Error((res.data && res.data.message) || 'Transcription failed.');
-        var text = String((res.data && res.data.text) || '').trim();
+      recording.stop().then(function(text){
         setState('idle');
-        if(!text){ show('No speech detected.', {notice:true, autoHide:3000}); return; }
         var input = el('#ccInput');
+        if(!text){
+          show('No speech detected.', {notice:true, autoHide:3000});
+          // Send with words already typed still sends them.
+          if(thenSend && input && input.value.trim()) submitComposerDraft();
+          return;
+        }
         if(input){
           var next = D.insertText(input.value, input.selectionStart, input.selectionEnd, text);
           input.value = next.value;
@@ -19962,36 +22606,88 @@
           input.dispatchEvent(new Event('input', {bubbles:true}));
         }
         hide();
+        if(thenSend) submitComposerDraft();
       }).catch(function(error){ fail((error && error.message) || 'Transcription failed.'); });
     }
 
     micBtn.addEventListener('click', function(){
-      if(state === 'recording'){ try { recorder.stop(); } catch(_){ fail('Recording stopped unexpectedly.'); } return; }
+      if(state === 'recording'){ onRecorded(); return; }
       if(state === 'idle') start();
     });
+    // Send while recording finishes the dictation and sends it in one click.
+    // The mic still stops into the box, for editing before sending. A Send
+    // button that is a Stop button keeps stopping the task.
+    var sendBtn = el('#ccSend');
+    if(sendBtn) sendBtn.addEventListener('click', function(e){
+      if(state === 'transcribing' && !sendBtn.getAttribute('data-stop-task-id')){ e.preventDefault(); e.stopImmediatePropagation(); return; }
+      if(state !== 'recording' || sendBtn.getAttribute('data-stop-task-id')) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      onRecorded(true);
+    }, true);
   })();
 
   /* ============ CHAT: connected model picker ============
      The picker is deliberately per-turn. It reads Hermes' authenticated
      inventory, walks model family -> variant -> reasoning effort -> speed,
      and sends the completed choice in native event metadata. It never writes
-     the saved harness preference or invents a provider/model locally. */
-  (function(){
-    var btn = el('#ccModelBtn');
-    var menu = el('#ccModelMenu');
-    var optionsWrap = el('#ccModelOptions');
-    var title = el('#ccModelMenuTitle');
-    var back = el('#ccModelBack');
-    var tags = el('#ccModelTags');
-    var selectionSummary = el('#ccModelSelection');
-    var pickerRoot = el('#ccModelSelect');
-    if(!btn || !menu || !optionsWrap || !title || !back || !tags || !pickerRoot) return;
+     the saved harness preference or invents a provider/model locally.
 
-    var picker = chatModelPicker;
+     The same picker also chooses an automation's model (mountChatModelPicker
+     with opts.onSelect): it shares the composer's inventory, keeps its own
+     selection, stops at the model (runs take no effort or speed), and offers
+     a "Bot's model" row that clears the automation's own choice. */
+  (function(){
+    var pickerRoot = el('#ccModelSelect');
+    var api = mountChatModelPicker(pickerRoot, chatModelPicker, {});
+    if(!api) return;
+    var tags = pickerRoot.querySelector('.cc-model-tags');
     new MutationObserver(function(){
       var value = el('#cipModelValue');
       if(value) value.textContent = tags.textContent.trim();
     }).observe(tags, {childList: true, characterData: true, subtree: true});
+  })();
+
+  // A picker state with its own selection that reads and loads the composer's
+  // connected-model inventory (chatModelPicker), so both stay in step.
+  function sharedInventoryModelPickerState(){
+    var state = {
+      selection: {provider:null, model:null, family:'', familyKey:'', familyProviderId:'', variant:'', reasoningEffort:'', speed:''},
+      stage: 'family',
+      showProviderSwitcher: false,
+      showApiProviders: false
+    };
+    ['loaded', 'loading', 'error', 'providers'].forEach(function(key){
+      Object.defineProperty(state, key, {
+        get: function(){ return chatModelPicker[key]; },
+        set: function(value){ chatModelPicker[key] = value; }
+      });
+    });
+    return state;
+  }
+
+  // Wires one model picker: pickerRoot holds the composer's picker markup
+  // (#ccModelSelect, or a copy of it), picker is its state. opts.onSelect
+  // makes it an automation picker; see the comment above.
+  function mountChatModelPicker(pickerRoot, picker, opts){
+    opts = opts || {};
+    if(!pickerRoot) return null;
+    function part(cls){ return pickerRoot.querySelector('.' + cls); }
+    var btn = part('cc-model-btn');
+    var menu = part('cc-model-menu');
+    var optionsWrap = part('cc-model-options');
+    var title = part('cc-model-menu-title');
+    var back = part('cc-model-back');
+    var tags = part('cc-model-tags');
+    var selectionSummary = part('cc-model-selection');
+    if(!btn || !menu || !optionsWrap || !title || !back || !tags) return null;
+    var modelOnly = typeof opts.onSelect === 'function';
+    var committed = modelOnly && opts.initial ? opts.initial : null;
+    // Composer choices are cached per chat; an automation's go to its form.
+    function commitSelection(selection){
+      if(!modelOnly){ cacheChatModelSelection(selection); return; }
+      committed = selection && selection.provider && selection.model ? {provider:selection.provider, model:selection.model} : null;
+      opts.onSelect(committed);
+    }
     var effortLabels = {none:'None', low:'Low', medium:'Medium', high:'High', xhigh:'Extra high', max:'Max', ultra:'Ultra'};
 
     // The "Choose a model family" back screen lists every provider offered by
@@ -20063,6 +22759,7 @@
     // default) rather than picker.selection, which goBack() clears on its way
     // back up to this screen.
     function activeFamilyProviderId(){
+      if(modelOnly) return committed && committed.provider;
       var cached = readCachedChatModelSelection();
       if(cached && cached.provider) return cached.provider;
       var current = currentEntry(entries());
@@ -20137,6 +22834,17 @@
     function hydrateSelection(){
       if(picker.selection.model || !picker.providers.length) return;
       var all = entries();
+      if(modelOnly){
+        var own = committed && all.filter(function(candidate){
+          return candidate.provider === committed.provider && candidate.model === committed.model;
+        })[0];
+        if(own){
+          setEntry(own, true);
+          picker.selection.reasoningEffort = 'none';
+          picker.selection.speed = 'normal';
+        }
+        return;
+      }
       var cached = readCachedChatModelSelection();
       var item = cached && all.filter(function(candidate){
         return candidate.provider === cached.provider && candidate.model === cached.model;
@@ -20149,13 +22857,20 @@
         picker.selection.speed = cached.speed === 'fast' && !item.fast ? 'normal' : cached.speed;
         return;
       }
-      item = currentEntry(all);
-      setEntry(item, true);
+      // A bot's chat starts on the bot's own model, the one it was made with.
+      var scope = chatModelSelectionScope();
+      var bot = scope && findBenchAgentByServerId(scope.slice(4));
+      item = bot && bot.model && all.filter(function(candidate){
+        return String(candidate.model).toLowerCase() === String(bot.model).toLowerCase()
+          && (!bot.modelProvider || candidate.provider === bot.modelProvider);
+      })[0];
+      setEntry(item || currentEntry(all), true);
     }
 
     function stage(){
       if(!picker.selection.familyKey) return 'family';
       if(!picker.selection.model) return 'variant';
+      if(modelOnly) return 'family';
       // Skip the effort stage for non-reasoning models — effort is auto-set to
       // 'none' in setEntry, so the picker proceeds directly to speed.
       var chosen = selectedEntry();
@@ -20180,6 +22895,10 @@
       var s = picker.selection;
       var chosen = selectedEntry();
       pickerRoot.classList.toggle('is-fast', s.speed === 'fast');
+      if(!s.model && modelOnly){
+        tags.textContent = opts.emptyLabel ? opts.emptyLabel(committed) : 'Model';
+        return;
+      }
       if(!s.model){
         // Settings and live inventory arrive asynchronously. Prefer the last
         // validated per-turn choice so its effort does not flash or stick at
@@ -20206,6 +22925,8 @@
         label = chosen.family + ' ' + label;
       }
       label = String(label || '').replace(/^GPT (\d)/, 'GPT-$1');
+      // The model alone, for places that keep no effort (a new bot's draft).
+      tags.setAttribute('data-model-label', label);
       // Don't show "None" in the pill — it's the implicit default for
       // non-reasoning models and just adds noise (e.g. "DeepSeek V4 Flash None").
       if(s.reasoningEffort && s.reasoningEffort !== 'none') label += ' ' + (effortLabels[s.reasoningEffort] || s.reasoningEffort);
@@ -20241,6 +22962,9 @@
       var html = '';
       if(currentStage === 'family'){
         title.textContent = 'Choose a model family';
+        if(opts.defaultChoice){
+          html += button(opts.defaultChoice.label, opts.defaultChoice.meta || '', 'data-choice="default"');
+        }
         var families = {};
         all.forEach(function(item){
           if(!families[item.familyKey]) families[item.familyKey] = {family:item.family, providers:[], key:item.familyKey, entries:[]};
@@ -20320,7 +23044,11 @@
       els('.cc-model-option', optionsWrap).forEach(function(choice){
         choice.addEventListener('click', function(){
           var kind = choice.getAttribute('data-choice');
-          if(kind === 'family'){
+          if(kind === 'default'){
+            picker.selection = {provider:null, model:null, family:'', familyKey:'', familyProviderId:'', variant:'', reasoningEffort:'', speed:''};
+            commitSelection(null);
+            closeMenu();
+          } else if(kind === 'family'){
             picker.selection.familyKey = choice.getAttribute('data-family-key');
             picker.selection.family = choice.getAttribute('data-family');
             picker.selection.familyProviderId = '';
@@ -20363,8 +23091,12 @@
             // stage the model can't act on.
             picker.selection.reasoningEffort = item && item.reasoning === false ? 'none' : '';
             picker.selection.speed = item && item.fast !== true ? 'normal' : '';
+            if(modelOnly){
+              picker.selection.reasoningEffort = 'none';
+              picker.selection.speed = 'normal';
+            }
             if(picker.selection.reasoningEffort && picker.selection.speed){
-              cacheChatModelSelection(picker.selection);
+              commitSelection(picker.selection);
               closeMenu();
             }
           } else if(kind === 'effort'){
@@ -20373,18 +23105,18 @@
             if(effortEntry && effortEntry.fast !== true){
               // No fast tier -> the effort pick completes the selection.
               picker.selection.speed = 'normal';
-              cacheChatModelSelection(picker.selection);
+              commitSelection(picker.selection);
               closeMenu();
             } else {
               picker.selection.speed = '';
               // Effort is already a complete normal-speed selection. Persist it
               // immediately so closing the optional speed step cannot restore
               // the old effort (the reported Medium -> High regression).
-              cacheChatModelSelection(Object.assign({}, picker.selection, {speed:'normal'}));
+              commitSelection(Object.assign({}, picker.selection, {speed:'normal'}));
             }
           } else if(kind === 'speed'){
             picker.selection.speed = choice.getAttribute('data-speed');
-            cacheChatModelSelection(picker.selection);
+            commitSelection(picker.selection);
             closeMenu();
           }
           render();
@@ -20404,7 +23136,8 @@
       renderOptions();
       var chosen = selectedEntry();
       var s = picker.selection;
-      var summary = chosen ? chosen.providerLabel + ' · ' + chosen.model : (s.family || 'No model selected');
+      var summary = chosen ? chosen.providerLabel + ' · ' + chosen.model
+        : (s.family || (modelOnly && opts.emptyLabel ? opts.emptyLabel(committed) : 'No model selected'));
       if(s.reasoningEffort && s.reasoningEffort !== 'none') summary += ' · ' + (effortLabels[s.reasoningEffort] || s.reasoningEffort);
       if(s.speed) summary += ' · ' + titleCase(s.speed);
       if(selectionSummary) selectionSummary.textContent = summary;
@@ -20477,7 +23210,7 @@
         picker.loaded = true;
         if(picker.providers.length) hydrateSelection();
         else {
-          clearCachedChatModelSelection();
+          if(!modelOnly) clearCachedChatModelSelection();
           picker.selection = {provider:null, model:null, family:'', familyKey:'', familyProviderId:'', variant:'', reasoningEffort:'', speed:''};
         }
       }).catch(function(error){
@@ -20490,6 +23223,66 @@
         picker.loading = false;
         render();
       });
+    }
+
+    function closeMenu(){
+      menu.classList.remove('open');
+      btn.setAttribute('aria-expanded', 'false');
+      // Always reopen on the default family stage, never mid-switcher.
+      picker.showProviderSwitcher = false;
+      picker.showApiProviders = false;
+    }
+
+    // An automation picker is rebuilt with its form; once its form leaves
+    // the page, its page-level listeners remove themselves.
+    function detached(){
+      if(document.contains(pickerRoot)) return false;
+      document.removeEventListener('click', onDocumentClick);
+      document.removeEventListener('keydown', onDocumentKeydown);
+      return true;
+    }
+    function onDocumentClick(event){
+      if(detached()) return;
+      if(!pickerRoot.contains(event.target)) closeMenu();
+    }
+    function onDocumentKeydown(event){
+      if(detached()) return;
+      if(event.key === 'Escape' && menu.classList.contains('open')){
+        event.preventDefault();
+        closeMenu();
+        btn.focus();
+      }
+    }
+
+    btn.addEventListener('click', function(event){
+      event.stopPropagation();
+      if(menu.classList.contains('open')) closeMenu();
+      else {
+        menu.classList.add('open');
+        render();
+        load();
+      }
+    });
+    back.addEventListener('click', function(event){
+      event.preventDefault();
+      event.stopPropagation();
+      goBack();
+    });
+    // Keep every interaction inside the picker from reaching the page-level
+    // click-away handlers. This is especially important in the IAB renderer,
+    // where a click on a freshly-rendered option can be retargeted while the
+    // menu is being rebuilt and look like an outside click.
+    pickerRoot.addEventListener('click', function(event){
+      event.stopPropagation();
+    });
+    document.addEventListener('click', onDocumentClick);
+    document.addEventListener('keydown', onDocumentKeydown);
+
+    if(modelOnly){
+      if(picker.loaded && picker.providers.length) hydrateSelection();
+      render();
+      if(!picker.loaded) load();
+      return {render: render, close: closeMenu};
     }
 
     picker.ensureLoaded = function(){ return load({refresh:true}); };
@@ -20521,48 +23314,9 @@
       render();
       return load({refresh:true});
     };
-
-    function closeMenu(){
-      menu.classList.remove('open');
-      btn.setAttribute('aria-expanded', 'false');
-      // Always reopen on the default family stage, never mid-switcher.
-      picker.showProviderSwitcher = false;
-      picker.showApiProviders = false;
-    }
-
-    btn.addEventListener('click', function(event){
-      event.stopPropagation();
-      if(menu.classList.contains('open')) closeMenu();
-      else {
-        menu.classList.add('open');
-        render();
-        load();
-      }
-    });
-    back.addEventListener('click', function(event){
-      event.preventDefault();
-      event.stopPropagation();
-      goBack();
-    });
-    // Keep every interaction inside the picker from reaching the page-level
-    // click-away handlers. This is especially important in the IAB renderer,
-    // where a click on a freshly-rendered option can be retargeted while the
-    // menu is being rebuilt and look like an outside click.
-    pickerRoot.addEventListener('click', function(event){
-      event.stopPropagation();
-    });
-    document.addEventListener('click', function(event){
-      if(!pickerRoot.contains(event.target)) closeMenu();
-    });
-    document.addEventListener('keydown', function(event){
-      if(event.key === 'Escape' && menu.classList.contains('open')){
-        event.preventDefault();
-        closeMenu();
-        btn.focus();
-      }
-    });
     render();
-  })();
+    return {render: render, close: closeMenu};
+  }
 
   /* ============ FIRST-RUN GUIDED TOUR ============
      A four-step coach-mark tour runs after the first successful login and can
@@ -20780,10 +23534,8 @@
 
   function tourFinish(){
     localStorage.setItem(TOUR_LS_KEY, '1');
-    if(tour.releaseVersion && window.miaDesktop && window.miaDesktop.state){
-      window.miaDesktop.state.set('miaIntroVersion', tour.releaseVersion);
-      tour.releaseVersion = null;
-    }
+    // Kept with the desktop app too, so an update never brings the guide back.
+    if(window.miaDesktop && window.miaDesktop.state) window.miaDesktop.state.set('miaIntroVersion', 'done');
     tourTeardown();
     if(tour.onFinish){var finish = tour.onFinish; tour.onFinish = null; finish();}
   }
@@ -20808,29 +23560,13 @@
     tourShowStep(0);
   }
 
-  function startUpdatedDesktopIntro(){
-    var desktop = window.miaDesktop;
-    if(!desktop || !desktop.version || !desktop.state) return false;
-    var version = desktop.version();
-    if(!version) return false;
-    var previous = desktop.state.get('miaIntroVersion');
-    // An installation predating version tracking may already have a completed
-    // tour or a restored browser. Treat it as an upgrade, not a new account.
-    var existingInstall = !!previous || !!localStorage.getItem(TOUR_LS_KEY) || shouldRestoreLocalBrowser();
-    if(previous !== version && existingInstall){
-      if(!previous) desktop.state.set('miaIntroVersion', 'legacy');
-      tour.releaseVersion = version;
-      tourStart();
-      return true;
-    }
-    if(!previous) desktop.state.set('miaIntroVersion', version);
-    return false;
-  }
-
   // Only ever auto-fires once the app shell is actually visible (called
   // from showApp(), never from the login wall) — see hideApp/showApp above.
   function tourMaybeAutoStart(){
     if(localStorage.getItem(TOUR_LS_KEY)) return;
+    // Someone who has used Mia on this computer before is not walked through it again.
+    var desktop = window.miaDesktop;
+    if(desktop && desktop.state && desktop.state.get('miaIntroVersion')) return;
     setTimeout(tourStart, 500);
   }
 
@@ -20847,22 +23583,44 @@
       if(window.MiaTabStrip && window.MiaTabStrip.mix.on()) return null;
       return classes.contains('automations-mode') ? 'automations' : classes.contains('artifacts-mode') ? 'artifacts' : classes.contains('apps-mode') ? 'apps' : classes.contains('browser-collab-mode') ? 'browser' : 'chat';
     },
-    blocked: function(){
-      if(!currentUser || tour.active || document.documentElement.classList.contains('workspace-handoff')) return true;
-      var login = el('#loginWall'), loading = el('#appLoadingOverlay');
-      if((login && !login.classList.contains('hidden')) || (loading && !loading.classList.contains('hidden'))) return true;
-      if(document.querySelector('.drawer-overlay.open, .styled-scrim.open')) return true;
-      // A closed drawer keeps its box off to the side; a dialog is open when
-      // it is what sits under its own middle.
-      return Array.prototype.some.call(document.querySelectorAll('[role="dialog"][aria-modal="true"]'), function(dialog){
-        var rect = dialog.getBoundingClientRect();
-        var x = rect.left + rect.width / 2, y = rect.top + Math.min(rect.height / 2, 40);
-        if(!rect.width || !rect.height || x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) return false;
-        var hit = document.elementFromPoint(x, y);
-        return !!hit && dialog.contains(hit);
-      });
-    }
+    blocked: appCovered
   }) : null;
+  // Something sits on top of the app: sign-in, loading, a dialog, the guided
+  // tour or AI mode's intro.
+  function appCovered(){
+    if(!currentUser || tour.active || document.documentElement.classList.contains('workspace-handoff')) return true;
+    if(document.querySelector('[data-ai-mode-intro], .app-confirm-overlay.open')) return true;
+    var login = el('#loginWall'), loading = el('#appLoadingOverlay');
+    if((login && !login.classList.contains('hidden')) || (loading && !loading.classList.contains('hidden'))) return true;
+    if(document.querySelector('.drawer-overlay.open, .styled-scrim.open')) return true;
+    // A closed drawer keeps its box off to the side; a dialog is open when
+    // it is what sits under its own middle.
+    return Array.prototype.some.call(document.querySelectorAll('[role="dialog"][aria-modal="true"]'), function(dialog){
+      var rect = dialog.getBoundingClientRect();
+      var x = rect.left + rect.width / 2, y = rect.top + Math.min(rect.height / 2, 40);
+      if(!rect.width || !rect.height || x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) return false;
+      var hit = document.elementFromPoint(x, y);
+      return !!hit && dialog.contains(hit);
+    });
+  }
+  // Flow mode is turned on here, and only then are its button and its intro there.
+  var flowModeToggle = el('#settingsFlowMode'), flowModeIntroRow = el('#settingsFlowModeIntroRow');
+  function showFlowModeSetting(){
+    var on = !!(window.MiaAiMode && window.MiaAiMode.on());
+    if(flowModeToggle) flowModeToggle.checked = on;
+    if(flowModeIntroRow) flowModeIntroRow.hidden = !on;
+  }
+  showFlowModeSetting();
+  window.addEventListener('load', showFlowModeSetting); // Flow's own file loads after this one
+  if(flowModeToggle) flowModeToggle.addEventListener('change', function(){
+    if(window.MiaAiMode) window.MiaAiMode.setOn(flowModeToggle.checked);
+    showFlowModeSetting();
+  });
+  var replayAiModeIntro = el('#settingsReplayAiModeIntro');
+  if(replayAiModeIntro) replayAiModeIntro.addEventListener('click', function(){
+    closeSettingsDrawer();
+    if(window.MiaAiMode) setTimeout(window.MiaAiMode.intro, 350);
+  });
   function maybeShowViewTips(){ if(viewTips) viewTips.maybeShow(); }
   var replayViewTips = el('#settingsReplayViewTips');
   if(replayViewTips) replayViewTips.addEventListener('click', function(){

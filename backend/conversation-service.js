@@ -19,12 +19,10 @@ function conversationMetadata(type, metadata) {
   const result = metadata && typeof metadata === 'object' && !Array.isArray(metadata)
     ? { ...metadata }
     : {};
-  // Which personal agent a chat belongs to is decided by the server alone; a
-  // client can never attach one (that would let a chat borrow another profile).
-  if (result.privateAgentId !== undefined) invalidInput('privateAgentId is set by the server');
   if (result.teamWorkspace !== undefined) {
-    if (type !== 'bot' || typeof result.teamWorkspace !== 'string' || !TEAM_WORKSPACE_PATTERN.test(result.teamWorkspace)) {
-      invalidInput('teamWorkspace must name a company workspace on a bot conversation');
+    // A company's bot chat, or your own chat with Mia in that company.
+    if ((type !== 'bot' && type !== 'agent') || typeof result.teamWorkspace !== 'string' || !TEAM_WORKSPACE_PATTERN.test(result.teamWorkspace)) {
+      invalidInput('teamWorkspace must name a company workspace on a bot or Mia conversation');
     }
   }
   if (type !== 'channel') return result;
@@ -43,6 +41,8 @@ function publicDispatch(dispatch) {
 }
 
 const TEAM_WORKSPACE_PATTERN = /^hub_[a-f0-9]{32}$/;
+// The mark on the chat that carries a person's AI mode run with Mia.
+const { AI_MODE_SOURCE, isAiModeConversation } = require('./ai-mode');
 
 // A bot's main Solo chat: not a "New conversation" and not a team's chat.
 function canonicalBotConversationCandidates(conversations) {
@@ -258,16 +258,11 @@ function createConversationService({ repository, authorization, realtime = null,
     // clean model session, while every older chat stays in History.
     const miaSource = Boolean(source && source.type === 'agent' && sourceMetadata.agentId === 'gateway');
     const botSource = Boolean(source && source.type === 'bot' && typeof sourceMetadata.botId === 'string' && sourceMetadata.botId.trim());
-    // A personal agent's chat is 'agent'-typed with privateAgentId and no agentId.
-    const privateSource = Boolean(source && source.type === 'agent' && !miaSource
-      && typeof sourceMetadata.privateAgentId === 'string' && sourceMetadata.privateAgentId);
-    if (!miaSource && !botSource && !privateSource) {
+    if (!miaSource && !botSource) {
       invalidInput('a bot or Mia conversation is required');
     }
     const metadata = {
-      ...(miaSource ? { agentId: 'gateway' }
-        : privateSource ? { privateAgentId: sourceMetadata.privateAgentId }
-          : { botId: sourceMetadata.botId.trim() }),
+      ...(miaSource ? { agentId: 'gateway' } : { botId: sourceMetadata.botId.trim() }),
       ...(Array.isArray(sourceMetadata.departments) ? { departments: sourceMetadata.departments.slice() } : {}),
       ...(typeof sourceMetadata.workspaceId === 'string' && sourceMetadata.workspaceId.trim()
         ? { workspaceId: sourceMetadata.workspaceId.trim() }
@@ -276,7 +271,9 @@ function createConversationService({ repository, authorization, realtime = null,
         ? { teamWorkspace: sourceMetadata.teamWorkspace }
         : {}),
       conversationMode: 'fresh',
-      source: 'native-ui-new-conversation',
+      // A company's My Bots chat keeps its mark, so the new conversation is
+      // still answered by the person's own bot (see botAnswersConversation).
+      source: sourceMetadata.source === 'team-bot-chat' ? 'team-bot-chat' : 'native-ui-new-conversation',
     };
     const owner = {
       principalId: required(principal && principal.principalId, 'principalId'),
@@ -285,7 +282,7 @@ function createConversationService({ repository, authorization, realtime = null,
     };
     const conversation = repository.createConversation({
       companyId: normalizedCompanyId,
-      type: miaSource || privateSource ? 'agent' : 'bot',
+      type: miaSource ? 'agent' : 'bot',
       name: source.name,
       createdBy: owner.principalId,
       createdAt,
@@ -311,6 +308,43 @@ function createConversationService({ repository, authorization, realtime = null,
         metadata: member.metadata || {},
       });
     }
+    ensureConversationMembers(conversation);
+    return conversation;
+  }
+
+
+  // AI mode has no chat on screen, so its run with Mia lives in a chat of its
+  // own: one per person and place (Solo, or a company). It is kept and listed
+  // with the person's other chats, so what was said there can be read later.
+  // "New chat" there starts another one; the earlier ones stay in the list,
+  // and coming back opens the newest.
+  function openAiModeConversation({ companyId, principal, createdAt, teamWorkspace, fresh = false } = {}) {
+    const normalizedCompanyId = required(companyId, 'companyId');
+    const owner = {
+      principalId: required(principal && principal.principalId, 'principalId'),
+      principalType: required(principal && principal.principalType, 'principalType'),
+      joinedAt: createdAt,
+    };
+    const place = teamWorkspace || '';
+    const kept = fresh ? null : repository.listConversations({ companyId: normalizedCompanyId, includeDeleted: false, limit: 1000 })
+      .filter((earlier) => isAiModeConversation(earlier) && earlier.createdBy === owner.principalId
+        && ((earlier.metadata || {}).teamWorkspace || '') === place)
+      .sort((one, other) => String(other.createdAt).localeCompare(String(one.createdAt)))[0];
+    // One kept from before this had a name of its own takes the name now.
+    if (kept && kept.name !== 'Flow mode') {
+      repository.updateConversation({ companyId: normalizedCompanyId, id: kept.id, name: 'Flow mode', updatedAt: kept.updatedAt || kept.createdAt });
+      kept.name = 'Flow mode';
+    }
+    const conversation = kept || repository.createConversation({
+      companyId: normalizedCompanyId,
+      type: 'agent',
+      name: 'Flow mode',
+      createdBy: owner.principalId,
+      createdAt,
+      metadata: { agentId: 'gateway', departments: [], conversationMode: 'fresh', source: AI_MODE_SOURCE, ...(teamWorkspace ? { teamWorkspace } : {}) },
+      owner,
+    });
+    ensureGatewayMember(conversation);
     ensureConversationMembers(conversation);
     return conversation;
   }
@@ -524,7 +558,11 @@ function createConversationService({ repository, authorization, realtime = null,
   function stopNoticeText({ targetType, reason, page }) {
     const noun = targetType === 'gateway' ? 'the agent' : 'the bot';
     if (reason === 'take-over') return `⏸ Browser is yours.${page ? ` I was on ${page}.` : ''} Press Continue when you want me back.`;
-    return `⏹ Stopped by you — ${noun} was mid-response.`;
+    // Nothing runs again by itself after a close (interrupted-work.js), so
+    // the chat says so instead of leaving the message without an answer.
+    // No emoji: the chat draws the stop button's square (site-notices.js).
+    if (reason === 'app-closed') return `Stopped when Mia closed — ${noun} was mid-response. Send it again to restart it.`;
+    return `Stopped by you — ${noun} was mid-response.`;
   }
 
   // Best-effort "where it left off" hint. server.js's verbose Hermes progress
@@ -666,6 +704,7 @@ function createConversationService({ repository, authorization, realtime = null,
   return {
     createConversation,
     createFreshBotConversation,
+    openAiModeConversation,
     listConversations,
     getConversation,
     deleteConversation,
@@ -678,6 +717,7 @@ function createConversationService({ repository, authorization, realtime = null,
     listEvents,
     listActiveDispatches,
     stopDispatch,
+    postStopNotice,
     updateEvent,
     toggleEventReaction,
     deleteEvent,

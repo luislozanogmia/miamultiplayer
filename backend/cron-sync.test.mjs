@@ -28,7 +28,16 @@ fs.writeFileSync(
 const fs = require('fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(commandLog)}, JSON.stringify(args) + '\\n');
+if (args.includes('pause') && args.includes('old-shared-job')) {
+  const file = ${JSON.stringify(jobsFile)};
+  const registry = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const job = registry.jobs.find((item) => item.id === 'old-shared-job');
+  if (job) { job.enabled = false; fs.writeFileSync(file, JSON.stringify(registry)); }
+}
 if (args.includes('create')) console.log('Created job: replacement-id');
+// A real run lasts as long as the job does; Run now must not wait for it.
+if (args.includes('run') && args.includes('job-slow-run')) setTimeout(() => {}, 8000);
+if (args.includes('run') && args.includes('job-broken-run')) process.exit(3);
 `
 );
 fs.chmodSync(fakeHermes, 0o755);
@@ -57,8 +66,35 @@ process.env.FAKE_HERMES_PYTHON_LOG = pythonLog;
 process.env.MIA_AUTOMATION_UTC_OFFSET_MIN = '360';
 
 const cronSync = require('./cron-sync.js');
+const baseAppPolicy = {
+  approvalStatus: () => 'valid',
+  approvalStatusForJob: () => 'valid',
+  approvedServers: () => [],
+  servers: () => ({}),
+  serverPrefix: 'u_',
+};
+cronSync.setScheduledMcpAppsPolicy(baseAppPolicy);
 const { createBotPackageStore } = require('./bot-packages.js');
 const botPackageStore = createBotPackageStore(botPackageRoot);
+
+test('startup blocks a gateway only when an active Mia automation exists', () => {
+  const original = fs.readFileSync(jobsFile);
+  try {
+    fs.writeFileSync(jobsFile, JSON.stringify({ jobs: [] }));
+    assert.equal(cronSync.hasActiveMiaJobs(), false);
+    fs.writeFileSync(jobsFile, JSON.stringify({ jobs: [
+      { id: 'other', name: 'Other app job', enabled: true },
+      { id: 'paused', name: 'Mia bot-id/automation-id · Bot · Work', enabled: false },
+    ] }));
+    assert.equal(cronSync.hasActiveMiaJobs(), false);
+    fs.writeFileSync(jobsFile, JSON.stringify({ jobs: [
+      { id: 'active', name: 'Mia bot-id/automation-id · Bot · Work', enabled: true },
+    ] }));
+    assert.equal(cronSync.hasActiveMiaJobs(), true);
+  } finally {
+    fs.writeFileSync(jobsFile, original);
+  }
+});
 
 function ensureBotPackage(bot) {
   const current = botPackageStore.findDirectory(bot.id);
@@ -75,7 +111,11 @@ function readCommands() {
     .trim()
     .split('\n')
     .filter(Boolean)
-    .map((line) => JSON.parse(line));
+    .map((line) => {
+      const args = JSON.parse(line);
+      const profile = args.indexOf('--profile');
+      return profile < 0 ? args : args.filter((_, index) => index !== profile && index !== profile + 1);
+    });
 }
 
 function resetCommands() {
@@ -83,7 +123,7 @@ function resetCommands() {
   fs.writeFileSync(pythonLog, '');
 }
 
-function readPythonCommands() {
+function readAllPythonCommands() {
   if (!fs.existsSync(pythonLog)) return [];
   return fs
     .readFileSync(pythonLog, 'utf8')
@@ -91,6 +131,11 @@ function readPythonCommands() {
     .split('\n')
     .filter(Boolean)
     .map((line) => JSON.parse(line));
+}
+
+// Job restrictions only; the one-time guard setup has its own test.
+function readPythonCommands() {
+  return readAllPythonCommands().filter((args) => args[1] !== cronSync.CRON_GUARD_SCRIPT);
 }
 
 function setJobs(jobs) {
@@ -120,9 +165,9 @@ function setExecutions(rows) {
     INSERT INTO executions
       (id, job_id, source, process_id, pid, status, claimed_at, started_at, finished_at, error)
     VALUES
-      (@id, @job_id, 'builtin', 'test-process', 1, @status, @claimed_at, @started_at, @finished_at, @error)
+      (@id, @job_id, 'builtin', 'test-process', @pid, @status, @claimed_at, @started_at, @finished_at, @error)
   `);
-  for (const row of rows) insert.run({ finished_at: null, error: null, ...row });
+  for (const row of rows) insert.run({ finished_at: null, error: null, pid: 1, ...row });
   executions.close();
 }
 
@@ -144,7 +189,10 @@ test.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
 
 test('every cron subprocess receives the strict Hermes environment allowlist', () => {
   const source = fs.readFileSync(new URL('./cron-sync.js', import.meta.url), 'utf8');
-  assert.equal([...source.matchAll(/env:\s*hermesProcessEnv\(\)/g)].length, 3);
+  assert.match(source, /function cronProcessEnv\(profile = 'default'\)[\s\S]*?const env = hermesProcessEnv\(\)/);
+  assert.match(source, /function cronPythonEnv\(profile = 'default'\)[\s\S]*?cronProcessEnv\(profile\)/);
+  // Run now starts its run detached, with the same allowlisted environment.
+  assert.match(source, /spawn\(launch\.command, \[\.\.\.launch\.prefixArgs, '--profile', profile, 'cron', '--accept-hooks', 'run', jobId\],\s*\{ detached: true, stdio: 'ignore', env: cronProcessEnv\(profile\) \}\)/);
 });
 
 test('briefing schedules preserve selected UTC offset and weekday across midnight', () => {
@@ -222,7 +270,10 @@ test('jobPromptFor requires an explicit scheduled task instead of guessing from 
   const prompt = cronSync.jobPromptFor(enabledAgent(), explicit);
   assert.match(prompt, /specialized task bot inside Mia/);
   assert.match(prompt, /authorized owner of this bot/);
-  assert.match(prompt, /Keep responses, reasoning, and tool use concise and tight/);
+  // Brevity is for the reply, never the investigation (the shared working method).
+  assert.doesNotMatch(prompt, /concise and tight/);
+  assert.match(prompt, /How you work:\n- Investigate until you have evidence/);
+  assert.match(prompt, /Check the data before the code/);
   assert.match(prompt, /web_extract[\s\S]*Task:\nRun the reminder now\.$/);
   assert.doesNotMatch(prompt, /Purpose:/);
   assert.doesNotMatch(prompt, /Publish the weekly newsletter/);
@@ -240,8 +291,10 @@ test('a slash-namespaced provider model id schedules a job', async () => {
   assert.ok(allCommands.some((args) => args.join(' ') === 'plugins enable mia-provider-limits'));
   assert.ok(fs.existsSync(path.join(hermesHome, 'plugins', 'mia-provider-limits', '__init__.py')));
   const commands = allCommands.filter((args) => args[0] !== 'plugins');
-  assert.equal(commands.length, 1);
+  assert.equal(commands.length, 2);
   assert.equal(commands[0][2], 'create');
+  assert.ok(commands[0].includes('--paused'));
+  assert.deepEqual(commands[1].slice(2), ['resume', 'replacement-id']);
   assert.deepEqual(commands[0].slice(commands[0].indexOf('--workdir'), commands[0].indexOf('--workdir') + 2), [
     '--workdir', cronSync.botPackageDirectoryFor(agent),
   ]);
@@ -278,7 +331,8 @@ test('the Claude subscription extended-context model id schedules a job', async 
   await cronSync.syncBotAutomation(agent, null);
 
   const commands = readCommands();
-  assert.equal(commands.length, 1);
+  assert.equal(commands.length, 2);
+  assert.deepEqual(commands[1].slice(2), ['resume', 'replacement-id']);
   assert.deepEqual(commands[0].slice(-4), [
     '--model', 'claude-sonnet-5-5[1m]',
     '--provider', 'claude-subscription-directsdk-experimental',
@@ -297,6 +351,34 @@ test('a model id with multiple slashes, a bare slash, or an unknown bracket suff
   }
 });
 
+test('a bot saved on the "default" placeholder runs on the model resolved for it, never on "default"', async () => {
+  resetCommands();
+  setJobs([]);
+  const agent = enabledAgent({ id: 'agent-placeholder', model: 'default', modelProvider: 'deepseek' });
+  await cronSync.syncBotAutomation(agent, null, null, { botModel: { provider: 'deepseek', model: 'deepseek-flash' } });
+  assert.deepEqual(readCommands()[0].slice(-4), ['--model', 'deepseek-flash', '--provider', 'deepseek']);
+
+  // Without a resolved model the placeholder is refused, in plain words.
+  resetCommands();
+  setJobs([]);
+  await assert.rejects(() => cronSync.syncBotAutomation(enabledAgent({ id: 'agent-placeholder-2', model: 'default' }), null),
+    /^Error: This automation has no valid connected model to run on\. Connect a model in Mia\.$/);
+  assert.equal(readCommands().length, 0);
+});
+
+test('with no connected model, a bot\'s running job is paused instead of sending its old model', async () => {
+  resetCommands();
+  const agent = enabledAgent({ id: 'agent-no-model', model: 'default' });
+  cronSync.migrateBotAutomations(agent);
+  const automation = agent.automations[0];
+  agent.hermesCronJobIds[automation.id] = 'placeholder-job';
+  setJobs([{ id: 'placeholder-job', name: cronSync.jobNameFor(agent, automation), enabled: true, model: 'default', provider: 'deepseek' }]);
+
+  await assert.rejects(() => cronSync.syncBotAutomation(agent, null, null, { botModel: null }), /no valid connected model/);
+
+  assert.deepEqual(readCommands().map((args) => args.slice(2)), [['pause', 'placeholder-job']]);
+});
+
 test('a stale Hermes job id is replaced by a newly created job', async () => {
   resetCommands();
   setJobs([]);
@@ -305,15 +387,17 @@ test('a stale Hermes job id is replaced by a newly created job', async () => {
   await cronSync.syncBotAutomation(agent, null);
 
   const commands = readCommands();
-  assert.equal(commands.length, 1);
+  assert.equal(commands.length, 2);
   assert.equal(commands[0][2], 'create');
+  assert.ok(commands[0].includes('--paused'));
+  assert.deepEqual(commands[1].slice(2), ['resume', 'replacement-id']);
   assert.deepEqual(commands[0].slice(-4), ['--model', 'deepseek-v4-pro', '--provider', 'deepseek']);
   assert.equal(commands.some((args) => args.includes('edit')), false);
   assert.equal(agent.hermesCronJobIds['automation-1'], 'replacement-id');
   const restrictions = readPythonCommands();
   assert.equal(restrictions.length, 1);
   assert.equal(restrictions[0][2], 'replacement-id');
-  assert.deepEqual(JSON.parse(restrictions[0][3]), ['web', 'todo', 'clarify', 'artifacts', 'mia_run_report']);
+  assert.deepEqual(JSON.parse(restrictions[0][3]), [...cronSync.scheduledBotToolsets(), 'no_mcp']);
   assert.equal(restrictions[0][4], cronSync.botPackageDirectoryFor(agent));
   assert.equal(restrictions[0][5], cronSync.artifactWorkspaceForBot(agent));
   assert.equal(fs.statSync(restrictions[0][5]).mode & 0o777, 0o700);
@@ -406,7 +490,7 @@ test('a package rename edits the owned job to the new workdir without creating a
     schedule: { expr: cronSync.automationToCronExpr(automation) },
     prompt: cronSync.jobPromptFor(agent, automation), deliver: 'local',
     model: agent.model, provider: agent.modelProvider,
-    enabled_toolsets: cronSync.BOT_TOOLSETS, workdir: oldDirectory,
+    enabled_toolsets: cronSync.scheduledBotToolsets(), workdir: oldDirectory,
     artifact_workspace: cronSync.artifactWorkspaceForBot(agent),
   }]);
 
@@ -415,7 +499,8 @@ test('a package rename edits the owned job to the new workdir without creating a
   const commands = readCommands();
   assert.equal(commands.filter((args) => args[2] === 'edit').length, 1);
   assert.equal(commands.some((args) => args[2] === 'create'), false);
-  assert.ok(commands[0].includes(newDirectory));
+  assert.ok(commands.find((args) => args[2] === 'edit').includes(newDirectory));
+  assert.deepEqual(commands.map((args) => args[2]), ['pause', 'edit', 'resume']);
 });
 
 test('a client-supplied foreign job id can never mutate another agent job', async () => {
@@ -435,8 +520,9 @@ test('a client-supplied foreign job id can never mutate another agent job', asyn
   await cronSync.syncBotAutomation(agent);
 
   const commands = readCommands();
-  assert.equal(commands.length, 1);
+  assert.equal(commands.length, 2);
   assert.equal(commands[0][2], 'create');
+  assert.deepEqual(commands[1].slice(2), ['resume', 'replacement-id']);
   assert.equal(commands.flat().includes('victim-job'), false);
   assert.equal(agent.hermesCronJobIds['automation-1'], 'replacement-id');
 });
@@ -475,9 +561,8 @@ test('a renamed existing job is adopted by agent id before creating a replacemen
   await cronSync.syncBotAutomation(agent);
 
   const commands = readCommands();
-  assert.equal(commands.length, 1);
-  assert.equal(commands[0][2], 'edit');
-  assert.equal(commands[0][3], 'existing-job');
+  assert.deepEqual(commands.map((args) => args[2]), ['pause', 'edit', 'resume']);
+  assert.equal(commands[1][3], 'existing-job');
   assert.equal(commands.some((args) => args.includes('create')), false);
   assert.equal(agent.hermesCronJobIds['automation-1'], 'existing-job');
 });
@@ -503,8 +588,9 @@ test('a brand-new Hermes profile creates its first automation when jobs.json is 
   await cronSync.syncBotAutomation(agent);
 
   const commands = readCommands();
-  assert.equal(commands.length, 1);
+  assert.equal(commands.length, 2);
   assert.equal(commands[0][2], 'create');
+  assert.deepEqual(commands[1].slice(2), ['resume', 'replacement-id']);
   assert.equal(agent.hermesCronJobIds['automation-1'], 'replacement-id');
   setJobs([]);
 });
@@ -688,10 +774,37 @@ test('a failed scheduled run produces one safe user-facing model connection erro
   const scan = cronSync.listUndeliveredBotCronResults(appDb);
   assert.equal(scan.length, 1);
   assert.equal(scan[0].sessionId, 'cron-failure-execution-failed');
-  assert.match(scan[0].content, /^Daily Research could not run because its DeepSeek connection/);
+  assert.match(scan[0].content, /^Daily Research could not complete because its DeepSeek model connection/);
   assert.doesNotMatch(scan[0].content, /DEEPSEEK_API_KEY|RuntimeError/);
 
   bot.hermesCronLastDeliveredSessionId = scan[0].sessionId;
+  require('./db').saveOne(appDb, 'bots', bot.id, bot);
+  assert.deepEqual(cronSync.listUndeliveredBotCronResults(appDb), []);
+  appDb.close();
+});
+
+test('generic failed-turn transcript surfaces its same-run billing error once', () => {
+  const Database = require('better-sqlite3');
+  const state = new Database(stateDbFile);
+  state.exec('DELETE FROM messages; DELETE FROM sessions;');
+  const sessionId = 'cron_job-billing_failed';
+  state.prepare('INSERT INTO sessions (id, source, started_at, ended_at, end_reason) VALUES (?, ?, ?, ?, ?)')
+    .run(sessionId, 'cron', '2026-09-20T15:00:01-06:00', '2026-09-20T15:00:05-06:00', 'cron_complete');
+  state.prepare('INSERT INTO messages (session_id, role, content, active) VALUES (?, ?, ?, 1)')
+    .run(sessionId, 'assistant', 'Your request was not processed. Send it again if you still want me to carry it out.');
+  state.close();
+  setExecutions([{ id: 'billing-execution', job_id: 'job-billing', status: 'failed',
+    claimed_at: '2026-09-20T15:00:00-06:00', started_at: '2026-09-20T15:00:00-06:00',
+    finished_at: '2026-09-20T15:00:04-06:00', error: 'HTTP 400 native error billing_error PRIVATE_DETAIL' }]);
+  const appDb = require('./db').openDb(':memory:');
+  const bot = { id: 'bot-billing', name: 'Monitor', kind: 'bot', hermesCronJobId: 'job-billing', automation: { prompt: 'Check status.' } };
+  require('./db').saveOne(appDb, 'bots', bot.id, bot);
+  const scan = cronSync.listUndeliveredBotCronResults(appDb);
+  assert.equal(scan.length, 1);
+  assert.equal(scan[0].sessionId, sessionId);
+  assert.match(scan[0].content, /provider rejected the model request for a billing or account-access reason/);
+  assert.doesNotMatch(scan[0].content, /PRIVATE_DETAIL|Send it again/);
+  bot.hermesCronLastDeliveredSessionId = sessionId;
   require('./db').saveOne(appDb, 'bots', bot.id, bot);
   assert.deepEqual(cronSync.listUndeliveredBotCronResults(appDb), []);
   appDb.close();
@@ -775,6 +888,40 @@ test('active automation runs use Hermes execution liveness and retain their deli
     },
   };
   require('./db').saveOne(appDb, 'bots', bot.id, bot);
+
+  // The session a run's commands send leads back to the current execution.
+  // A matching name without a durable session, or a prior run of the same job,
+  // must not borrow its browser identity.
+  const state = new (require('better-sqlite3'))(stateDbFile);
+  state.exec('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, started_at REAL NOT NULL, ended_at REAL, end_reason TEXT)');
+  if (!state.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'parent_session_id'").get()) {
+    state.exec('ALTER TABLE sessions ADD COLUMN parent_session_id TEXT');
+  }
+  const addSession = state.prepare('INSERT INTO sessions (id, source, started_at, parent_session_id) VALUES (?, ?, ?, ?)');
+  const currentSession = 'cron_job-live_20260907_111226';
+  const oldSession = 'cron_job-live_20260907_100000';
+  addSession.run(currentSession, 'cron', Date.parse(startedAt) / 1000 + 0.1, null);
+  addSession.run(oldSession, 'cron', Date.parse(startedAt) / 1000 - 3600, null);
+  addSession.run('cron_job-live_20260907_111227', 'desktop', Date.parse(startedAt) / 1000 + 1, null);
+  addSession.run('cron_job-live_20260907_111229', 'cron', 'invalid', null);
+  addSession.run('cron_job-live_20260907_111230', 'cron', Date.now() / 1000 + 60, null);
+  addSession.run('compacted-1', 'cron', 1, currentSession);
+  addSession.run('compacted-2', 'cron', 1, 'compacted-1');
+  addSession.run('old-child', 'cron', 1, oldSession);
+  addSession.run('chat-child', 'desktop', 1, 'chat-parent');
+  state.close();
+  const named = cronSync.activeBotCronRunForSession(appDb, 'cron_job-live_20260907_111226');
+  assert.equal(named.bot.id, bot.id);
+  assert.equal(named.jobId, 'job-live');
+  assert.deepEqual(named.folders, []);
+  for (const other of ['', 'job-live', 'cron_job-live', 'cron_job-other_20260907_111226', 'execution-live',
+    'cron_job-live_20260907_111228', 'cron_job-live_20260907_111227',
+    'cron_job-live_20260907_111229', 'cron_job-live_20260907_111230', oldSession, 'old-child', 'x'.repeat(201)]) {
+    assert.equal(cronSync.activeBotCronRunForSession(appDb, other), null);
+  }
+  // A long run that compacted its history goes on under a new session id.
+  assert.equal(cronSync.activeBotCronRunForSession(appDb, 'compacted-2').jobId, 'job-live');
+  assert.equal(cronSync.activeBotCronRunForSession(appDb, 'chat-child'), null);
 
   const runs = cronSync.listActiveBotCronRuns(appDb);
   assert.equal(runs.length, 1);
@@ -1079,7 +1226,7 @@ test('a new job for an automation with steps stores its step-report context, the
   await cronSync.syncBotAutomation(bot);
 
   const restriction = readPythonCommands()[0];
-  assert.deepEqual(JSON.parse(restriction[3]), ['web', 'todo', 'clarify', 'artifacts', 'mia_run_report']);
+  assert.deepEqual(JSON.parse(restriction[3]), [...cronSync.scheduledBotToolsets(), 'no_mcp']);
   assert.deepEqual(JSON.parse(restriction[6]), { automationId: 'roundup', steps: 3 });
   // The first job with steps also installs and enables the tool where jobs run.
   assert.ok(readCommands().some((args) => args.join(' ') === 'plugins enable mia-run-report'));
@@ -1109,7 +1256,7 @@ test('an existing job without the step-report context is edited to get it', asyn
     schedule: { expr: cronSync.automationToCronExpr(automation, 360) },
     prompt: cronSync.jobPromptFor(bot, automation), deliver: 'local',
     model: bot.model, provider: bot.modelProvider,
-    enabled_toolsets: cronSync.BOT_TOOLSETS, workdir: directory,
+    enabled_toolsets: [...cronSync.scheduledBotToolsets(), 'no_mcp'], workdir: directory,
     artifact_workspace: cronSync.artifactWorkspaceForBot(bot),
   };
   setJobs([base]);
@@ -1135,4 +1282,222 @@ test('a company bot works in its company folder beside bots/, found again after 
   assert.equal(otherTeam, path.join(teamsRoot, 'Acme Ops-2', 'LinkedIn'), 'another team never shares a folder');
   assert.ok(!folder.startsWith(artifactRoot + path.sep), 'never inside the Solo bot folders');
   assert.throws(() => cronSync.teamBotWorkspace({ teamId: '../x', teamName: 'x' }, { registrationId: 'reg1', name: 'x' }));
+});
+
+test('a scheduled run gets the same tools as the bot in chat, plus artifacts and step reports', async () => {
+  const { botToolsets } = require('./hermes-bot-profile.js');
+  const full = cronSync.scheduledBotToolsets({ searchOnly: false });
+  assert.deepEqual(full, [...botToolsets({ searchOnly: false }), 'artifacts', 'mia_run_report'], 'one shared list, nothing separate');
+  for (const tool of ['terminal', 'file', 'web']) assert.ok(full.includes(tool), `${tool} in a scheduled run`);
+  const searchOnly = cronSync.scheduledBotToolsets({ searchOnly: true });
+  assert.ok(!searchOnly.includes('terminal') && !searchOnly.includes('file'), 'a search-only bot stays search-only on a schedule');
+  assert.deepEqual(searchOnly, [...botToolsets({ searchOnly: true }), 'artifacts', 'mia_run_report']);
+});
+
+test('a scheduled job keeps the bot\'s tools across a resync, and an old narrow job is widened', async () => {
+  resetCommands();
+  setJobs([]);
+  const bot = stepBot(['Check disk', 'Report']);
+  await cronSync.syncBotAutomation(bot);
+  const restriction = readPythonCommands()[0];
+  const tools = JSON.parse(restriction[3]);
+  assert.deepEqual(tools, [...cronSync.scheduledBotToolsets(), 'no_mcp']);
+  const automation = bot.automations[0];
+  const job = {
+    id: bot.hermesCronJobIds[automation.id], name: cronSync.jobNameFor(bot, automation), enabled: true,
+    schedule: { expr: cronSync.automationToCronExpr(automation) },
+    prompt: cronSync.jobPromptFor(bot, automation), deliver: 'local',
+    model: bot.model, provider: bot.modelProvider,
+    enabled_toolsets: tools, workdir: cronSync.botPackageDirectoryFor(bot),
+    artifact_workspace: cronSync.artifactWorkspaceForBot(bot),
+    mia_run_report: { automationId: automation.id, steps: 2 },
+  };
+  resetCommands();
+  setJobs([job]);
+  await cronSync.syncBotAutomation(bot);
+  assert.equal(readCommands().filter((args) => args[2] === 'edit').length, 0, 'the resync leaves the tools alone');
+  assert.equal(readPythonCommands().length, 0);
+
+  resetCommands();
+  setJobs([{ ...job, enabled_toolsets: ['web', 'todo', 'clarify', 'artifacts', 'mia_run_report'] }]);
+  await cronSync.syncBotAutomation(bot);
+  assert.equal(readCommands().filter((args) => args[2] === 'edit').length, 1, 'a job from before is brought up to the bot\'s tools');
+  assert.deepEqual(JSON.parse(readPythonCommands()[0][3]), [...cronSync.scheduledBotToolsets(), 'no_mcp']);
+});
+
+test('the first scheduled job sets the bot\'s guards where jobs run, once', async () => {
+  const guardCalls = readAllPythonCommands().filter((args) => args[1] === cronSync.CRON_GUARD_SCRIPT);
+  // Earlier tests in this file already synced jobs; the guard ran exactly once for all of them.
+  assert.equal(guardCalls.length <= 1, true);
+  const guard = path.join(hermesHome, 'miaos-shell-guard.sh');
+  assert.ok(fs.existsSync(guard), 'the chat shell guard is written beside the jobs');
+  assert.match(cronSync.CRON_GUARD_SCRIPT, /cron_mode"\]="approve"/, 'only ask-before-do asks, as in chat');
+  assert.match(cronSync.CRON_GUARD_SCRIPT, /protected_instruction_files"\]=True/);
+  assert.match(cronSync.CRON_GUARD_SCRIPT, /"mode"\]="manual" if .*=="off"/, 'approvals off would skip every gate, so it is turned back on');
+});
+
+test('a plugin already enabled where jobs run is not enabled again at startup', () => {
+  const config = path.join(hermesHome, 'config.yaml');
+  try {
+    fs.writeFileSync(config, 'plugins:\n  enabled:\n    - mia-ask-before-do\n    - mia-run-report\n  disabled:\n    - mia-run-report\nterminal:\n  enabled:\n    - mia-provider-limits\n');
+    assert.equal(cronSync.cronPluginEnabled('mia-ask-before-do'), true);
+    assert.equal(cronSync.cronPluginEnabled('mia-run-report'), false, 'a disabled entry wins, so it is enabled again');
+    assert.equal(cronSync.cronPluginEnabled('mia-provider-limits'), false, 'only the plugins list counts');
+  } finally {
+    fs.rmSync(config, { force: true });
+  }
+  assert.equal(cronSync.cronPluginEnabled('mia-ask-before-do'), false, 'no config yet');
+});
+
+
+test('Stop asks the running run to end, finds it after a pause, and never shows an abandoned paused run', () => {
+  setJobs([
+    { id: 'job-stop', name: 'Mia bot-stop · Stop me', enabled: false, state: 'paused' },
+    { id: 'job-gone', name: 'Mia bot-gone · Gone', enabled: false, state: 'paused' },
+  ]);
+  // A pid that is no longer running: spawn a process and let it exit.
+  const deadPid = require('node:child_process').spawnSync(process.execPath, ['-e', '0']).pid;
+  setExecutions([
+    { id: 'execution-stop', job_id: 'job-stop', status: 'running', pid: process.pid, claimed_at: '2026-09-07T10:00:00-06:00', started_at: '2026-09-07T10:00:01-06:00' },
+    { id: 'execution-gone', job_id: 'job-gone', status: 'running', pid: deadPid, claimed_at: '2026-09-07T10:01:00-06:00', started_at: '2026-09-07T10:01:01-06:00' },
+  ]);
+  const appDb = require('./db').openDb(':memory:');
+  const save = (id, jobId) => require('./db').saveOne(appDb, 'bots', id, {
+    id, name: id, kind: 'bot', hermesCronJobId: jobId,
+    automation: { enabled: false, frequency: 'interval', intervalMinutes: 5, prompt: 'Check it.' },
+  });
+  save('bot-stop', 'job-stop');
+  save('bot-gone', 'job-gone');
+
+  // Default view (the scheduler's own callers) is unchanged: paused runs are left out.
+  assert.deepEqual(cronSync.listActiveBotCronRuns(appDb), []);
+  const visible = cronSync.listActiveBotCronRuns(appDb, { includePaused: true });
+  assert.deepEqual(visible.map((run) => run.sessionId), ['execution-stop']);
+
+  const stopFolder = path.join(path.dirname(executionsDbFile), 'mia-stop');
+  const bot = require('./db').loadOne(appDb, 'bots', 'bot-stop');
+  const result = cronSync.stopBotAutomationRun(appDb, bot, visible[0].automationId);
+  assert.deepEqual(result, { status: 'stopping', executionId: 'execution-stop' });
+  assert.ok(fs.statSync(path.join(stopFolder, 'execution-stop')).isFile());
+  // Asking twice is fine and writes nothing new.
+  assert.equal(cronSync.stopBotAutomationRun(appDb, bot, visible[0].automationId).status, 'stopping');
+
+  const gone = require('./db').loadOne(appDb, 'bots', 'bot-gone');
+  const goneAutomation = cronSync.listActiveBotCronRuns(appDb, { includePaused: true }).length;
+  assert.equal(goneAutomation, 1);
+  assert.equal(cronSync.stopBotAutomationRun(appDb, gone, 'automation-1').status, 'not_running');
+  assert.equal(fs.existsSync(path.join(stopFolder, 'execution-gone')), false);
+  assert.equal(cronSync.stopBotAutomationRun(appDb, bot, 'no-such-automation').status, 'missing');
+  appDb.close();
+});
+
+test('Run now starts a long run and answers at once instead of waiting for it to finish', async () => {
+  const bot = { id: 'bot-run', name: 'Disk Bot', automations: [
+    { id: 'slow', name: 'Daily disk check', enabled: true, frequency: 'daily', time: '09:00', prompt: 'Check the disk' },
+    { id: 'broken', name: 'Broken', enabled: true, frequency: 'daily', time: '09:00', prompt: 'x' },
+  ] };
+  const before = fs.readFileSync(jobsFile, 'utf8');
+  fs.writeFileSync(jobsFile, JSON.stringify({ jobs: [
+    { id: 'job-slow-run', name: 'Mia bot-run/slow · Disk Bot · Daily disk check', enabled: true, state: 'scheduled' },
+    { id: 'job-broken-run', name: 'Mia bot-run/broken · Disk Bot · Broken', enabled: true, state: 'scheduled' },
+  ] }));
+  try {
+    const started = Date.now();
+    const result = await cronSync.runBotAutomationNow(bot, 'slow');
+    assert.deepEqual(result, { status: 'started', jobId: 'job-slow-run' });
+    assert.ok(Date.now() - started < 6000, 'answered before the 8 second run ended');
+    const ran = fs.readFileSync(commandLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    assert.ok(ran.some((args) => args.join(' ') === '--profile default cron --accept-hooks run job-slow-run'));
+    // A run that fails straight away is still reported as not started.
+    await assert.rejects(cronSync.runBotAutomationNow(bot, 'broken'), /exited/);
+  } finally {
+    fs.writeFileSync(jobsFile, before);
+  }
+});
+
+// The exact approved server list is a job toolset, not an inheritance of all
+// apps in the shared home. Hermes adds every configured MCP server to a job
+// that names none, so an unapproved job must say no_mcp.
+test('only an approved automation gets its exact connected app server', async () => {
+  try {
+    cronSync.setScheduledMcpAppsPolicy({
+      approvalStatus: () => 'valid',
+      approvalStatusForJob: () => 'valid',
+      approvedServers: (bot, automation) => bot.owner === 'owner@example.com' && automation.id === 'daily' ? ['u_attio'] : [],
+      servers: () => ({ u_attio: { url: 'https://mcp.attio.com/mcp', auth: 'oauth' } }),
+      serverPrefix: 'u_',
+    });
+    assert.deepEqual(cronSync.scheduledJobToolsets({ owner: 'owner@example.com' }, { id: 'daily' }), [...cronSync.scheduledBotToolsets(), 'u_attio']);
+    assert.deepEqual(cronSync.scheduledJobToolsets({ owner: 'owner@example.com' }, { id: 'other' }), [...cronSync.scheduledBotToolsets(), 'no_mcp']);
+    assert.deepEqual(cronSync.scheduledJobToolsets({ owner: 'teammate@example.com' }, { id: 'daily' }), [...cronSync.scheduledBotToolsets(), 'no_mcp']);
+    // The guard can remove pre-release app entries from the shared home.
+    const lines = cronSync.CRON_GUARD_SCRIPT.split('\n');
+    const start = lines.findIndex((line) => line.startsWith('ap='));
+    const snippet = ['import json,sys', 'cfg={}', 'm={"google":{"command":"g"},"u_asana":{"url":"https://old"}}',
+      ...lines.slice(start, lines.findIndex((line, index) => index > start && line === 'save_config(cfg)')), 'print(json.dumps(cfg["mcp_servers"],sort_keys=True))'].join('\n');
+    const { spawnSync } = await import('node:child_process');
+    const run = spawnSync('python3', ['-I', '-c', snippet, '', '', '', JSON.stringify({ u_attio: { url: 'https://mcp.attio.com/mcp' } }), 'u_'], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout), { google: { command: 'g' }, u_attio: { url: 'https://mcp.attio.com/mcp' } });
+    // No prefix (no policy yet): the apps are left as they are.
+    const untouched = spawnSync('python3', ['-I', '-c', snippet, '', '', '', '', ''], { encoding: 'utf8' });
+    assert.deepEqual(JSON.parse(untouched.stdout), { google: { command: 'g' }, u_asana: { url: 'https://old' } });
+  } finally {
+    cronSync.setScheduledMcpAppsPolicy(baseAppPolicy);
+  }
+  assert.deepEqual(cronSync.scheduledJobToolsets({ owner: 'teammate@example.com' }), [...cronSync.scheduledBotToolsets(), 'no_mcp']);
+});
+
+test('moving an approved automation to its app profile pauses the old shared job first', async () => {
+  resetCommands();
+  const bot = stepBot(['Read tasks', 'Summarize']);
+  bot.owner = 'owner@example.com';
+  const automation = bot.automations[0];
+  const old = { id: 'old-shared-job', name: cronSync.jobNameFor(bot, automation), enabled: true };
+  setJobs([old]);
+  const profile = require('./hermes-bot-profile').MIAOS_BOT_APPS_HERMES_PROFILE;
+  fs.mkdirSync(path.join(hermesHome, 'profiles', profile), { recursive: true });
+  try {
+    cronSync.setScheduledMcpAppsPolicy({
+      approvalStatus: () => 'valid',
+      approvalStatusForJob: () => 'valid',
+      approvedServers: (candidate, item) => candidate.id === bot.id && item.id === automation.id ? ['u_asana'] : [],
+      servers: () => ({ u_asana: { url: 'https://mcp.example.test/asana' } }),
+      serverPrefix: 'u_',
+    });
+    await cronSync.syncBotAutomation(bot);
+    const raw = fs.readFileSync(commandLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    const cron = raw.filter((args) => args.includes('cron'));
+    const pause = cron.findIndex((args) => args.includes('pause') && args.includes('old-shared-job'));
+    const create = cron.findIndex((args) => args.includes('create') && args.includes(profile));
+    const remove = cron.findIndex((args) => args.includes('remove') && args.includes('old-shared-job'));
+    assert.ok(pause >= 0 && create > pause && remove > create, 'old job is paused before new one is created, then removed');
+    assert.ok(cron[pause].includes('default'));
+    assert.ok(cron[create].includes(profile));
+    const restriction = readPythonCommands().find((args) => args[2] === 'replacement-id');
+    assert.ok(restriction);
+    assert.ok(JSON.parse(restriction[3]).includes('u_asana'));
+  } finally {
+    cronSync.setScheduledMcpAppsPolicy(baseAppPolicy);
+    setJobs([]);
+  }
+});
+
+test('Google and an approved app remain available together; teammate jobs stay app-free', () => {
+  try {
+    cronSync.setScheduledMcpAppsPolicy({
+      approvalStatus: (bot) => bot.owner === 'teammate@example.com' ? 'valid' : 'missing',
+      approvalStatusForJob: () => 'valid',
+      approvedServers: (bot, automation) => bot.owner === 'owner@example.com'
+        ? automation.id === 'google-only' ? ['google'] : ['google', 'u_asana'] : [],
+      servers: () => ({ google: true, u_asana: { url: 'https://mcp.example.test/asana' } }),
+      serverPrefix: 'u_',
+    });
+    assert.deepEqual(cronSync.scheduledJobToolsets({ owner: 'owner@example.com' }, { id: 'daily' }),
+      [...cronSync.scheduledBotToolsets(), 'google', 'u_asana']);
+    assert.deepEqual(cronSync.scheduledJobToolsets({ owner: 'owner@example.com' }, { id: 'google-only' }),
+      [...cronSync.scheduledBotToolsets(), 'google']);
+    assert.deepEqual(cronSync.scheduledJobToolsets({ owner: 'teammate@example.com' }, { id: 'daily' }),
+      [...cronSync.scheduledBotToolsets(), 'no_mcp']);
+  } finally { cronSync.setScheduledMcpAppsPolicy(baseAppPolicy); }
 });

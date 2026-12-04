@@ -7,7 +7,7 @@ import {join} from 'node:path';
 const require=createRequire(import.meta.url),Database=require('better-sqlite3');
 const {createHubBotClient,runLabel,withRunLabel,withoutRunLabel,REPLY_BYTES}=require('./hub-bot-client');
 const owner='local-user@localhost',teamId='a'.repeat(32),channelId='c'.repeat(32),jobId='d'.repeat(32);
-function fixture(t,{replyFailures=0,revokeDuringRun=false,smallPages=false,removeDuringHistory=false,ownRequest=false,replyText='A distinct bot reply',displayName='',priorBotBody=''}={}) {
+function fixture(t,{replyFailures=0,revokeDuringRun=false,smallPages=false,removeDuringHistory=false,ownRequest=false,replyText='A distinct bot reply',displayName='',priorBotBody='',channelKind='channel',memberIds=['user_owner','user_human']}={}) {
   const db=new Database(':memory:');t.after(()=>db.close());
   const dataDirectory=mkdtempSync(join(tmpdir(),'mia-hub-execution-'));
   writeFileSync(join(dataDirectory,'hub-connection.json'),JSON.stringify({url:'https://hub.example.test'}));
@@ -15,7 +15,7 @@ function fixture(t,{replyFailures=0,revokeDuringRun=false,smallPages=false,remov
   const triggerSequence=smallPages?40:2;
   const received=[];
   const response=(body,status=200)=>new Response(JSON.stringify(body),{status});
-  const client=createHubBotClient({db,dataDirectory,isOwnerActive:()=>true,checkIntervalMs:5,
+  const client=createHubBotClient({db,dataDirectory,isOwnerActive:()=>true,checkIntervalMs:5,retryDelayMs:1,tokenWaitMs:50,tokenPollMs:5,log:()=>{},
     getAccountIdentity:()=>({subject:'user_owner',email:'owner@example.test',issuer:'https://clerk.miamultiplayer.com'}),
     getBot:(id,email)=>botAvailable && id==='local' && email===owner?{id:'local',name:'Helper',instructions:'Shared purpose'}:null,listBots:()=>[],
     runBot:async args=>{
@@ -26,6 +26,7 @@ function fixture(t,{replyFailures=0,revokeDuringRun=false,smallPages=false,remov
     fetcher:async(url,options)=>{
       const body=options.body && JSON.parse(options.body);
       if(url.endsWith('/v1/me')) return response({teams:[{teamId,membership:{clerk_user_id:'user_owner',email:'owner@example.test',display_name:displayName}}]});
+      if(url.endsWith('/v1/teams/'+teamId+'/channels')) return response({channels:[{id:channelId,kind:channelKind,visibility:'private',member_ids:memberIds}]});
       if(url.endsWith('/bots')) {
         if(options.method==='POST') {registration={...body,owner_id:'user_owner'};return response({bot:registration});}
         return response({bots:registration?[registration]:[]});
@@ -59,7 +60,7 @@ function fixture(t,{replyFailures=0,revokeDuringRun=false,smallPages=false,remov
 }
 
 test('explicit approval executes once as approving participant for a handed-off request and retries delivery without inference',async t=>{
-  const f=fixture(t,{replyFailures:1});
+  const f=fixture(t,{replyFailures:2});
   await f.client.share(owner,f.input,'fixture.token');
   await f.client.poll(owner,f.input,'fixture.token');await f.client.idle();assert.equal(f.runs(),0,'polling never executes');
   await Promise.all([f.client.run(owner,f.input,'fixture.token'),f.client.run(owner,f.input,'fixture.token')]);
@@ -106,6 +107,19 @@ test('own request starts on poll without another approval and concurrent polls n
   assert.equal(f.runs(),1);
 });
 
+test('a bot asked by the person at this computer gets their open page and their own bot; anyone else\'s request gets neither',async t=>{
+  const f=fixture(t,{ownRequest:true});
+  await f.client.share(owner,f.input,'fixture.token');
+  await f.client.poll(owner,{...f.input,browserContext:{url:'https://example.test/page',title:'A page',extra:'dropped'}},'fixture.token');await f.client.idle();
+  assert.deepEqual(f.received[0].asker,{own:true,browserContext:{url:'https://example.test/page',title:'A page'},localBotId:'local'});
+
+  const g=fixture(t);
+  await g.client.share(owner,g.input,'fixture.token');
+  await g.client.poll(owner,{...g.input,browserContext:{url:'https://example.test/page',title:'A page'}},'fixture.token');
+  await g.client.run(owner,g.input,'fixture.token');await g.client.idle();
+  assert.deepEqual(g.received[0].asker,{own:false});
+});
+
 // Shared channels allow the Hub's 16,000-byte messages; a reply over the old
 // 4,000-byte local cap used to turn into "could not complete the request".
 test('long shared-channel replies are published, and over-limit replies are shortened instead of lost',async t=>{
@@ -115,7 +129,7 @@ test('long shared-channel replies are published, and over-limit replies are shor
   await f.client.share(owner,f.input,'fixture.token');
   await f.client.poll(owner,f.input,'fixture.token');await f.client.idle();
   assert.equal(withoutRunLabel(f.reply()),long);
-  assert.deepEqual(f.received[0].channel,{teamId,teamName:'',channelId});
+  assert.deepEqual(f.received[0].channel,{teamId,teamName:'',channelId,privateChat:false});
 
   const huge='é'.repeat(9000);
   const g=fixture(t,{ownRequest:true,replyText:huge});
@@ -153,4 +167,27 @@ test('a labelled reply still fits the Hub limit',()=>{
   const labelled=withRunLabel('a'.repeat(REPLY_BYTES*2),'Grok · Ran on Tom’s Mia');
   assert.ok(Buffer.byteLength(labelled)<=REPLY_BYTES);
   assert.match(labelled,/shortened to fit[^]*Ran on Tom/);
+});
+
+test('your Bot Instructions apply only in your own private chat with a company bot',async t=>{
+  const run=async options=>{
+    const f=fixture(t,options);
+    await f.client.share(owner,f.input,'fixture.token');
+    await f.client.poll(owner,f.input,'fixture.token');await f.client.idle();
+    // Someone else's request runs only once the owner approves it.
+    if(!options.ownRequest) {await f.client.run(owner,f.input,'fixture.token');await f.client.idle();}
+    return f.received[0].channel.privateChat;
+  };
+  assert.equal(await run({ownRequest:true,channelKind:'bot',memberIds:['user_owner']}),true,'your private bot chat');
+  assert.equal(await run({ownRequest:true,channelKind:'channel',memberIds:['user_owner','user_human']}),false,'a shared channel');
+  assert.equal(await run({ownRequest:true,channelKind:'bot',memberIds:['user_owner','user_human']}),false,'a bot chat someone else is in');
+  assert.equal(await run({ownRequest:false,channelKind:'bot',memberIds:['user_owner']}),false,'a message from someone else');
+});
+
+test('the bot turn uses the owner\'s Bot Instructions only for a private chat, else only ask-before-do', async () => {
+  const {readFileSync}=await import('node:fs');
+  const server=readFileSync(new URL('./server.js',import.meta.url),'utf8');
+  const start=server.indexOf('async function runSharedBotTurn(');
+  const body=server.slice(start,server.indexOf('\n}\n',start));
+  assert.match(body,/globalInstructions: channel\.privateChat === true\s*\? promptInstructions\(owner\)\.bot\s*: \{ askBeforeDo: currentInstructionSettings\(owner\)\.askBeforeDo \}/);
 });

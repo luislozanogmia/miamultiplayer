@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" sizes="192x192" href="assets/icons/mia-192.png" />
 <script src="assets/developer-mode-theme.js?v=20260909-csp-1"></script>
 <script src="assets/workspace-handoff.js?v=20261024-1"></script>
-<link rel="stylesheet" href="styles.css?v=20261103-multiplayer-1" />
+<link rel="stylesheet" href="styles.css?v=20261202-onboarding-tables" />
 <link rel="stylesheet" href="browser-work.css" />
 </head>
 <!-- Apply the active preview skin before the first paint so the legacy shell
@@ -141,6 +141,11 @@
             <div class="styled-integrations-view" id="styledConnectorsView">
               <div class="styled-connector-grid" id="hermesConnectorGrid"></div>
               <p id="hermesConnectorEmpty" class="hermes-catalog-empty" hidden>No connected apps match your search.</p>
+            <section class="mcp-apps" id="mcpApps" aria-labelledby="mcpAppsTitle">
+              <div class="mcp-apps-head"><h3 id="mcpAppsTitle">Your apps</h3><button type="button" class="mcp-apps-ask" id="mcpAppsAsk">Ask Mia to add an app</button></div>
+              <p class="mcp-apps-note">Apps Mia added for you, like your CRM. Tell her "add the MCP for Attio CRM" and she finds the vendor's own server and asks you first.</p>
+              <div class="mcp-apps-list" id="mcpAppsList"></div>
+            </section>
             </div>
           </div>
         </div>
@@ -394,6 +399,14 @@
               <button type="button" class="workspace-rail-tile workspace-rail-util" data-tools-action="connected-apps" aria-label="Connected apps">
                 <span class="workspace-rail-mark" aria-hidden="true"><svg data-icon-set="lucide" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5"></path><path d="M9 8V2"></path><path d="M15 8V2"></path><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"></path></svg></span><strong class="workspace-rail-name">Connected apps</strong>
               </button>
+              <div class="workspace-rail-sep rail-preview-sep" role="separator"></div>
+              <!-- Previews: Flow mode and Flow Tandem, as icons at the foot of the rail. An amber dot marks a preview. -->
+              <button type="button" class="workspace-rail-tile workspace-rail-util ai-mode-entry" id="aiModeEntry" data-ai-mode-enter aria-label="Flow mode, a preview. The ultimate interface, where the human intent becomes AI execution">
+                <span class="workspace-rail-mark" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2"/></svg></span><strong class="workspace-rail-name rail-preview-tip" aria-hidden="true">Flow mode<span class="ai-mode-entry-tag">Preview</span><small>The ultimate interface, where the human intent becomes AI execution</small></strong>
+              </button>
+              <button type="button" class="workspace-rail-tile workspace-rail-util ai-mode-entry" id="flowTandemEntry" data-flow-tandem-start aria-label="Flow Tandem, a preview. Keep working in the app while you and Mia talk it through">
+                <span class="workspace-rail-mark" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.6 9.4V8a5.4 5.4 0 0 1 10.8 0v1.4"/><rect x="1.8" y="9.2" width="3" height="4.4" rx="1.2"/><rect x="11.2" y="9.2" width="3" height="4.4" rx="1.2"/></svg></span><strong class="workspace-rail-name rail-preview-tip" aria-hidden="true">Flow Tandem<span class="ai-mode-entry-tag">Preview</span><small>Keep working in the app while you and Mia talk it through</small></strong>
+              </button>
               <button type="button" class="workspace-rail-tile workspace-rail-account" id="chatAcctBtn" aria-label="Your account" aria-haspopup="true" aria-expanded="false">
                 <span class="workspace-rail-mark chat-acct-avatar" id="chatAcctAvatar" aria-hidden="true">?</span><strong class="workspace-rail-name" id="chatAcctName">User</strong>
               </button>
@@ -475,8 +488,6 @@
                   <button type="button" class="chat-dm-add-btn" data-tools-action="new-bot" title="New bot" aria-label="New bot">+</button>
                 </div>
                 <div class="chat-recents" id="chatBots"></div>
-                <div class="chat-recents private-agents-list" id="chatPrivateAgents"></div>
-                <button type="button" class="sidebar-upcoming-row" data-tools-action="new-agent"><span class="sidebar-upcoming-mark" aria-hidden="true"><svg data-icon-set="lucide" viewBox="0 0 24 24" aria-hidden="true"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"></path><path d="M20 2v4"></path><path d="M22 4h-4"></path><circle cx="4" cy="20" r="2"></circle></svg></span><span class="row-text"><span class="row-label">New agent</span><span class="row-preview">Your own private agent</span></span></button>
               </div>
               <div class="chat-recents-group chat-starter-group" id="chatStarterBotsGroup">
                 <div class="chat-recents-head" data-rail-hide><span class="chat-recents-title">Starter bots</span></div>
@@ -488,8 +499,13 @@
                 <div class="sidebar-placeholder-group"><span class="mia-placeholder" style="width:42%"></span><span class="mia-placeholder" style="width:70%"></span><span class="mia-placeholder" style="width:60%"></span></div>
               </div>
             </div>
+            <button type="button" class="update-cue" id="miaUpdateCue" hidden>
+              <span class="update-cue-bar" data-update-bar></span>
+              <svg class="update-cue-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5M5 7.5l3 3 3-3M3 13h10"/></svg>
+              <span class="update-cue-text" data-update-text></span><span class="update-cue-detail" data-update-detail></span>
+            </button>
             <div class="chat-sidebar-footer" data-rail-hide>
-              <span class="csf-dot" id="chatSyncDot"></span><span id="chatSyncFooter">Connecting&hellip;</span>
+              <span class="csf-dot connecting" id="chatSyncDot"></span><span id="chatSyncFooter">Connecting&hellip;</span>
             </div>
             <div class="chat-sidebar-resize" data-chat-sidebar-resize title="Drag to resize sidebar" aria-hidden="true"></div>
           </aside>
@@ -507,6 +523,7 @@
               <div class="cc-recording-pill" id="ccRecordingPill"><span class="cc-recording-dot"></span><span id="ccRecordingText">Recording&hellip;</span></div>
               <div class="chat-dept-agents" id="chatDeptAgents" style="display:none;"></div>
               <div class="cc-goal-chip" id="ccGoalChip" hidden></div>
+              <div class="cc-goal-chip" id="ccLoopChip" hidden></div>
               <div class="chat-mention-popover" id="chatMentionPopover"></div>
               <div class="chat-composer-wrap">
                 <div class="cc-attach-strip" id="ccAttachStrip" style="display:none;"></div>
@@ -538,7 +555,7 @@
                     <button type="button" class="cc-plus-btn" id="ccPlusBtn" title="Attach" aria-label="Attach" aria-haspopup="menu" aria-expanded="false">+</button>
                     <button type="button" class="cc-plus-btn" id="ccDriveBtn" title="Attach from Google Drive" aria-label="Attach from Google Drive" aria-expanded="false" hidden><img src="assets/connectors/google-drive.svg" width="18" height="18" alt="" /></button>
                     <button type="button" class="cc-plus-btn" id="ccEmojiBtn" title="Emoji" aria-label="Add an emoji" aria-haspopup="dialog" aria-expanded="false"><svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><path d="M6.8 11.8c.8 1.3 1.9 2 3.2 2s2.4-.7 3.2-2"/><path d="M7.5 7.8v.4M12.5 7.8v.4"/></svg></button>
-                    <input type="file" id="ccFileInput" class="cc-file-input" accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,.pdf" style="display:none" />
+                    <input type="file" id="ccFileInput" class="cc-file-input" multiple accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,.pdf,.docx,.xlsx,.pptx,.csv,.txt,.md,.json,text/csv,text/plain,text/markdown,application/json" style="display:none" />
                     <!-- Reserved for the composer keyboard hint. -->
                     <span class="cc-hint" id="ccHint"></span>
                     <div class="cc-model-select" id="ccModelSelect">
@@ -567,19 +584,18 @@
                   </div>
                 </div>
               </div>
+              <section class="chat-pip" id="chatPip" aria-label="Docked tab" hidden>
+                <div class="chat-pip-resize" id="chatPipResize" role="separator" aria-orientation="horizontal" aria-label="Drag to resize the docked tab" title="Drag to resize" tabindex="0"></div>
+                <div class="chat-pip-head">
+                  <img class="chat-pip-icon" id="chatPipIcon" alt="" hidden />
+                  <span class="chat-pip-title" id="chatPipTitle"></span>
+                  <button type="button" class="chat-pip-btn" id="chatPipBack" title="Back to the browser" aria-label="Back to the browser"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></svg></button>
+                  <button type="button" class="chat-pip-btn" id="chatPipClose" title="Close picture in picture" aria-label="Close picture in picture"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+                </div>
+                <div class="chat-pip-view" id="chatPipView"></div>
+              </section>
             </div>
             <aside class="chat-info-pane" id="chatInfoPane" aria-label="Details"></aside>
-            <div id="skillsHome" hidden><div class="skills-shell" id="skillsShell">
-        <div class="styled-settings-card" id="settingsSkillsList"></div>
-        <div class="styled-settings-row styled-settings-row-actions"><button class="styled-settings-pill-btn" id="settingsSkillNew">New skill</button></div>
-        <div class="styled-settings-card styled-settings-instructions-card" id="settingsSkillForm" hidden>
-          <input class="styled-settings-field skill-form-field" id="settingsSkillName" aria-label="Skill name" placeholder="Name" maxlength="64">
-          <input class="styled-settings-field skill-form-field" id="settingsSkillDescription" aria-label="When to use this skill" placeholder="When to use it" maxlength="500">
-          <textarea class="styled-settings-field styled-settings-instructions-text" id="settingsSkillBody" aria-label="Skill instructions" placeholder="How to do the job, step by step" maxlength="20000"></textarea>
-          <div class="agent-setup-error" id="settingsSkillError" role="alert"></div>
-          <div class="styled-settings-row styled-settings-row-actions"><button class="styled-settings-pill-btn" id="settingsSkillCancel">Cancel</button><button class="styled-settings-pill-btn" id="settingsSkillSave">Save skill</button></div>
-        </div>
-            </div></div>
             <aside class="chat-thread-panel" id="chatThreadPanel" hidden>
               <div class="ctp-resize" data-ctp-resize title="Drag to resize"></div>
               <div class="ctp-header cip-pane-head">
@@ -593,9 +609,7 @@
                 <div class="ctp-divider" id="ctpDivider"></div>
                 <div class="ctp-replies" id="ctpReplies"></div>
               </div>
-              <div class="ctp-composer-row">
-                <input type="search" class="ctp-composer-input" id="ctpComposerInput" name="chat_thread_message" data-thread-reply-input placeholder="Reply in thread&hellip;" autocomplete="off" data-lpignore="true" data-1p-ignore="true" />
-              </div>
+              <div class="ctp-composer-slot" id="ctpComposerSlot"></div>
             </aside>
             <aside class="chat-thread-panel" id="chatTasksPanel" hidden>
               <div class="ctp-resize" data-ctp-resize title="Drag to resize"></div>
@@ -760,8 +774,15 @@
       </div>
       <button type="submit" class="local-browser-go-btn">Go</button>
       <button type="button" class="mia-space-invite-btn" id="localBrowserInviteBtn" title="Browse together: invite people to these tabs" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.2"></circle><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"></path><path d="M18 8v6M15 11h6"></path></svg>Invite</button>
+      <button type="button" class="local-browser-chrome-signin-btn" id="localBrowserChromeSignInBtn" title="Sign in to ChatGPT using Chrome and a security key" hidden>Sign in with Chrome</button>
       <button type="button" class="local-browser-btn local-browser-downloads-btn" id="localBrowserDownloadsBtn" title="Downloads" aria-label="Downloads" aria-expanded="false" aria-controls="localBrowserDownloads">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4-4m4 4 4-4"></path><path d="M5 19h14"></path></svg>
+      </button>
+      <button type="button" class="local-browser-btn local-browser-pip-btn" id="localBrowserPipBtn" title="Picture in picture: keep this tab below the chat" aria-label="Picture in picture">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 9V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4"></path><rect x="12" y="13" width="10" height="7" rx="2"></rect></svg>
+      </button>
+      <button type="button" class="local-browser-btn local-browser-split-btn" id="localBrowserSplitBtn" title="Split view: one page" aria-label="Split view: one page" aria-haspopup="menu" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true" data-mode="1"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"></rect></svg>
       </button>
       <button type="button" class="local-browser-btn local-browser-mia-toggle" id="localBrowserMiaToggle" title="Hide Mia" aria-label="Hide Mia" aria-pressed="true">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"></rect><path d="M14.5 4.5v15"></path></svg>
@@ -770,6 +791,11 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m0 0-4 4m4-4 4 4"></path><path d="M7 10H5.5A1.5 1.5 0 0 0 4 11.5v7A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5v-7a1.5 1.5 0 0 0-1.5-1.5H17"></path></svg>
       </button>
     </form>
+    <div class="local-browser-chrome-handoff" id="localBrowserChromeHandoff" role="status" hidden>
+      <span>Finish signing in to ChatGPT in Chrome, then return here.</span>
+      <button type="button" id="localBrowserChromeImportBtn">Import sign-in</button>
+      <button type="button" id="localBrowserChromeCancelBtn">Cancel</button>
+    </div>
     <div class="mia-space-pagehead" id="miaSpacePageHead" hidden></div>
     <div class="local-browser-screen" id="localBrowserScreen">
       <img class="local-browser-snapshot" id="localBrowserSnapshot" alt="" aria-hidden="true" hidden />
@@ -978,14 +1004,22 @@
           <button class="styled-settings-pill-btn" id="settingsReplayTour">Replay</button>
         </div>
         <div class="styled-settings-row">
+          <div><div class="styled-settings-row-label">Flow mode</div><div class="styled-settings-row-desc">A preview. Adds Flow mode to the sidebar; until you turn it on, nothing of it shows or plays</div></div>
+          <label class="styled-toggle"><input type="checkbox" id="settingsFlowMode" /><span class="gt-track"></span></label>
+        </div>
+        <div class="styled-settings-row" id="settingsFlowModeIntroRow" hidden>
+          <div><div class="styled-settings-row-label">Flow mode intro</div><div class="styled-settings-row-desc">Watch the short intro to Flow mode again</div></div>
+          <button class="styled-settings-pill-btn" id="settingsReplayAiModeIntro">Watch</button>
+        </div>
+        <div class="styled-settings-row">
           <div><div class="styled-settings-row-label">View tips</div><div class="styled-settings-row-desc">Show the tips for Chat, Automations, Artifacts and Browser again</div></div>
           <button class="styled-settings-pill-btn" id="settingsReplayViewTips">Replay</button>
         </div>
         <div class="styled-settings-row">
-          <div><div class="styled-settings-row-label">Output</div><div class="styled-settings-row-desc" id="settingsOutputNote">Concise is selected — replies show only the final answer.</div></div>
-          <select class="styled-settings-field styled-settings-select" id="settingsOutputMode" aria-label="Chat output detail">
-            <option value="concise">Concise</option>
-            <option value="verbose">Verbose</option>
+          <div><div class="styled-settings-row-label">View</div><div class="styled-settings-row-desc" id="settingsOutputNote">Normal user — replies show only the final answer, and settings stay simple.</div></div>
+          <select class="styled-settings-field styled-settings-select" id="settingsOutputMode" aria-label="View: normal user or power user">
+            <option value="concise">Normal user</option>
+            <option value="verbose">Power user</option>
           </select>
         </div>
         <div class="styled-settings-row" id="settingsThemeRow" hidden>
@@ -1029,16 +1063,23 @@
     <section class="styled-settings-pane" data-pane="instructions">
       <h1 class="styled-settings-h1">Instructions</h1>
 
-      <div class="styled-settings-group-label">Agents</div>
+      <div class="styled-settings-card">
+        <div class="styled-settings-row">
+          <div><div class="styled-settings-row-label">Use the same rules for bots and agents</div><div class="styled-settings-row-desc">One set of instructions for Mia and every bot</div></div>
+          <label class="styled-toggle"><input type="checkbox" id="settingsInstructionsShared" aria-label="Use the same rules for bots and agents" /><span class="gt-track"></span></label>
+        </div>
+      </div>
+
+      <div class="styled-settings-group-label" id="settingsAgentInstructionsGroup">Agents</div>
       <div class="styled-settings-card styled-settings-instructions-card">
         <div class="styled-settings-row">
-          <div><div class="styled-settings-row-label">Agent Instructions</div><div class="styled-settings-row-desc">Applied to Mia and general agent conversations, like custom instructions in ChatGPT or Claude</div></div>
+          <div><div class="styled-settings-row-label" id="settingsAgentInstructionsLabel">Agent Instructions</div><div class="styled-settings-row-desc" id="settingsAgentInstructionsDesc">Applied to Mia and general agent conversations, like custom instructions in ChatGPT or Claude</div></div>
         </div>
         <textarea class="styled-settings-field styled-settings-instructions-text" id="settingsAgentInstructions" aria-label="Agent Instructions" placeholder="For example: Be concise, use short paragraphs, and ask before expanding the task." maxlength="8000"></textarea>
       </div>
 
-      <div class="styled-settings-group-label">Bots</div>
-      <div class="styled-settings-card styled-settings-instructions-card">
+      <div class="styled-settings-group-label" id="settingsBotInstructionsGroup">Bots</div>
+      <div class="styled-settings-card styled-settings-instructions-card" id="settingsBotInstructionsCard">
         <div class="styled-settings-row">
           <div><div class="styled-settings-row-label">Bot Instructions</div><div class="styled-settings-row-desc">Applied to every bot in addition to that bot’s own brief and automations</div></div>
         </div>
@@ -1128,7 +1169,7 @@
   <button class="styled-sheet-close" id="harnessOnboardingClose" aria-label="Close onboarding">&times;</button>
   <div class="styled-onboarding-kicker">Get started</div>
   <h1 class="styled-onboarding-title" id="harnessOnboardingTitle">Connect your AI</h1>
-  <p class="styled-onboarding-intro">Choose the model Mia will work with. You can change this later. Once connected, Mia will meet you in chat.</p>
+  <p class="styled-onboarding-intro">Choose the model Mia will work with. Not sure? The first option comes with your Mia account and needs no setup; the others use a plan or key you already have. You can change this later. Once connected, Mia will meet you in chat.</p>
 
   <div class="styled-onboarding-mode-grid styled-onboarding-mode-grid-large" id="harnessModeChoices" hidden>
     <button type="button" class="styled-onboarding-mode" data-harness-mode="solo" aria-pressed="false">
@@ -1346,42 +1387,56 @@
 <script src="feedback-report.js?v=20261022-feedback-1"></script>
 <script src="hermes-connectors.js?v=20260904-google-g"></script>
 <script src="chat-scroll.js?v=20261101-approval-reveal-1"></script>
-<script src="dictation.js?v=20261026-dictation-1"></script>
-<script src="agent-activity.js?v=20261001-activity-1"></script>
+<script src="dictation.js?v=20261114-recorder-1"></script>
+<script src="agent-activity.js?v=20261111-working-line-1"></script>
+<script src="chat-steps.js?v=20261113-steps-2"></script>
+<script src="site-notices.js?v=20261119-notice-messages"></script>
+<script src="update-cue.js?v=20261201-beta-feedback"></script>
 <script src="clerk-desktop-ui.js"></script>
 <script src="account-switcher.js"></script>
     <script src="browser-work.js"></script>
-    <script src="browser-omnibox.js?v=20261019-omnibox-1"></script>
-    <script src="automations-board.js?v=20261019-automations-1"></script>
+    <script src="browser-omnibox.js?v=20261113-places-2"></script>
+    <script src="automations-board.js?v=20261117-automation-pause"></script>
     <script src="needs-you.js?v=20261102-1"></script>
     <script src="artifacts-page.js?v=20261103-artifacts-2"></script>
-    <script src="apps-page.js?v=20261102-apps-3"></script>
+    <script src="apps-page.js?v=20261116-app-history-1"></script>
     <script src="view-shelf.js?v=20261027-shelf-1"></script>
-    <script src="automation-proposal-card.js?v=20261020-automation-card-3"></script>
+    <script src="automation-proposal-card.js?v=20261201-beta-feedback"></script>
     <script src="instruction-proposal-card.js?v=20261106-instruction-review-1"></script>
     <script src="mia-app-card.js?v=20261102-mia-app-1"></script>
     <script src="tab-strip.js?v=20261102-apps-3"></script>
-    <script src="native-browser.js?v=20261103-call-1"></script>
+    <script src="native-browser.js?v=20261116-page-cover"></script>
     <script src="web-browser-view.js?v=20261106-web-view-1"></script>
-    <script src="hub-bot-manager.js"></script>
     <script src="team-logo.js"></script>
-    <script src="hub-chat.js?v=20261103-space-control-1"></script>
+    <script src="hub-chat.js?v=20261114-working-once"></script>
     <script src="safe-page-url.js?v=20261102-space-1"></script>
-    <script src="shared-space.js?v=20261103-space-control-1"></script>
+    <script src="shared-space.js?v=20261112-ideas-1"></script>
     <script src="team-files.js?v=20261102-team-files-2"></script>
+    <script src="bot-folder-sync.js?v=20261114-bot-memory"></script>
     <script src="team-files-ui.js?v=20261102-team-files-1"></script>
     <script src="step-report.js?v=20261102-step-report-1"></script>
-    <script src="team-workflows.js?v=20261102-team-workflows-2"></script>
-    <script src="team-workflows-ui.js?v=20261102-team-workflows-2"></script>
-    <script src="private-agents-ui.js?v=20261102-agents-1"></script>
+    <script src="team-workflows.js?v=20261120-step-models"></script>
+    <script src="team-workflows-ui.js?v=20261120-step-models"></script>
     <div class="workspace-demo-view" id="workspaceDemoView" hidden></div>
-    <script src="interrupted-work.js?v=20261104-interrupted-1"></script>
+    <script src="interrupted-work.js?v=20261117-interrupted-2"></script>
+    <script src="sidebar-bot-order.js?v=20261111-bot-order-1"></script>
     <script src="bot-files-tidy.js?v=20261106-tidy-1"></script>
+    <script src="automation-app-review.js?v=20261123-app-review-1"></script>
+    <script src="bot-memory-intro.js?v=20261114-memory-intro-2"></script>
+    <script src="bot-marketplace.js?v=20261109-market-1"></script>
+    <script src="mcp-apps-ui.js?v=20261112-oauth-client-1"></script>
     <script src="emoji-picker.js?v=20261106-emoji-all"></script>
     <script src="provider-marks.js?v=20261106-1"></script>
-    <script src="app.js?v=20261106-company-logo-1"></script>
-    <script src="shared-space-live.js?v=20261103-space-1"></script>
-    <script src="shared-space-ui.js?v=20261103-space-control-1"></script>
+    <script src="bot-mcp-suggestion.js?v=20261123-mcp-suggestion"></script>
+    <script src="app.js?v=20261203-mia-folder-2"></script>
+    <script src="remote-link-core.js?v=20261114-phone-1"></script>
+    <script src="remote-link-host.js?v=20261116-phone-2"></script>
+    <script src="ai-mode-intro.js?v=20261114-ai-mode-intro-4"></script>
+    <script src="ai-mode.js?v=20261117-ai-mode-39"></script>
+    <script src="flow-tandem.js?v=20261119-rail-previews"></script>
+    <script src="shared-space-live.js?v=20261112-ideas-1"></script>
+    <script src="shared-space-talk.js?v=20261112-ideas-1"></script>
+    <script src="shared-space-ui.js?v=20261112-ideas-1"></script>
     <script src="hub-teams.js"></script>
 </body>
 </html>

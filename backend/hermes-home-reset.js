@@ -20,7 +20,9 @@ const {
   MIAOS_AGENT_GOOGLE_HERMES_PROFILE,
   MIAOS_BOT_HERMES_PROFILE,
   MIAOS_BOT_GOOGLE_HERMES_PROFILE,
-  isManagedProfileConfig,
+  MIAOS_BOT_APPS_HERMES_PROFILE,
+  MIAOS_BOT_GOOGLE_APPS_HERMES_PROFILE,
+  isManagedProfileDirectory,
 } = require('./hermes-bot-profile');
 
 const MANAGED_PROFILES = [
@@ -28,6 +30,8 @@ const MANAGED_PROFILES = [
   MIAOS_AGENT_GOOGLE_HERMES_PROFILE,
   MIAOS_BOT_HERMES_PROFILE,
   MIAOS_BOT_GOOGLE_HERMES_PROFILE,
+  MIAOS_BOT_APPS_HERMES_PROFILE,
+  MIAOS_BOT_GOOGLE_APPS_HERMES_PROFILE,
 ];
 
 const RESET_ENTRIES = [
@@ -268,7 +272,7 @@ function removeProviderProfileCredentials(hermesHome, provider, { validateOnly =
         result.failures.push(`${configFile}: unavailable`);
         continue;
       }
-      if (!configStat.isFile() || !isManagedProfileConfig(fs.readFileSync(configFile, 'utf8'))) {
+      if (!configStat.isFile() || !isManagedProfileDirectory(profileDir, fs.readFileSync(configFile, 'utf8'))) {
         result.failures.push(`${configFile}: not a Mia-managed profile`);
         continue;
       }

@@ -31,6 +31,7 @@ function harness({ roomId = 'mia', kind = 'agent', messages = [] } = {}) {
   const toasts = [];
   let freshRequests = 0;
   const chip = { hidden: true, innerHTML: '' };
+  const loopChip = { hidden: true, innerHTML: '' };
   const context = vm.createContext({
     hubWorkspace: () => false,
     inHubRoom: () => false,
@@ -40,7 +41,7 @@ function harness({ roomId = 'mia', kind = 'agent', messages = [] } = {}) {
     chatWs: { activeRoomId: roomId, activeKind: kind, activeLabel: 'Mia', configured: true, nativeConversations: conversations },
     isNativeMiaConversation: (conversation) => !!conversation && conversation.id === 'mia',
     chatRoomState: () => ({ messages }),
-    el: (selector) => (selector === '#ccGoalChip' ? chip : null),
+    el: (selector) => (selector === '#ccGoalChip' ? chip : selector === '#ccLoopChip' ? loopChip : null),
     els: () => [],
     esc: (value) => String(value),
     miaOnboardingChat: null,
@@ -56,16 +57,16 @@ function harness({ roomId = 'mia', kind = 'agent', messages = [] } = {}) {
   vm.runInContext(constant('COMPOSER_SLASH_COMMANDS') + constant('HERMES_SLASH_COMMAND_NAMES'), context);
   for (const name of [
     'activeConversationRecord', 'composerSlashCommands', 'slashTriggerAt', 'composerHermesCommand',
-    'sendActiveRoomMessage', 'roomGoalState', 'renderGoalChip',
+    'sendActiveRoomMessage', 'roomGoalState', 'loopCadenceText', 'renderGoalChip', 'drawControlChip',
   ]) load(context, name);
-  return { context, sent, toasts, chip, freshRequests: () => freshRequests };
+  return { context, sent, toasts, chip, loopChip, freshRequests: () => freshRequests };
 }
 
 const names = (commands) => Array.from(commands, (command) => command.name);
 
 test('Mia\'s chat and a bot\'s own chat offer every command, other rooms none', () => {
-  assert.deepEqual(names(harness({ roomId: 'mia' }).context.composerSlashCommands()), ['goal', 'compact', 'clear']);
-  assert.deepEqual(names(harness({ roomId: 'bot' }).context.composerSlashCommands()), ['goal', 'compact', 'clear']);
+  assert.deepEqual(names(harness({ roomId: 'mia' }).context.composerSlashCommands()), ['goal', 'loop', 'compact', 'clear']);
+  assert.deepEqual(names(harness({ roomId: 'bot' }).context.composerSlashCommands()), ['goal', 'loop', 'compact', 'clear']);
   assert.deepEqual(names(harness({ roomId: 'dept', kind: 'department' }).context.composerSlashCommands()), []);
 });
 
@@ -84,6 +85,8 @@ test('Hermes commands are marked; paths and look-alikes stay text', async () => 
   await context.sendActiveRoomMessage('/compact', null, null, 'mia');
   await context.sendActiveRoomMessage('/Users/me/notes.txt is where it lives', null, null, 'mia');
   await context.sendActiveRoomMessage('/goalie', null, null, 'mia');
+  await context.sendActiveRoomMessage('/loop 5m check the build', null, null, 'mia');
+  assert.equal(sent[4].metadata.slashCommand, true);
   assert.equal(sent[0].metadata.slashCommand, true);
   assert.equal(sent[1].metadata.slashCommand, true);
   assert.equal(sent[2].metadata, undefined);
@@ -133,8 +136,41 @@ test('the goal chip follows the newest goal snapshot in the chat', () => {
   assert.equal(spoofed.chip.hidden, true, 'a user message cannot raise the chip');
 });
 
+const withLoop = (loop, senderType = 'agent') => ({ nativeEvent: { senderType, metadata: { loop } } });
+
+test('the loop chip follows the newest loop snapshot, beside the goal chip', () => {
+  const running = harness({ messages: [
+    withGoal({ title: 'Ship it', status: 'active', turns_used: 1, max_turns: 20 }),
+    withLoop({ prompt: 'check the build', status: 'active', mode: 'interval', interval_seconds: 5400, times: 4, ticks_fired: 1 }),
+  ] });
+  running.context.renderGoalChip();
+  assert.equal(running.chip.hidden, false, 'the goal chip stays');
+  assert.equal(running.loopChip.hidden, false);
+  assert.match(running.loopChip.innerHTML, /check the build/);
+  assert.match(running.loopChip.innerHTML, /every 1h 30m · run 1\/4/);
+  assert.match(running.loopChip.innerHTML, /data-loop-action="pause"/);
+  assert.match(running.loopChip.innerHTML, /data-loop-action="stop"/);
+
+  const paused = harness({ messages: [withLoop({ prompt: 'watch the queue', status: 'paused', mode: 'self_paced' })] });
+  paused.context.renderGoalChip();
+  assert.match(paused.loopChip.innerHTML, /Loop paused/);
+  assert.match(paused.loopChip.innerHTML, /at its own pace/);
+  assert.match(paused.loopChip.innerHTML, /data-loop-action="resume"/);
+  assert.equal(paused.chip.hidden, true, 'no goal, no goal chip');
+
+  for (const ending of [null, { prompt: 'check the build', status: 'done' }]) {
+    const ended = harness({ messages: [withLoop({ prompt: 'check the build', status: 'active' }), withLoop(ending)] });
+    ended.context.renderGoalChip();
+    assert.equal(ended.loopChip.hidden, true);
+  }
+
+  const spoofed = harness({ messages: [withLoop({ prompt: 'Not from Mia', status: 'active' }, 'user')] });
+  spoofed.context.renderGoalChip();
+  assert.equal(spoofed.loopChip.hidden, true, 'a user message cannot raise the chip');
+});
+
 test('the chip sits above the composer and the send path forwards command metadata', () => {
-  assert.match(html, /id="ccGoalChip"[^>]*hidden[\s\S]*id="chatMentionPopover"/);
+  assert.match(html, /id="ccGoalChip"[^>]*hidden[\s\S]*id="ccLoopChip"[^>]*hidden[\s\S]*id="chatMentionPopover"/);
   const send = source.slice(source.indexOf('  function sendNativeConversationEvent('), source.indexOf('  function sendActiveRoomMessage('));
   assert.match(send, /Object\.assign\(\{\}, chatModelMetadata \? \{chatModelSelection: chatModelMetadata\} : \{\}, browserPage \? \{browserContext: browserPage\} : \{\}, send\.extraMetadata \|\| \{\}\)/);
   assert.match(send, /soloSend: \{threadRootId: threadRootId \|\| null, preparedAttachment: preparedAttachment \|\| null, extraMetadata: extraMetadata \|\| null\}/);

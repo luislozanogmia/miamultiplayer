@@ -911,6 +911,104 @@ test('turns and goal verdicts Hermes starts on its own reach the session listene
   client.close();
 });
 
+test('a background worker still reports to the session listener after the turn that started it', async () => {
+  const seen = [];
+  const gateway = scriptedGateway({
+    'session.create': createGoalSession,
+    'prompt.submit': (request, socket) => {
+      socket.push('message.complete', { text: 'Two workers are on it.', status: 'complete' });
+      socket.push('subagent.tool', { subagent_id: 'w1', goal: 'Price check: compare', tool_name: 'web_search' });
+      socket.push('subagent.complete', { subagent_id: 'w1', goal: 'Price check: compare', status: 'completed' });
+      return { status: 'streaming' };
+    },
+  });
+  const client = new HermesGatewayClient({
+    url: 'ws://127.0.0.1:9121/api/ws', token: 't', WebSocketImpl: gateway.WebSocketImpl, env: {},
+    onSessionEvent: (sessionId, kind, data) => seen.push({ sessionId, kind, data }),
+  });
+  await client.run({ message: 'go', options: {} });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const workers = seen.filter((event) => event.kind === 'worker');
+  assert.deepEqual(workers.map((event) => event.data.type), ['subagent.tool', 'subagent.complete']);
+  assert.equal(workers[0].data.payload.subagent_id, 'w1');
+  client.close();
+});
+
+test('a refused first connect attempt leaves one socket, so a reply is not also posted as a goal turn', async () => {
+  // Hermes is still starting when Mia first connects, and it sends a
+  // session's events to every socket attached to it.
+  const sockets = [];
+  class StartingGateway {
+    constructor() {
+      this.readyState = 0;
+      const attempt = sockets.push(this);
+      setImmediate(() => {
+        if (attempt === 1) { this.readyState = 3; this.onerror?.(new Error('connection refused')); return; }
+        this.readyState = 1;
+        this.onopen?.();
+        this.frame({ jsonrpc: '2.0', method: 'event', params: { type: 'gateway.ready', payload: {} } });
+      });
+    }
+    frame(value) { setImmediate(() => this.onmessage?.({ data: `${JSON.stringify(value)}\n` })); }
+    send(raw) {
+      const request = JSON.parse(raw.trim());
+      if (request.method === 'session.create') {
+        this.frame({ jsonrpc: '2.0', id: request.id, result: { session_id: 'live-1', stored_session_id: 'stored-1' } });
+        return;
+      }
+      this.frame({ jsonrpc: '2.0', id: request.id, result: { status: 'streaming' } });
+      if (request.method !== 'prompt.submit') return;
+      for (const socket of sockets.filter((item) => item.readyState === 1)) {
+        for (const [type, payload] of [['message.start', {}], ['message.delta', { text: 'awake' }], ['message.complete', { text: 'awake', status: 'complete' }]]) {
+          socket.frame({ jsonrpc: '2.0', method: 'event', params: { type, session_id: 'live-1', payload } });
+        }
+      }
+    }
+    close() { this.readyState = 3; }
+  }
+  const seen = [];
+  const client = new HermesGatewayClient({
+    url: 'ws://127.0.0.1:9121/api/ws', token: 't', WebSocketImpl: StartingGateway, env: {},
+    onSessionEvent: (sessionId, kind) => seen.push(kind),
+  });
+  await client.connect();
+  const result = await client.run({ message: 'Reply with just the word awake.', options: {} });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  client.close();
+  assert.equal(result.text, 'awake');
+  assert.equal(sockets.length, 2, 'the request after the retry reuses the socket that connected');
+  assert.deepEqual(seen, [], 'the reply is not posted a second time as a goal continuation');
+});
+
+test('a loop wakeup Hermes starts, and the loop ending, reach the session listener', async () => {
+  const seen = [];
+  const gateway = scriptedGateway({
+    'session.create': createGoalSession,
+    'command.dispatch': (request, socket) => {
+      // The session's poller fires the first wakeup once the session is idle.
+      setTimeout(() => {
+        socket.push('status.update', { kind: 'loop', text: '↻ /loop wakeup #1 firing…' });
+        socket.push('message.start');
+        socket.push('message.delta', { text: 'Build is green.' });
+        socket.push('message.complete', { status: 'complete' });
+        socket.push('status.update', { kind: 'loop', text: '✓ Loop finished — ran 1/1 times.' });
+      }, 5);
+      return { type: 'exec', output: '↻ Loop set (every 5m): check the build' };
+    },
+  });
+  const client = new HermesGatewayClient({
+    url: 'ws://127.0.0.1:9121/api/ws', token: 't', WebSocketImpl: gateway.WebSocketImpl, env: {},
+    onSessionEvent: (sessionId, kind, data) => seen.push({ kind, data }),
+  });
+  const result = await client.runCommand({ name: 'loop', arg: '5m check the build --times 1', options: {} });
+  assert.equal(result.text, '↻ Loop set (every 5m): check the build');
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  client.close();
+  assert.deepEqual(seen.map((event) => event.kind), ['loop.status', 'turn.start', 'turn.complete', 'loop.status']);
+  assert.equal(seen[2].data.text, 'Build is green.');
+  assert.equal(seen[3].data.text, '✓ Loop finished — ran 1/1 times.');
+});
+
 test('reads the goal snapshot for the chip', async () => {
   const gateway = scriptedGateway({
     'session.control.read': () => ({ control: { goal: { title: 'ship it', status: 'active', turns_used: 3, max_turns: 20 } } }),
@@ -1459,4 +1557,158 @@ test('while its own Hermes is still starting, the client waits instead of starti
   child.exitCode = 1; listening = false; probes = 0;
   await client.ensureGateway();
   assert.equal(spawns.length, 1, 'once it has exited, a new one starts');
+});
+
+// A model that ends its turn with nothing written is asked once more in the
+// same session; only a second empty ending reaches the chat as a failure.
+function noReplyClient(replies) {
+  const client = new HermesGatewayClient({ url: 'ws://127.0.0.1:9127/api/ws', WebSocketImpl: class {} });
+  const prompts = [];
+  client.request = async (method, params) => {
+    if (method === 'session.create') {
+      setImmediate(() => {
+        const info = { model: 'deepseek-flash', provider: 'deepseek' };
+        client.sessionInfo.set('live', info);
+        client.sessionReadyWaiters.get('live')?.resolve(info);
+      });
+      return { session_id: 'live', stored_session_id: 'stored', info: { model: 'deepseek-flash', provider: 'deepseek' } };
+    }
+    if (method === 'prompt.submit') {
+      prompts.push(params.text);
+      const turn = client.turns.get('live');
+      if (prompts.length === 1) client.routeSessionEvent('live', 'tool.start', { name: 'read_file' });
+      setImmediate(() => client.handleTurnEvent(turn, 'message.complete', { text: replies.shift(), status: 'complete' }));
+      return { status: 'streaming' };
+    }
+    return {};
+  };
+  return { client, prompts };
+}
+
+test('a turn that ends with no reply is asked once more in the same session', async () => {
+  const { client, prompts } = noReplyClient(['', 'Here is what I did.']);
+  const result = await client.run({ message: 'do the work', options: { model: 'deepseek-flash', provider: 'deepseek' } });
+  assert.equal(result.text, 'Here is what I did.');
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0], 'do the work');
+  assert.match(prompts[1], /ended without a reply/);
+  client.close();
+});
+
+test('a second empty ending fails with the step count, and is not asked a third time', async () => {
+  const { client, prompts } = noReplyClient(['', '']);
+  await assert.rejects(
+    client.run({ message: 'do the work', options: { model: 'deepseek-flash', provider: 'deepseek' } }),
+    (error) => error.code === 'HERMES_NO_REPLY_TEXT' && error.steps === 1
+  );
+  assert.equal(prompts.length, 2);
+  client.close();
+});
+
+test("Hermes' own no-reply notice fails the turn without asking again", async () => {
+  const notice = "⚠️ No reply: deepseek-flash didn't produce a reply this time, even after retries. Send `continue` to try again, or switch models with /model.";
+  const { client, prompts } = noReplyClient([notice]);
+  await assert.rejects(
+    client.run({ message: 'do the work', options: { model: 'deepseek-flash', provider: 'deepseek' } }),
+    (error) => error.code === 'HERMES_NO_REPLY_TEXT' && error.steps === 1
+  );
+  assert.equal(prompts.length, 1);
+  client.close();
+});
+
+// A kept chat on a scripted runtime: every turn reports how full the chat is.
+function idleCompactClient({ used, max = 250000, quietMs = 5, compress = async () => ({ status: 'compressed' }) }) {
+  const client = new HermesGatewayClient({ url: 'ws://127.0.0.1:9127/api/ws', WebSocketImpl: class {}, idleCompactQuietMs: quietMs });
+  const calls = [];
+  client.request = async (method, params) => {
+    calls.push(method);
+    if (method === 'session.create') return { session_id: 'live', stored_session_id: 'stored', info: { model: 'm', provider: 'p' } };
+    if (method === 'session.resume') return { session_id: 'live', session_key: params.session_id, info: { model: 'm', provider: 'p' } };
+    if (method === 'session.compress') return compress();
+    if (method === 'prompt.submit') {
+      client.noteContextUsage('live', { context_used: used, context_max: max });
+      client.handleTurnEvent(client.turns.get('live'), 'message.complete', { text: 'ok', status: 'complete' });
+      return { status: 'streaming' };
+    }
+    return {};
+  };
+  return { client, calls };
+}
+const pause = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+test('a kept chat that is getting full is compacted in the background once it is quiet', async () => {
+  // Hermes would compact this chat at 187,500 tokens; 70% of that is 131,250.
+  const { client, calls } = idleCompactClient({ used: 140000 });
+  await client.run({ message: 'hello', options: { compactWhenIdle: true } });
+  assert.equal(calls.includes('session.compress'), false, 'the reply does not wait for it');
+  await pause(30);
+  assert.equal(calls.filter(method => method === 'session.compress').length, 1);
+  assert.equal(client.idleCompactions.size, 0);
+  client.close();
+});
+
+test('a chat with room left, or one that starts fresh every turn, is left alone', async () => {
+  const roomy = idleCompactClient({ used: 120000 });
+  await roomy.client.run({ message: 'hello', options: { compactWhenIdle: true } });
+  const fresh = idleCompactClient({ used: 140000 });
+  await fresh.client.run({ message: 'hello', options: {} });
+  await pause(30);
+  assert.equal(roomy.calls.includes('session.compress'), false);
+  assert.equal(fresh.calls.includes('session.compress'), false);
+  roomy.client.close();
+  fresh.client.close();
+});
+
+test('a message sent before the quiet moment is over calls the compaction off', async () => {
+  const { client, calls } = idleCompactClient({ used: 140000, quietMs: 40 });
+  await client.run({ message: 'one', options: { compactWhenIdle: true } });
+  client.sessionContext.clear();
+  client.request = ((request) => async (method, params) => {
+    if (method === 'prompt.submit') {
+      calls.push(method);
+      client.handleTurnEvent(client.turns.get('live'), 'message.complete', { text: 'ok', status: 'complete' });
+      return { status: 'streaming' };
+    }
+    return request(method, params);
+  })(client.request);
+  await client.run({ storedSessionId: 'stored', message: 'two', options: { compactWhenIdle: true } });
+  await pause(80);
+  assert.equal(calls.includes('session.compress'), false);
+  client.close();
+});
+
+test('a message sent while the chat is being compacted goes in right after it', async () => {
+  let finish;
+  const { client, calls } = idleCompactClient({
+    used: 140000,
+    compress: () => new Promise((resolve) => { finish = () => resolve({ status: 'compressed' }); }),
+  });
+  await client.run({ message: 'one', options: { compactWhenIdle: true } });
+  await pause(30);
+  assert.equal(calls.at(-1), 'session.compress');
+  const second = client.run({ storedSessionId: 'stored', message: 'two', options: { compactWhenIdle: true } });
+  await pause(20);
+  assert.equal(calls.at(-1), 'session.compress', 'nothing is sent while the summary is written');
+  finish();
+  assert.equal((await second).text, 'ok');
+  assert.deepEqual(calls.slice(-2), ['session.resume', 'prompt.submit']);
+  client.close();
+});
+
+test('a compaction the runtime refuses is dropped quietly, and Stop ends a wait for one', async () => {
+  const refused = idleCompactClient({ used: 140000, compress: async () => { throw Object.assign(new Error('session busy'), { code: 4009 }); } });
+  await refused.client.run({ message: 'one', options: { compactWhenIdle: true } });
+  await pause(30);
+  assert.equal(refused.client.idleCompactions.size, 0);
+  refused.client.close();
+
+  const slow = idleCompactClient({ used: 140000, compress: () => new Promise(() => {}) });
+  await slow.client.run({ message: 'one', options: { compactWhenIdle: true } });
+  await pause(30);
+  const stop = new AbortController();
+  const waiting = slow.client.run({ storedSessionId: 'stored', message: 'two', options: { compactWhenIdle: true }, signal: stop.signal });
+  stop.abort();
+  await assert.rejects(waiting);
+  assert.equal(slow.calls.filter(method => method === 'prompt.submit').length, 1);
+  slow.client.close();
 });

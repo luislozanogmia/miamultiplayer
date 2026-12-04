@@ -13,14 +13,21 @@ const {
   MIAOS_AGENT_GOOGLE_HERMES_PROFILE,
   MIAOS_BOT_HERMES_PROFILE,
   MIAOS_BOT_GOOGLE_HERMES_PROFILE,
+  MIAOS_BOT_APPS_HERMES_PROFILE,
+  MIAOS_BOT_GOOGLE_APPS_HERMES_PROFILE,
+  MCP_APP_PROFILES,
+  botProfileFor,
   CLAUDE_SUBSCRIPTION_PLUGIN,
   CLAUDE_SUBSCRIPTION_PLUGIN_SOURCE,
   GHOST_FIRST_PLUGIN,
   ASK_BEFORE_DO_PLUGIN,
+  COPIES_PLUGIN,
+  COPIES_TOOLSET,
   PROVIDER_LIMITS_PLUGIN,
   GOOGLE_WORKSPACE_MCP_SERVER,
   GOOGLE_WORKSPACE_MCP_TOOLS,
   googleWorkspaceToolsConfigured,
+  provisionBundledPlugin,
   provisionHermesRuntimeProfiles,
   setHermesProfileModel,
 } = require('./hermes-bot-profile');
@@ -37,6 +44,183 @@ test('the scheduler home gets the Claude provider too, since scheduled jobs run 
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// The owner's MCP apps reach a bot only through the two "apps" bot profiles,
+// which server.js picks only when the owner is the one asking. The plain bot
+// profiles, used for everyone else, never carry them.
+test('MCP apps go to Mia and the bots\' apps profiles only, never the plain bot profiles', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'miaos-hermes-bot-apps-'));
+  const profilesRoot = path.join(root, 'profiles');
+  const previous = process.env.MIAOS_MCP_APPS_FILE;
+  process.env.MIAOS_MCP_APPS_FILE = path.join(root, 'mcp-apps.json');
+  try {
+    const store = require('./mcp-apps').createMcpAppsStore(process.env.MIAOS_MCP_APPS_FILE);
+    store.add({ name: 'Attio', url: 'https://mcp.attio.com/mcp', auth: 'oauth' });
+    const result = provisionHermesRuntimeProfiles({ profilesRoot });
+    assert.equal(result.appsBot.profile, MIAOS_BOT_APPS_HERMES_PROFILE);
+    assert.equal(result.googleAppsBot.profile, MIAOS_BOT_GOOGLE_APPS_HERMES_PROFILE);
+    const config = (profile) => YAML.parse(fs.readFileSync(path.join(profilesRoot, profile, 'config.yaml'), 'utf8'));
+    const servers = (profile) => Object.keys(config(profile).mcp_servers || {});
+    assert.deepEqual(servers(MIAOS_BOT_HERMES_PROFILE), []);
+    assert.deepEqual(servers(MIAOS_BOT_GOOGLE_HERMES_PROFILE).filter((name) => name.startsWith('u_')), []);
+    assert.deepEqual(servers(MIAOS_BOT_APPS_HERMES_PROFILE), ['u_attio']);
+    assert.ok(servers(MIAOS_BOT_GOOGLE_APPS_HERMES_PROFILE).includes('u_attio'));
+    assert.ok(servers(MIAOS_AGENT_HERMES_PROFILE).includes('u_attio'));
+    assert.equal(config(MIAOS_BOT_APPS_HERMES_PROFILE).mcp_servers.u_attio.url, 'https://mcp.attio.com/mcp');
+    // Same bot posture as the plain profiles: no delegation, no bot editing.
+    for (const profile of [MIAOS_BOT_APPS_HERMES_PROFILE, MIAOS_BOT_GOOGLE_APPS_HERMES_PROFILE]) {
+      assert.deepEqual(config(profile).agent.disabled_toolsets, ['delegation']);
+      assert.equal(config(profile).security, undefined);
+    }
+    assert.equal(botProfileFor({}), MIAOS_BOT_HERMES_PROFILE);
+    assert.equal(botProfileFor({ google: true }), MIAOS_BOT_GOOGLE_HERMES_PROFILE);
+    assert.equal(botProfileFor({ apps: true }), MIAOS_BOT_APPS_HERMES_PROFILE);
+    assert.equal(botProfileFor({ google: true, apps: true }), MIAOS_BOT_GOOGLE_APPS_HERMES_PROFILE);
+    // The first profile holds the sign-ins; bots' apps profiles share them.
+    assert.equal(MCP_APP_PROFILES[0], MIAOS_AGENT_HERMES_PROFILE);
+    assert.ok(MCP_APP_PROFILES.includes(MIAOS_BOT_APPS_HERMES_PROFILE));
+    assert.equal(MCP_APP_PROFILES.includes(MIAOS_BOT_HERMES_PROFILE), false);
+    assert.equal(MCP_APP_PROFILES.includes(MIAOS_BOT_GOOGLE_HERMES_PROFILE), false);
+  } finally {
+    if (previous === undefined) delete process.env.MIAOS_MCP_APPS_FILE; else process.env.MIAOS_MCP_APPS_FILE = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Hermes may reserialize a Mia-owned apps profile without making it unsafe to reprovision', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'miaos-hermes-profile-provenance-'));
+  const profilesRoot = path.join(root, 'profiles');
+  const workspaceDir = path.join(root, 'workspace');
+  const profileDir = path.join(profilesRoot, MIAOS_BOT_APPS_HERMES_PROFILE);
+  const configPath = path.join(profileDir, 'config.yaml');
+  try {
+    provisionHermesRuntimeProfiles({ profilesRoot, workspaceDir });
+    const marker = path.join(profileDir, 'MIAOS_PROFILE_PROVENANCE.json');
+    assert.equal(JSON.parse(fs.readFileSync(marker, 'utf8')).profile, MIAOS_BOT_APPS_HERMES_PROFILE);
+    assert.equal(setHermesProfileModel(MIAOS_BOT_APPS_HERMES_PROFILE,
+      { provider: 'openai-codex', model: 'gpt-5.6-luna' }, { profilesRoot }), true);
+    const hermesRewrite = () => fs.writeFileSync(configPath, YAML.stringify(YAML.parse(fs.readFileSync(configPath, 'utf8'))));
+    hermesRewrite();
+    assert.doesNotMatch(fs.readFileSync(configPath, 'utf8'), /^# Managed by Mia/);
+    assert.doesNotThrow(() => provisionHermesRuntimeProfiles({ profilesRoot, workspaceDir }));
+    assert.equal(YAML.parse(fs.readFileSync(configPath, 'utf8')).model.default, 'gpt-5.6-luna');
+
+    hermesRewrite();
+    assert.equal(setHermesProfileModel(MIAOS_BOT_APPS_HERMES_PROFILE,
+      { provider: 'deepseek', model: 'deepseek-flash' }, { profilesRoot }), true);
+    assert.match(fs.readFileSync(configPath, 'utf8'), /^# Managed by Mia/);
+    assert.equal(YAML.parse(fs.readFileSync(configPath, 'utf8')).model.default, 'deepseek-flash');
+
+    fs.writeFileSync(configPath, 'model: mine\n');
+    assert.throws(() => provisionHermesRuntimeProfiles({ profilesRoot, workspaceDir }), /refusing to overwrite unmanaged Hermes profile/);
+    assert.equal(setHermesProfileModel(MIAOS_BOT_APPS_HERMES_PROFILE,
+      { provider: 'deepseek', model: 'deepseek-flash' }, { profilesRoot }), false);
+    assert.equal(fs.readFileSync(configPath, 'utf8'), 'model: mine\n');
+
+    fs.writeFileSync(configPath, '# Managed by Mia. Runtime permissions are app-owned.\n');
+    const outside = path.join(root, 'outside-marker');
+    const markerContent = fs.readFileSync(marker, 'utf8');
+    fs.writeFileSync(outside, markerContent);
+    fs.unlinkSync(marker);
+    fs.symlinkSync(outside, marker);
+    assert.throws(() => provisionHermesRuntimeProfiles({ profilesRoot, workspaceDir }),
+      /refusing to replace unexpected Hermes profile provenance/);
+    assert.equal(fs.readFileSync(outside, 'utf8'), markerContent);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('changed bundled security plugins replace their earlier installed code', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mia-security-plugin-upgrade-'));
+  try {
+    for (const [name, previous] of [['mia-copies', '0.1.0'], ['mia-ask-before-do', '0.2.11']]) {
+      const installed = path.join(root, 'plugins', name);
+      fs.mkdirSync(installed, { recursive: true });
+      fs.writeFileSync(path.join(installed, 'MIAOS_PLUGIN_PROVENANCE.json'),
+        JSON.stringify({ plugin: name, source: 'miamultiplayer backend/hermes-plugins', version: previous }));
+      fs.writeFileSync(path.join(installed, '__init__.py'), '# old code');
+      provisionBundledPlugin(root, name);
+      const bundled = path.join(path.dirname(new URL(import.meta.url).pathname), 'hermes-plugins', name);
+      assert.equal(fs.readFileSync(path.join(installed, '__init__.py'), 'utf8'),
+        fs.readFileSync(path.join(bundled, '__init__.py'), 'utf8'));
+      assert.notEqual(JSON.parse(fs.readFileSync(path.join(installed, 'MIAOS_PLUGIN_PROVENANCE.json'), 'utf8')).version, previous);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Hermes profile-local shell guard copy remains trusted only while its contents match Mia', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'miaos-hermes-local-guard-'));
+  const profilesRoot = path.join(root, 'profiles');
+  const workspaceDir = path.join(root, 'workspace');
+  const profileDir = path.join(profilesRoot, MIAOS_BOT_APPS_HERMES_PROFILE);
+  const configPath = path.join(profileDir, 'config.yaml');
+  const localGuard = path.join(profileDir, 'miaos-shell-guard.sh');
+  try {
+    provisionHermesRuntimeProfiles({ profilesRoot, workspaceDir });
+    const config = YAML.parse(fs.readFileSync(configPath, 'utf8'));
+    fs.copyFileSync(config.terminal.shell_init_files[0], localGuard);
+    config.terminal.shell_init_files = [localGuard];
+    fs.writeFileSync(configPath, YAML.stringify(config));
+    assert.doesNotThrow(() => provisionHermesRuntimeProfiles({ profilesRoot, workspaceDir }));
+    const restored = YAML.parse(fs.readFileSync(configPath, 'utf8'));
+    assert.equal(restored.terminal.shell_init_files[0], path.join(root, 'miaos-shell-guard.sh'));
+
+    restored.terminal.shell_init_files = [localGuard];
+    fs.writeFileSync(configPath, YAML.stringify(restored));
+    fs.writeFileSync(localGuard, '# changed guard\n');
+    assert.throws(() => provisionHermesRuntimeProfiles({ profilesRoot, workspaceDir }),
+      /refusing to overwrite unmanaged Hermes profile/);
+
+    fs.copyFileSync(path.join(root, 'miaos-shell-guard.sh'), localGuard);
+    restored.terminal.shell_init_files = [localGuard, path.join(profileDir, 'extra.sh')];
+    fs.writeFileSync(configPath, YAML.stringify(restored));
+    assert.throws(() => provisionHermesRuntimeProfiles({ profilesRoot, workspaceDir }),
+      /refusing to overwrite unmanaged Hermes profile/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Hermes gives every profile its full default tools, so bots lose only
+// delegation: they don't hand work to background subagents. Mia keeps it.
+test('bots cannot delegate to background subagents; Mia can', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'miaos-hermes-delegation-'));
+  const profilesRoot = path.join(root, 'profiles');
+  try {
+    provisionHermesRuntimeProfiles({ profilesRoot });
+    const disabled = (profile) => YAML.parse(fs.readFileSync(path.join(profilesRoot, profile, 'config.yaml'), 'utf8')).agent.disabled_toolsets;
+    assert.deepEqual(disabled(MIAOS_BOT_HERMES_PROFILE), ['delegation']);
+    assert.deepEqual(disabled(MIAOS_BOT_GOOGLE_HERMES_PROFILE), ['delegation']);
+    assert.deepEqual(disabled(MIAOS_AGENT_HERMES_PROFILE), []);
+    assert.deepEqual(disabled(MIAOS_AGENT_GOOGLE_HERMES_PROFILE), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('bot profiles get the copies tools, with delegation still off; Mia\'s profiles do not', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'miaos-hermes-copies-'));
+  const profilesRoot = path.join(root, 'profiles');
+  try {
+    provisionHermesRuntimeProfiles({ profilesRoot });
+    for (const [profile, copies] of [[MIAOS_BOT_HERMES_PROFILE, true], [MIAOS_BOT_GOOGLE_HERMES_PROFILE, true],
+      [MIAOS_AGENT_HERMES_PROFILE, false], [MIAOS_AGENT_GOOGLE_HERMES_PROFILE, false]]) {
+      const config = YAML.parse(fs.readFileSync(path.join(profilesRoot, profile, 'config.yaml'), 'utf8'));
+      assert.equal(config.toolsets.includes(COPIES_TOOLSET), copies, profile);
+      assert.equal(config.plugins.enabled.includes(COPIES_PLUGIN), copies, profile);
+      const installed = path.join(profilesRoot, profile, 'plugins', COPIES_PLUGIN);
+      assert.equal(fs.existsSync(path.join(installed, '__init__.py')), copies, profile);
+      if (copies) {
+        assert.deepEqual(config.agent.disabled_toolsets, ['delegation'], profile);
+        assert.equal(fs.readFileSync(path.join(installed, 'plugin.yaml'), 'utf8'),
+          fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'hermes-plugins', COPIES_PLUGIN, 'plugin.yaml'), 'utf8'));
+      }
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('Claude DirectSDK is provisioned unchanged for agent, Google-agent, and bot profiles', () => {
@@ -92,16 +276,22 @@ test('Mia provisions agent and bot configurations in the shared Hermes runtime',
   assert.doesNotMatch(agentConfig, /\n  - web\n|onepassword:\n    enabled: true|op:\/\//);
   const profileDir = path.join(profileRoot, MIAOS_BOT_HERMES_PROFILE);
   const config = fs.readFileSync(path.join(profileDir, 'config.yaml'), 'utf8');
-  // Full-mode bots drive the local browser through the guarded terminal, but
-  // do not share the hosted-web credential scope with that terminal.
-  assert.match(config, /toolsets:\n  - todo\n  - clarify\n  - terminal/);
-  assert.doesNotMatch(config, /  - web\n/);
+  // A bot's profile names the tools it uses in chat, the same list its
+  // scheduled runs get (botToolsets): web search, files, the guarded terminal.
+  assert.match(config, /toolsets:\n  - web\n  - file\n  - terminal\n  - todo\n  - clarify\n/);
+  assert.doesNotMatch(config, /  - memory\n|  - session_search\n/, 'no memory or session search shared across bots');
   assert.match(config, /coding_context: off/);
   assert.match(config, /max_turns: 100/);
+  // One compression size for every profile; Mia compacts chats herself, so
+  // Hermes' own compaction mid-turn is off.
+  for (const profile of [MIAOS_AGENT_HERMES_PROFILE, MIAOS_AGENT_GOOGLE_HERMES_PROFILE, MIAOS_BOT_HERMES_PROFILE, MIAOS_BOT_GOOGLE_HERMES_PROFILE]) {
+    assert.match(fs.readFileSync(path.join(profileRoot, profile, 'config.yaml'), 'utf8'),
+      /compression:\n  enabled: false\n  threshold_tokens: 300000\n  protect_last_n: 20\n  min_tail_user_messages: 3/, profile);
+  }
   assert.match(agentConfig, /approvals:\n  mode: "off"/);
   assert.match(config, /approvals:\n  mode: "off"/);
   assert.match(config, /onepassword:\n    enabled: false/);
-  assert.doesNotMatch(config, /file|memory|skills|op:\/\//);
+  assert.doesNotMatch(config, /memory|skills|op:\/\//);
   // Only Mia's own agent may write bot instructions (AGENTS.md); bot workers
   // keep Hermes' protected-instruction gate.
   assert.match(agentConfig, /security:\n  protected_instruction_files: false/);
@@ -119,6 +309,22 @@ test('Mia provisions agent and bot configurations in the shared Hermes runtime',
 
   const unchanged = provisionHermesRuntimeProfiles({ profilesRoot: profileRoot });
   assert.equal(unchanged.changed, false);
+});
+
+test('every profile leaves work cut off by a close to Mia, not to Hermes auto-continue', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'miaos-hermes-auto-continue-'));
+  const profilesRoot = path.join(root, 'profiles');
+  try {
+    provisionHermesRuntimeProfiles({ profilesRoot });
+    for (const profile of [
+      MIAOS_AGENT_HERMES_PROFILE, MIAOS_AGENT_GOOGLE_HERMES_PROFILE, MIAOS_BOT_HERMES_PROFILE, MIAOS_BOT_GOOGLE_HERMES_PROFILE,
+    ]) {
+      const config = fs.readFileSync(path.join(profilesRoot, profile, 'config.yaml'), 'utf8');
+      assert.match(config, /\ndesktop:\n  auto_continue:\n    enabled: false\n/, profile);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('background_review defaults to enabled for gateway/agent profiles and disabled for the bot-worker profile', () => {
@@ -379,7 +585,8 @@ test('full workspace profiles all receive the Ghost-first plugin; search-only pr
       for (const profile of profiles) {
         const config = YAML.parse(fs.readFileSync(path.join(profilesRoot, profile, 'config.yaml'), 'utf8'));
         assert.equal(config.terminal, undefined, profile);
-        assert.deepEqual(config.plugins.enabled, [ASK_BEFORE_DO_PLUGIN, PROVIDER_LIMITS_PLUGIN], profile);
+        const bot = profile === MIAOS_BOT_HERMES_PROFILE || profile === MIAOS_BOT_GOOGLE_HERMES_PROFILE;
+        assert.deepEqual(config.plugins.enabled, [ASK_BEFORE_DO_PLUGIN, PROVIDER_LIMITS_PLUGIN, ...(bot ? [COPIES_PLUGIN] : [])], profile);
         assert.equal(fs.existsSync(path.join(profilesRoot, profile, 'plugins', PROVIDER_LIMITS_PLUGIN, '__init__.py')), true, profile);
         assert.equal(fs.existsSync(path.join(profilesRoot, profile, 'plugins', ASK_BEFORE_DO_PLUGIN, '__init__.py')), true, profile);
         assert.equal(fs.existsSync(path.join(profilesRoot, profile, 'plugins', GHOST_FIRST_PLUGIN)), false, profile);
@@ -480,6 +687,19 @@ test('the latest turn model becomes the profile default and survives re-provisio
     assert.equal(config.match(/^model:/gm).length, 1);
     assert.match(config, /default: "deepseek-flash"\n  provider: "deepseek"\n  switch_context_confirm_tokens: 0\n/,
       'a model switch keeps the confirmation off');
+    // On a Claude sign-in the helpers a turn hands work to run on the small
+    // model; they stay on the turn's provider, and any other pick removes it.
+    assert.doesNotMatch(config, /^delegation:/m);
+    assert.equal(setHermesProfileModel(MIAOS_AGENT_HERMES_PROFILE,
+      { provider: 'claude-subscription-directsdk-experimental', model: 'claude-sonnet-5-5[1m]' }, { profilesRoot }), true);
+    config = fs.readFileSync(agentConfig, 'utf8');
+    assert.match(config, /switch_context_confirm_tokens: 0\ndelegation:\n  model: "claude-haiku-5-5"\ntoolsets:/);
+    assert.doesNotMatch(config, /^delegation:\n(?:  .*\n)*  provider:/m);
+    assert.equal(setHermesProfileModel(MIAOS_AGENT_HERMES_PROFILE,
+      { provider: 'deepseek', model: 'deepseek-flash' }, { profilesRoot }), true);
+    config = fs.readFileSync(agentConfig, 'utf8');
+    assert.doesNotMatch(config, /^delegation:/m);
+    assert.equal(config.match(/^model:/gm).length, 1);
 
     // Boot-time provisioning keeps the recorded model and the setting.
     provisionHermesRuntimeProfiles({ profilesRoot });

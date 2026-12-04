@@ -16,6 +16,7 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const { PROCESS_SECRETS_MARKER, sendProcessSecrets } = require('./process-secrets');
+const { COMPRESSION_THRESHOLD_TOKENS } = require('./hermes-bot-profile');
 
 const DEFAULT_PORT = 9121;
 const CONNECT_TIMEOUT_MS = 30000;
@@ -29,6 +30,21 @@ const MODEL_OPTIONS_TIMEOUT_MS = 30000;
 const MODEL_OPTIONS_ATTEMPTS = 10;
 const RETRY_DELAY_MS = 250;
 const PORT_PROBE_TIMEOUT_MS = 300;
+// Hermes' own compaction in the middle of a turn is off for chats
+// (hermes-bot-profile.js); a kept chat is compacted here instead, while it
+// is quiet: once it has used this share of the compaction size (300k, or
+// Hermes' share of a smaller window) and nothing has happened in it for a
+// moment.
+const IDLE_COMPACT_SHARE = 0.7;
+const IDLE_COMPACT_QUIET_MS = 8000;
+// Hermes' own rule: half the model's window, three quarters for a small one.
+const SMALL_CONTEXT_WINDOW_TOKENS = 512000;
+// A turn that ends with nothing written. run() asks once more in the same
+// session before the chat reports it (chat-model-selection.js words it).
+const NO_REPLY_CODE = 'HERMES_NO_REPLY_TEXT';
+const HERMES_NO_REPLY_NOTICE = /^⚠️ No reply: /;
+const NO_REPLY_PROMPT = 'Your last turn ended without a reply, so the person saw nothing. '
+  + 'Write your reply now: what you did, what you found, and anything still open. Do not call tools.';
 
 function numericPort(value, fallback = DEFAULT_PORT) {
   const parsed = Number(value);
@@ -280,6 +296,8 @@ class HermesGatewayClient {
     waitForGatewayExitImpl = waitForRecordedGatewayExit,
     stopStaleServersImpl = stopStaleHermesServers,
     secretEnv = null,
+    compactThresholdTokens = COMPRESSION_THRESHOLD_TOKENS,
+    idleCompactQuietMs = IDLE_COMPACT_QUIET_MS,
   } = {}) {
     if (typeof WebSocketImpl !== 'function') throw new Error('WebSocket is not available in this Node runtime');
     this.binary = String(binary || '').trim();
@@ -341,6 +359,13 @@ class HermesGatewayClient {
     // validates against the profile default model instead of the session's
     // pinned one and rejects a model that does support fast mode.
     this.appliedSelections = new Map();
+    // live sessionId -> { used, max }: how full the chat was after its last turn.
+    this.sessionContext = new Map();
+    // storedSessionId -> { sessionId, timer, running }: a compaction waiting
+    // for the chat to stay quiet, or running in the background.
+    this.idleCompactions = new Map();
+    this.compactThresholdTokens = compactThresholdTokens;
+    this.idleCompactQuietMs = idleCompactQuietMs;
     this.child = null;
     this.externalGateway = false;
     this.shutdownRequested = false;
@@ -485,21 +510,37 @@ class HermesGatewayClient {
     this.sessionReadyWaiters.clear();
     this.sessionInfo.clear();
     this.unsolicitedTurns.clear();
+    for (const entry of this.idleCompactions.values()) clearTimeout(entry.timer);
+    this.idleCompactions.clear();
+    this.sessionContext.clear();
     if (socket) {
       try { socket.close(); } catch (_) { /* already closed */ }
     }
   }
 
+  // One live socket per client. A connect attempt that fails before ready
+  // drops only its own socket: the connect loop retrying it still owns
+  // readyPromise, so the next request waits on that loop instead of opening a
+  // second socket. Frames from any socket but the current one are ignored;
+  // Hermes sends a session's events to every socket attached to it, so a
+  // leftover socket would deliver each reply twice.
   attachSocket(socket, resolve, reject) {
+    const previous = this.socket;
     this.socket = socket;
+    if (previous && previous !== socket) {
+      try { previous.close(); } catch (_) { /* already closed */ }
+    }
     let opened = false;
     let ready = false;
+    const current = () => this.socket === socket;
+    const abandon = (error) => {
+      clearTimeout(timer);
+      if (current()) this.socket = null;
+      try { socket.close(); } catch (_) { /* already closed */ }
+      reject(error);
+    };
     const timer = setTimeout(() => {
-      if (!ready) {
-        const error = new Error('Hermes gateway connection timed out');
-        this.failConnection(error);
-        reject(error);
-      }
+      if (!ready) abandon(new Error('Hermes gateway connection timed out'));
     }, CONNECT_TIMEOUT_MS);
 
     const complete = () => {
@@ -513,6 +554,7 @@ class HermesGatewayClient {
       opened = true;
     };
     socket.onmessage = (event) => {
+      if (!current()) return;
       const raw = typeof event.data === 'string' ? event.data : String(event.data || '');
       for (const line of raw.split(/\r?\n/).map((value) => value.trim()).filter(Boolean)) {
         let frame;
@@ -539,28 +581,18 @@ class HermesGatewayClient {
         if (sessionId && params.type === 'error') {
           this.sessionReadyWaiters.get(sessionId)?.reject(new Error(params.payload?.message || 'Hermes agent initialization failed'));
         }
+        if (sessionId) this.noteContextUsage(sessionId, params.payload && params.payload.usage);
         if (sessionId) this.routeSessionEvent(sessionId, params.type, params.payload || {});
       }
     };
     socket.onerror = (event) => {
       const error = event instanceof Error ? event : new Error('Hermes gateway WebSocket error');
-      if (!opened || !ready) {
-        clearTimeout(timer);
-        this.failConnection(error);
-        reject(error);
-      } else {
-        this.failConnection(error);
-      }
+      if (!opened || !ready) abandon(error);
+      else if (current()) this.failConnection(error);
     };
     socket.onclose = () => {
-      if (!ready) {
-        clearTimeout(timer);
-        const error = new Error('Hermes gateway WebSocket closed before ready');
-        this.failConnection(error);
-        reject(error);
-      } else {
-        this.failConnection(new Error('Hermes gateway WebSocket closed'));
-      }
+      if (!ready) abandon(new Error('Hermes gateway WebSocket closed before ready'));
+      else if (current()) this.failConnection(new Error('Hermes gateway WebSocket closed'));
     };
   }
 
@@ -701,7 +733,11 @@ class HermesGatewayClient {
           failureReason: String(payload.failure_reason || ''),
         }));
       } else if (!text && artifacts.length === 0) {
-        turn.reject(new Error('Hermes gateway returned no reply text'));
+        turn.reject(Object.assign(new Error('Hermes gateway returned no reply text'), { code: NO_REPLY_CODE }));
+      } else if (HERMES_NO_REPLY_NOTICE.test(text) && artifacts.length === 0) {
+        // Hermes already asked the model again and gave up: its notice names
+        // commands Mia does not have, so Mia says it in her own words.
+        turn.reject(Object.assign(new Error('Hermes gateway returned no reply text'), { code: NO_REPLY_CODE, alreadyRetried: true }));
       } else {
         turn.resolve({
           text,
@@ -712,13 +748,80 @@ class HermesGatewayClient {
     }
   }
 
+  noteContextUsage(sessionId, usage) {
+    const used = Number(usage && usage.context_used);
+    const max = Number(usage && usage.context_max);
+    if (used > 0 && max > 0) this.sessionContext.set(sessionId, { used, max });
+  }
+
+  idleCompactionDue(sessionId) {
+    const context = this.sessionContext.get(sessionId);
+    if (!context) return false;
+    const hermesTrigger = Math.min(
+      this.compactThresholdTokens,
+      context.max * (context.max < SMALL_CONTEXT_WINDOW_TOKENS ? 0.75 : 0.5),
+    );
+    return context.used >= IDLE_COMPACT_SHARE * hermesTrigger;
+  }
+
+  // After a turn in a kept chat: compact it in the background once it has
+  // stayed quiet, so the next messages do not stop for it.
+  scheduleIdleCompaction({ sessionId, storedSessionId }) {
+    if (!storedSessionId || this.idleCompactions.has(storedSessionId) || !this.idleCompactionDue(sessionId)) return;
+    const entry = { sessionId, timer: null, running: null };
+    entry.timer = setTimeout(() => this.startIdleCompaction(storedSessionId, entry), this.idleCompactQuietMs);
+    if (typeof entry.timer.unref === 'function') entry.timer.unref();
+    this.idleCompactions.set(storedSessionId, entry);
+  }
+
+  startIdleCompaction(storedSessionId, entry) {
+    const { sessionId } = entry;
+    const forget = () => {
+      if (this.idleCompactions.get(storedSessionId) === entry) this.idleCompactions.delete(storedSessionId);
+    };
+    const busy = this.turns.has(sessionId) || this.unsolicitedTurns.has(sessionId)
+      || [...this.operations].some(operation => operation.sessionId === sessionId);
+    if (busy || this.shutdownRequested) { forget(); return; }
+    // What the chat holds now is only known after its next turn.
+    this.sessionContext.delete(sessionId);
+    // A failed or refused compaction is tried again after the chat's next
+    // turn, which reports its size again.
+    entry.running = this.request('session.compress', { session_id: sessionId })
+      .catch(() => {})
+      .then(forget);
+  }
+
+  // A message that arrives while its chat is being compacted waits for the
+  // rest of it: Hermes drops a summary whose chat changed under it, so
+  // sending at once would waste the summary and compact again mid-turn.
+  // One that arrives before the compaction started calls it off.
+  async holdForIdleCompaction(match, signal) {
+    if (!match) return;
+    for (const [storedSessionId, entry] of [...this.idleCompactions]) {
+      if (storedSessionId !== match && entry.sessionId !== match) continue;
+      clearTimeout(entry.timer);
+      if (!entry.running) {
+        this.idleCompactions.delete(storedSessionId);
+      } else if (signal) {
+        let stop;
+        const stopped = new Promise((resolve) => { stop = resolve; });
+        signal.addEventListener('abort', stop, { once: true });
+        try { await Promise.race([entry.running, stopped]); }
+        finally { signal.removeEventListener('abort', stop); }
+      } else {
+        await entry.running;
+      }
+    }
+  }
+
   setSessionEventHandler(handler) {
     this.onSessionEvent = typeof handler === 'function' ? handler : null;
   }
 
   // Events for a session with no run() waiting: Hermes chains /goal
-  // continuation turns after a turn completes, and reports goal verdicts and
-  // control-state changes, all without a client request.
+  // continuation turns after a turn completes, starts a /loop wakeup turn when
+  // one is due, and reports goal verdicts, loop endings and control-state
+  // changes, all without a client request.
   handleUnsolicitedEvent(sessionId, type, payload) {
     const emit = (kind, data) => {
       if (!this.onSessionEvent) return;
@@ -748,6 +851,16 @@ class HermesGatewayClient {
     }
     if (type === 'status.update' && payload.kind === 'goal' && payload.text) {
       emit('goal.status', { text: String(payload.text) });
+      return;
+    }
+    // A /loop wakeup starting, and the loop finishing or pausing itself.
+    if (type === 'status.update' && payload.kind === 'loop' && payload.text) {
+      emit('loop.status', { text: String(payload.text) });
+      return;
+    }
+    // Background workers keep going after the turn that started them.
+    if (type.startsWith('subagent.')) {
+      emit('worker', { type, payload });
       return;
     }
     if (type === 'session.control.update' && payload.control) {
@@ -1161,8 +1274,11 @@ class HermesGatewayClient {
   }) {
     const operation = this.startOperation(signal);
     try {
+      await this.holdForIdleCompaction(storedSessionId, signal);
+      this.assertOperationActive(operation);
       const session = await this.operationResult(operation, this.createOrResumeSession({ storedSessionId, seedMessages, title, options }));
       operation.sessionId = session.sessionId;
+      await this.holdForIdleCompaction(session.sessionId, signal);
       if (typeof onSession === 'function') onSession(session);
       this.assertOperationActive(operation);
       for (const imagePath of Array.isArray(imagePaths) ? imagePaths : []) {
@@ -1171,7 +1287,25 @@ class HermesGatewayClient {
           path: String(imagePath || ''),
         }, REQUEST_TIMEOUT_MS, signal));
       }
-      const completed = await this.submitTurn(session, message, { onEvent, signal, operation });
+      let steps = 0;
+      const countSteps = (type, payload) => {
+        if (type === 'tool.start') steps += 1;
+        if (typeof onEvent === 'function') onEvent(type, payload);
+      };
+      let completed;
+      try {
+        completed = await this.submitTurn(session, message, { onEvent: countSteps, signal, operation });
+      } catch (error) {
+        if (error && error.code === NO_REPLY_CODE && error.alreadyRetried) error.steps = steps;
+        if (!error || error.code !== NO_REPLY_CODE || error.alreadyRetried || (signal && signal.aborted)) throw error;
+        try {
+          completed = await this.submitTurn(session, NO_REPLY_PROMPT, { onEvent: countSteps, signal, operation });
+        } catch (retryError) {
+          if (retryError && retryError.code === NO_REPLY_CODE) retryError.steps = steps;
+          throw retryError;
+        }
+      }
+      if (options && options.compactWhenIdle === true) this.scheduleIdleCompaction(session);
       return {
         text: completed.text,
         storedSessionId: session.storedSessionId,
@@ -1231,7 +1365,7 @@ class HermesGatewayClient {
     }
   }
 
-  // Run a Hermes slash command (/goal, /compress) on the
+  // Run a Hermes slash command (/goal, /loop, /compress) on the
   // conversation's session. Commands go through command.dispatch; sent as
   // prompt text they would only reach the model. A command that starts work
   // (setting a goal) answers with a notice plus the first turn's prompt.
@@ -1249,8 +1383,11 @@ class HermesGatewayClient {
   }) {
     const operation = this.startOperation(signal);
     try {
+      await this.holdForIdleCompaction(storedSessionId, signal);
+      this.assertOperationActive(operation);
       const session = await this.operationResult(operation, this.createOrResumeSession({ storedSessionId, seedMessages, title, options }));
       operation.sessionId = session.sessionId;
+      await this.holdForIdleCompaction(session.sessionId, signal);
       if (typeof onSession === 'function') onSession(session);
       this.assertOperationActive(operation);
       let dispatched;

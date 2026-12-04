@@ -6,6 +6,30 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 const require=createRequire(import.meta.url);
 const {hubEndpoint,createHubClient,hubRouteLimits}=require('./hub-client.js');
+test('only bot definition and marketplace routes accept skill-file payloads',async()=>{
+ const team='/v1/teams/'+'a'.repeat(32),channel=team+'/channels/'+'c'.repeat(32),bot='b'.repeat(32);
+ const versions=channel+'/bots/'+bot+'/versions',definition=channel+'/bots/'+bot+'/definition';
+ const market=team+'/market/bots',detail=market+'/'+bot,claim=channel+'/bot-dispatches/'+'d'.repeat(32)+'/claim';
+ for(const route of [versions,market,market+'/'+bot+'/versions']){
+  assert.equal(hubRouteLimits('POST',route).request,72*1024*1024);
+  assert.equal(hubRouteLimits('POST',route).timeout,60000);
+ }
+ for(const [method,route] of [['GET',definition],['GET',detail],['POST',claim]]){
+  assert.ok(hubRouteLimits(method,route).response>=72*1024*1024);
+  assert.equal(hubRouteLimits(method,route).timeout,60000);
+ }
+ assert.equal(hubRouteLimits('GET',market).response,16*1024*1024);
+ assert.equal(hubRouteLimits('POST',team+'/channels').request,8192);
+ assert.equal(hubRouteLimits('GET',team+'/channels').response,131072);
+ const previous=process.env.MIA_HUB_URL;process.env.MIA_HUB_URL='http://127.0.0.1:9876';
+ try{
+  let sent=false;
+  const proxy=createHubClient({fetcher:async()=>{sent=true;return {status:200,body:[Buffer.from(JSON.stringify({definition:{skills:[{files:[{path:'script.py',body:'x'.repeat(200000)}]}]}}))]};}});
+  const response={status(code){this.code=code;return this;},json(data){this.data=data;return this;}};
+  await proxy({url:detail,method:'GET',headers:{authorization:'Bearer token'}},response);
+  assert.equal(response.code,200);assert.equal(response.data.definition.skills[0].files[0].body.length,200000);assert.equal(sent,true);
+ }finally{if(previous===undefined)delete process.env.MIA_HUB_URL;else process.env.MIA_HUB_URL=previous;}
+});
 
 test('fresh installations discover public production Hub without embedded credentials',()=>{
  const previous=process.env.MIA_HUB_URL;delete process.env.MIA_HUB_URL;
@@ -226,4 +250,31 @@ test('Hub admin lists may be long, and their writes stay small',()=>{
  const end=hubRouteLimits('POST',t+'/browser-sessions/'+id+'/0123456789abcdef/end');
  assert.equal(end.response,131072);assert.equal(end.request,8192);assert.equal(end.timeout,15000);
  assert.equal(hubRouteLimits('DELETE',t+'/apps/'+id).response,131072);
+});
+test('a channel picture (up to 64 KB as base64) fits through the proxy; other channel writes stay small',()=>{
+ const channel='/v1/teams/'+'a'.repeat(32)+'/channels/'+'c'.repeat(32);
+ const body=JSON.stringify({mime:'image/webp',data:Buffer.alloc(64*1024).toString('base64')});
+ assert.ok(Buffer.byteLength(body)<=hubRouteLimits('PUT',channel+'/picture').request);
+ assert.equal(hubRouteLimits('PATCH',channel).request,8192);
+ assert.equal(hubRouteLimits('PUT',channel+'/pin').request,8192);
+});
+
+test('channel edits leave one log line with the result, never the token or picture',async()=>{
+ const previous=process.env.MIA_HUB_URL;process.env.MIA_HUB_URL='http://127.0.0.1:9876';
+ try{
+  const route='/v1/teams/'+'a'.repeat(32)+'/channels/'+'c'.repeat(32)+'/picture',lines=[];
+  const logger={log:(line)=>lines.push(line)};
+  const reply=()=>({status(code){this.code=code;return this;},json(data){this.data=data;return this;}});
+  const ok=createHubClient({logger,fetcher:async()=>({status:200,body:[Buffer.from('{"ok":true}')]})});
+  await ok({url:route,method:'PUT',headers:{authorization:'Bearer secret-token'},body:{mime:'image/png',data:'QUJD'.repeat(2000)}},reply());
+  const down=createHubClient({logger,fetcher:async()=>{throw new Error('connect ECONNREFUSED http://127.0.0.1:9876/x');}});
+  await down({url:route,method:'DELETE',headers:{authorization:'Bearer secret-token'}},reply());
+  await ok({url:route,method:'GET',headers:{authorization:'Bearer secret-token'}},reply());
+  await ok({url:route.replace('/picture',''),method:'GET',headers:{authorization:'Bearer secret-token'}},reply());
+  assert.equal(lines.length,3,'reading the picture back is logged, reading the channel is not');
+  assert.match(lines[2],/^hub channel edit: GET picture channel cccccccc -> 200$/);
+  assert.match(lines[0],/^hub channel edit: PUT picture channel cccccccc \(8 KB sent\) -> 200$/);
+  assert.match(lines[1],/^hub channel edit: DELETE picture channel cccccccc \(1 KB sent\) -> 503$/);
+  for(const line of lines){assert.doesNotMatch(line,/secret-token|QUJD|9876/);}
+ }finally{if(previous===undefined)delete process.env.MIA_HUB_URL;else process.env.MIA_HUB_URL=previous;}
 });

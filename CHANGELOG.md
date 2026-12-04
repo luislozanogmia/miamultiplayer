@@ -9,6 +9,171 @@ automatically through the in-app updater.
 
 ## [Unreleased]
 
+## [0.3.14] — 2026-12-03
+
+### Added
+- Linux bots can capture hidden browser tabs and continue using the screenshot in a run. Automation steps report their required results, and Mia shows when a step needs the person.
+
+### Changed
+- File access approvals name the folder actually used. Bot copies can research in parallel; only the copy marked writer can use tools that change files, apps, browser state, or external services, under the usual Ask Before Do rules.
+
+### Fixed
+- Mia's saved files can be listed and downloaded only by the installation owner in Solo. Folder approvals cannot be reused through a `..` path to reach another folder or leave the person's home.
+- Windows path handling, bot removal, model selection, and images shared during bot runs have the fixes included in this release.
+
+## [0.3.13] — 2026-11-23
+
+### Added
+- Each step of a team workflow can name the model its bot runs on. A model icon sits beside the step's bot and owner, and the step editor uses the composer's model picker. When the owner has not connected that model, their default model runs the step. Needs the matching Hub update.
+- A Bot copies panel shows a bot's working copies, progress, and Stop action.
+
+### Changed
+- An automation's model is chosen with the same picker as the chat composer, in the bot's automation editor and under the schedule on the Automations page, where a pick saves at once. Its "Bot's model" row returns the automation to the bot's model.
+- Flow previews live in the rail, the sidebar shows Online or Offline, and composer buttons have a quieter hover state.
+- Replies to site notifications reach bots as site data. Renamed company bots show their current name and color on older messages and in the sidebar.
+
+### Fixed
+- Scheduled-run plugin setup keeps Mia's bot profile ownership record when Hermes rewrites its config, so the next app launch can safely refresh that profile without blocking startup. Mia also recognizes Hermes' copied shell guard only when its contents still match Mia's guard.
+- Existing scheduled automations pause for a one-time connected-app review. Mia can suggest app access, and the owner selects and approves each automation's tools before it resumes. Changes to the bot, its skills, or an app require a fresh review; teammate-owned automations keep running without the installation owner's apps.
+- A bot can take a screenshot of its page while that page is docked and the browser is closed; the capture no longer times out.
+- A bot's request for a connected app appears as a suggestion in Mia's chat. Mia acts only after the owner chooses to ask her to review it.
+- Only the installation owner can view or stop local bot copies; Hub channel edit logs omit response text and transport details.
+
+## [0.3.12] — 2026-11-19
+
+### Added
+- Automations can run immediately, pause, or stop, with a list for each workspace and a team workflows screen.
+- Bots can create and change their own automations directly when their owner's Ask Before Do setting is off; with it on, those changes still wait for review.
+- Asana can connect through the person's registered OAuth client.
+- Websites open in Mia can send notifications to the chosen bot, including the site's icon; images sent during a run also reach the bot.
+
+### Changed
+- Scheduled runs follow the owner's Ask Before Do setting and request approval in the bot's chat when a proposed action needs it.
+- With Ask Before Do on, resuming a recurring automation from a bot's chat waits for the owner's review.
+
+### Fixed
+- Website notifications stay visible in chat without becoming bot-authored instructions in later model turns.
+- Delayed bot automation actions use the current bot record, so a later edit or archive is not overwritten.
+
+## [0.3.11] — 2026-11-16
+
+### Added
+- Scheduled bot automations can use the owner's Mia browser while that exact run is active. Run steps appear in the bot's chat.
+- Company apps can be opened by name, copied for editing, suggested as updates, and reviewed with the sender and version history shown.
+- Help → Force Update lets a person fetch the latest release when the usual update prompt cannot be used.
+
+### Changed
+- Flow mode is opt-in from Settings and remembers Mia's selected voice. Flow and Flow Tandem can report completed bot work.
+- Chat replies record the model used after routing, and quiet-time compaction handles normal chats.
+
+### Fixed
+- A live browser page steps aside when the Flow demo or another prompt covers it, so the demo and Skip button can be seen.
+- Links in a page can open an installed Mac app after a person confirms; blocked destinations remain blocked.
+- Company app review identifies the member who sent an edit separately from the original publisher.
+- Flow mode and Flow Tandem show their help text only over the `?`, in readable wrapped tooltips above both entries.
+- The Mac and Windows app icons use Mia's rounded grey tile and dots, matching the existing Linux icon.
+
+## [0.3.10] — 2026-11-16
+
+### Added
+- Flow preview gives Mia a full-screen stage for voice, visible progress, bot handoffs, and decisions. Flow Tandem lets the person keep working in the app while Mia helps.
+- A paired phone can reach the person's open computer through encrypted remote-link frames. The phone can use Flow without exposing Mia's local API directly to the internet.
+- Bots with a shared folder keep their memory there. ElevenLabs can be connected through Connected apps for Mia's voice.
+
+### Changed
+- Long chats compact in the background when quiet. The address bar finds apps, artifacts, chats, and automations by name.
+- Company channels show a bot at work once, and the update sidebar shows download progress and restart readiness.
+
+### Fixed
+- Edit and resend replaces the original message. Mia acts only in her own browser tabs, and chat attachments can be sent together.
+
+## [0.3.9] — 2026-11-13
+
+### Added
+- Shared browser sessions can transcribe each participant's opted-in microphone locally and suggest tasks from the conversation. A suggestion shows its full request for review before it can ask that person's Mia to act.
+- The browser can show two or four pages at once and supports camera, microphone, and screen sharing in pages.
+- Connecting Google can request read-only access to the whole Drive; file changes still require a file picked or created through Mia.
+
+### Changed
+- A company bot asked by the person at this computer can use that person's Mia browser. Settings can use one set of instructions for Mia and all bots.
+
+### Fixed
+- Bot chats and settings work for a person's Solo bots while a company is open. Chat progress and follow-up messages stay visible, and a run that ends without a reply reports it.
+
+## [0.3.8] — 2026-11-11
+
+### Added
+- People can add company bots to channels without an approval queue. Bot owners and workspace admins can publish updates for that company; copies in that company follow the latest version automatically. Solo and other companies keep their own versions.
+- Connected apps can open their sign-in page in the system browser. Mia resumes the task after sign-in or key setup.
+- Mia can show a folder or reveal a file in the system file manager. Bots are limited to their own working folders.
+
+### Changed
+- Idle browser tabs and Hermes sessions sleep to use less memory. Channels and direct messages show their latest message before they are opened.
+
+### Fixed
+- Company bot chats reconnect after a dropped connection, and completed replies clear the thinking indicator.
+- Browser playback continues under dialogs, and stopped browser work clears its glow.
+
+## [0.3.7] — 2026-11-10
+
+### Added
+- Company bot chats keep up to 100 recent messages and allow longer runs. Each company has a private 1:1 Mia chat.
+- Chat accepts CSV, Office, text, image and other supported files through the composer or drag and drop. Thread replies use the full composer.
+- Shared company bots can sync a reviewed working folder around each run. Concurrent edits keep both copies.
+- Mia can propose an MCP app from its vendor address or package. The person reviews its connection details before accepting and supplies any key outside chat.
+- Channel settings can change its name, description and picture. Browser links and text can be dropped into a prompt.
+
+### Changed
+- Bot delegation is off; Mia retains delegation. Browser tab groups keep new tabs outside groups unless the person puts them there.
+- Reactions sit beside message bubbles, list markers appear in dark bubbles, and switching rooms closes the old thread panel.
+
+### Fixed
+- Shared-folder paths and conflict copies follow the Hub's file rules, avoid symlink escapes and stop a late download before a bot run.
+- Proposed app logos allow public HTTPS images with bounded downloads and refuse private network addresses. MCP approval cards show the executable arguments and connection settings.
+- MCP apps with similar long names no longer overwrite one another's Hermes server configuration.
+
+## [0.3.6] — 2026-11-09
+
+### Added
+- The Bot marketplace opens over the app like Settings, with a shelf for Mia's bots, one for each company you're in, the bots you own, the copies you got, and your skills. Clicking a bot opens its full card: what it does, its instructions, its skills and automations. **Ask Mia** opens her chat with what you were looking at already named.
+- Skills are folders, as in Codex, Claude and Hermes: SKILL.md says what the skill is and when to use it, and it can point to notes and scripts beside it. You edit a skill's files in the marketplace's Skills shelf. Bots are told where their skill folders are, and sharing a bot carries the files.
+- Inbox Triage ships with two skills: Sort new messages and Draft a reply.
+- Mia can read your skills and the marketplace, and propose creating or changing a skill, giving skills to a bot, or getting a marketplace bot. Each change is a card you accept.
+- One right-click menu for bots and channels, in Solo and companies: pin, hide, share or mark as unread, then the chat's own actions, then the ones to be careful with. Hidden rows fold into a Hidden group.
+- The docked video or page under the chat has a bar to drag it taller or shorter, and fits the space left.
+- Downloaded company bots show an **Update** action when a newer approved version is available. You review and apply it; local chats stay in place.
+
+### Changed
+- Settings' Output choice is now **View**: Normal user (the default) or Power user. In Bot settings, a normal user ticks skills from a list; a power user sees them as folders whose files edit in place.
+- Bot settings calls the brief **Instructions**.
+- **Sign in with Chrome** shows on any ChatGPT tab, a bot's included, but never while a bot is driving that tab.
+
+### Fixed
+- An @-mention's name stays on the text line in chat messages.
+- A page you load yourself on a tab a bot used earlier no longer shows the bot in control.
+- On Mac, hidden browser tabs no longer take clicks meant for the tab in front.
+- Bot approval shows the full contents of shared skill files. Copying a bot to another company requires reviewing each file before sharing it.
+
+## [0.3.5] — 2026-11-08
+
+### Changed
+- The one-time bot files tidy-up now asks Mia to look first. Let Mia look opens her chat, where she sorts the files bots left in the Mia folder from the ones that look like yours and explains the plan. You can change it in plain words. The tidy-up starts only when you choose Go ahead and never deletes files.
+- The tidy-up card shows Mia's own Motes.
+
+## [0.3.4] — 2026-11-07
+
+### Added
+- On Mac, ChatGPT and its OpenAI sign-in page offer **Sign in with Chrome** for security-key and passkey sign-in. Mia uses a temporary Chrome profile and imports only that site's session after the person approves the handoff.
+- Company chat gains more of Solo's bot controls, reactions, private bot chats and scheduled work. Browser tabs can stay with their group, dock beside chat, and save a page as a PDF.
+- A one-time review lets people choose exactly which technical files Mia moves out of their Mia folder; hidden files inside a selected folder are listed too.
+
+### Fixed
+- Google sign-in completes when Mia is the Mac's default browser. Saved browser tabs and history remove credential-bearing query parameters, including older history on load.
+- Large chats can switch models without an extra Hermes confirmation, and Mia Router chooses a model it actually offers.
+- Background sign-in reads wait instead of showing a busy error. Mia keeps one Hermes server per data folder.
+- Bot work remains visible and controllable during browser takeovers, long replies and workspace changes.
+- Scheduled jobs cannot start the agent gateway if their safety setup fails; credential-bearing page addresses are cleaned before they enter chat notices or download records.
+
 ## [0.3.3] — 2026-11-06
 
 ### Fixed

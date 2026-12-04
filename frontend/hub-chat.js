@@ -16,6 +16,9 @@
     lifecycle_unavailable:'The company service is restarting. Try again in a moment.',
     writes_paused:'The company service is briefly read-only for maintenance. Try again in a moment.',
     hub_identity_mismatch:'The company service answered for a different account. Sign in again.',
+    bot_name_taken:'This company already has a bot with that name. Rename yours and add it again.',
+    bot_access_denied:'You can’t use that bot here. Ask its owner or a company admin.',
+    bots_busy:'Two bots are already working for you. Ask again when one finishes.',
     rate_limit:'Too many requests. Wait a moment and try again.',
     body_too_large:'That is too large to send.', invalid_json:'That request could not be read. Try again.', json_required:'That request could not be read. Try again.',
     not_found:'This company, channel or item is no longer available to you.',
@@ -114,6 +117,8 @@
       sender:row.author_type==='bot'?'hub-bot:'+row.author_id:row.author_email, hubAuthor:row.author_type==='bot'||row.author_type==='system'?null:row.author_email,
       nativeAgentName:row.author_type==='bot'?row.author_name:null, body:deleted ? 'Message deleted' : (runAt<0 ? row.body : row.body.slice(0,runAt)), hubRunLabel:runAt<0 ? '' : row.body.slice(runAt+3), ts:row.created_at * 1000,
       threadRoot:row.thread_root_sequence ? 'hub-sequence-'+row.thread_root_sequence : null, deleted:deleted, pending:false,
+      // A company bot's reply sits at "Working on it…" until its run ends.
+      hubWorking:row.author_type==='bot' && row.status==='working',
       // A bot reply names the message that asked for it.
       hubReplyTo:row.author_type==='bot' && row.reply_to_sequence ? 'hub-sequence-'+row.reply_to_sequence : null,
       hubFile:file, attachments:[], nativeEvent:{sequence:row.sequence}, reactions:deleted ? null : reactionMap(row.reactions)};
