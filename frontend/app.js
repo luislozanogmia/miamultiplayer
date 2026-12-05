@@ -12016,6 +12016,13 @@
     });
   }
 
+  var nativeCopyStatusUi = null;
+  function syncNativeCopyStatus(){
+    if(!window.MiaCopyStatus) return;
+    if(!nativeCopyStatusUi) nativeCopyStatusUi = window.MiaCopyStatus.create({api:api});
+    nativeCopyStatusUi.watch(inHubRoom() ? '' : chatWs.activeRoomId || '');
+  }
+
   // ---------- Bot copies ----------
   // A bot's copies report through /api/bot-copies; the side panel shows each
   // one with the bot's mote and its number (1, 2, 3), and opens by itself
@@ -14271,7 +14278,7 @@
     var markCol = visuallyGrouped
       // The group header already shows the time; follow-ups only show a send status.
       ? '<span class="chat-msg-mark-time">' + (m.pending || m.sendFailed ? timeText : '') + '</span>'
-      : '<span class="chat-msg-mark' + (isHuman ? '' : ' agent') + (!isHuman && isMiaOrchestrator(name, name === 'Mia' ? 'gateway' : null) ? ' mia-mark-host' : '') + '">' + (isHuman ? mark : agentAvatarHtml(name, name === 'Mia' ? 'gateway' : bot.id, 28, null, bot.color, true)) + '</span>';
+      : '<span class="chat-msg-mark' + (isHuman ? '' : ' agent') + (!isHuman && isMiaOrchestrator(name, name === 'Mia' ? 'gateway' : null) ? ' mia-mark-host' : '') + '">' + (isHuman ? mark : agentAvatarHtml(name, name === 'Mia' ? 'gateway' : bot.id, 28, null, bot.color, true)) + (!isHuman && !m.hubMessage ? '<span data-native-copy-slot data-bot-id="' + esc(bot.id || '') + '" data-bot-name="' + esc(name) + '"></span>' : '') + '</span>';
     // Message actions use the shared context menu, which reads the row's
     // existing permission attributes instead of recomputing them on click.
     var showThreadAction = !opts.inThread && !m.pending && !m.sendFailed && !(m.hubMessage && (m.hubLocal || m.deleted));
@@ -15080,6 +15087,7 @@
 
   function renderChatThread(options){
     syncDetailsFiles();
+    if(typeof syncNativeCopyStatus === 'function') syncNativeCopyStatus();
     var thread = el('#chatThread');
     if(!thread) return;
     renderGoalChip();
@@ -15196,7 +15204,7 @@
       var thinkingName = canonicalAgentDisplayName(state.thinkingAgentName || lastAddressedAgentInRoom(roomId) || chatWs.activeLabel || 'agent');
       var thinkingTag = agentTagFor(thinkingName);
       var thinkingIsMia = isMiaOrchestrator(thinkingName, thinkingName === 'Mia' ? 'gateway' : null);
-      html += '<div class="chat-msg-row' + (isDirectChatRoom() ? ' is-direct' : '') + '"><span class="chat-msg-mark agent' + (thinkingIsMia ? ' mia-mark-host' : '') + '">' + agentAvatarHtml(thinkingName, thinkingIsMia ? 'gateway' : null, 28, thinkingIsMia ? 'activity' : null, null, true) + '</span>' +
+      html += '<div class="chat-msg-row' + (isDirectChatRoom() ? ' is-direct' : '') + '"><span class="chat-msg-mark agent' + (thinkingIsMia ? ' mia-mark-host' : '') + '">' + agentAvatarHtml(thinkingName, thinkingIsMia ? 'gateway' : null, 28, thinkingIsMia ? 'activity' : null, null, true) + '<span data-native-copy-slot data-bot-name="' + esc(thinkingName) + '"></span></span>' +
         '<div class="chat-msg-body"><div class="chat-msg-head"><span class="chat-msg-name">' + esc(thinkingName) + '</span>' +
         (thinkingTag ? '<span class="chat-msg-tag">' + esc(thinkingTag) + '</span>' : '') + '</div>' +
         '<div class="chat-msg-text chat-msg-thinking chat-msg-thinking-local" aria-live="polite"><span class="chat-thinking-shimmer">' + esc(chatThinkingText(state)) + '</span></div></div></div>';
@@ -15230,6 +15238,7 @@
     wireChatSteps(thread);
     wireChatArtifactPreviews(thread);
     wireChatHistoryControl(thread, roomId);
+    if(typeof syncNativeCopyStatus === 'function') syncNativeCopyStatus();
     syncChatThreadPanel();
   }
 

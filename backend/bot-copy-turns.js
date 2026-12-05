@@ -87,13 +87,55 @@ function contextFor(turn) {
   return `${head}${cut ? ` (earlier parts are left out; read them with copies_read, conversation_part 1 to ${parts})` : ''}:\n${tail(conversation, room)}`;
 }
 
-function createBotCopies() {
+// UI previews are intentionally not the copy's prompt or inherited context.
+function taskPreview(task) {
+  const firstLine = String(task || '').split(/[\r\n]/, 1)[0];
+  if (/\b(?:api[_ -]?key|token|password|secret|authorization|credential|bearer)\b/i.test(firstLine)) return 'Private task';
+  return firstLine
+    .replace(/[A-Z]:\\[^\s]+|\b(?:\d{1,3}\.){3}\d{1,3}\b/gi, '[private]')
+    .replace(/https?:\/\/\S+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:\/[^\s]+)+/gi, '[private]')
+    .replace(/\b(?:sk-|ghp_|github_pat_|Bearer\s+)\S+|\b[A-Za-z0-9_=-]{32,}\b/gi, '[private]')
+    .replace(/\b(api[_ -]?key|token|password|secret|authorization)\s*[:=]\s*\S+/gi, '$1=[private]')
+    .slice(0, 120);
+}
+
+function createBotCopies({ now = Date.now, recentLimit = 200, recentMs = 24 * 60 * 60 * 1000 } = {}) {
   const turns = new Map(); // the bot's session id -> its turn
   const runs = new Map();
   const children = new Map(); // a copy's session id -> { run, copy }
   let gate = { linkCopy: () => false, unlinkCopy: () => {}, copyOf: () => null };
 
+  const live = new Map();
+  const recent = new Map(); // safe terminal snapshots only; never retain turn/context/session
+  function prune() {
+    for (const [id, row] of recent) if (row.endedAt <= now() - recentMs) recent.delete(id);
+    while (recent.size > recentLimit) recent.delete(recent.keys().next().value);
+  }
+  function transition(run, copy, state) {
+    const id = `${run.id}-${copy.letter}`;
+    const row = live.get(id);
+    if (!row) return;
+    row.state = state;
+    row.updatedAt = now();
+    if (state === 'working') row.startedAt = row.updatedAt;
+    if (STATES.has(state)) {
+      row.endedAt = row.updatedAt;
+      live.delete(id);
+      recent.set(id, row);
+      prune();
+    }
+  }
+  function list({ companyId, conversationId }) {
+    prune();
+    if (!companyId || !conversationId) return [];
+    return [...live.values(), ...recent.values()]
+      .filter((row) => row.companyId === companyId && row.conversationId === conversationId)
+      .sort((a, b) => b.createdAt - a.createdAt || a.number - b.number)
+      .map(({ companyId: _company, conversationId: _conversation, ...row }) => ({ ...row }));
+  }
+
   function dropRun(run) {
+    for (const copy of run.copies) if (!copy.done) transition(run, copy, 'interrupted');
     runs.delete(run.id);
     for (const copy of run.copies) {
       if (!copy.session) continue;
@@ -147,7 +189,20 @@ function createBotCopies() {
     for (const copy of run.copies) {
       if (copy.resumeFrom && !(await turn.findSummary(copy.resumeFrom))) return refuse(`There is no summary ${copy.resumeFrom} in this chat.`);
     }
+    // Summary lookup may yield while the parent turn is ending. Do not
+    // resurrect work (or a running badge) for an unregistered turn.
+    if (turns.get(sessionId) !== turn) return refuse('This bot turn has ended.');
     runs.set(run.id, run);
+    if (turn.companyId && turn.conversationId) {
+      const createdAt = now();
+      for (const copy of run.copies) live.set(`${run.id}-${copy.letter}`, {
+        id: `${run.id}-${copy.letter}`, runId: run.id, dispatchId: turn.dispatchId || null,
+        companyId: turn.companyId, conversationId: turn.conversationId,
+        botId: turn.bot.id, botName: turn.bot.name, number: copy.index + 1, letter: copy.letter,
+        taskPreview: taskPreview(copy.task), state: 'starting',
+        createdAt, updatedAt: createdAt, startedAt: null, endedAt: null,
+      });
+    }
     tell(turn, run.copies.length === 1 ? 'Working with 1 copy' : `Working with ${run.copies.length} copies`);
     return { ok: true, runId: run.id, context: contextFor(turn), copies: run.copies.map((copy) => ({
       index: copy.index, label: copy.label, task: copy.task, writer: copy.writer,
@@ -169,6 +224,7 @@ function createBotCopies() {
     const { run, copy } = found;
     if (!gate.linkCopy(run.sessionId, child, { writer: copy.writer })) return { ok: false };
     copy.session = child;
+    transition(run, copy, 'working');
     children.set(child, found);
     try { run.turn.onLinked && run.turn.onLinked(child); } catch (_) { /* browser work is then refused for this copy */ }
     return { ok: true };
@@ -186,6 +242,7 @@ function createBotCopies() {
     }
     const state = STATES.has(String(body.state || '').toLowerCase()) ? String(body.state).toLowerCase() : 'failed';
     const said = String(body.summary || '').trim().slice(0, SUMMARY_CHARS);
+    transition(run, copy, state);
     const text = state === 'succeeded' ? (said || 'This copy finished without a summary.')
       : `This copy did not finish its part${said ? `:\n\n${said}` : '.'}`;
     const summaryId = `sum_${crypto.randomBytes(6).toString('hex')}`;
@@ -217,6 +274,7 @@ function createBotCopies() {
   }
 
   return {
+    list,
     registerTurn,
     endTurn,
     // The ask-before-do gate serves these beside its own routes and hands in

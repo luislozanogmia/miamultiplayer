@@ -1823,6 +1823,7 @@ function authorizeTeamWorkspace(req, workspace) {
 
 app.use('/api', requireAuthForApiPrefix('/conversations'), createConversationRouter({
   service: nativeConversationService,
+  listCopies: (scope) => botCopies.list(scope),
   attachmentStore: nativeConversationAttachmentStore,
   resolvePrincipal: (req) => nativeConversationPrincipal(req.userEmail, workspaceIdFromRequest(req)),
   authorizeTeamWorkspace,
@@ -9974,6 +9975,9 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
           copiesSession = session;
           botCopies.registerTurn(session, {
             bot: { id: agent.id, name: agent.name },
+            companyId: dispatch.companyId,
+            conversationId: dispatch.conversationId,
+            dispatchId: dispatch.id,
             max: maxCopies,
             instructions: systemPrompt,
             lines: [...transcript, nativePromptLine(trigger) || message],

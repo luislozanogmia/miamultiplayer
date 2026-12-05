@@ -1,0 +1,19 @@
+.chat-msg-mark.agent{position:relative;overflow:visible}
+.native-copy-badge{position:absolute;right:-7px;bottom:-5px;z-index:3;min-width:18px;height:18px;padding:0 4px;border:2px solid var(--sand-bg-elevated,#fff);border-radius:999px;background:#64748b;color:white;font:600 10px/14px system-ui;cursor:pointer;box-shadow:0 1px 3px #0002}
+.native-copy-badge.is-working{background:#2563eb;box-shadow:0 0 0 3px #2563eb20}
+.native-copy-badge.is-stale{background:#92733b}
+.native-copy-badge:focus-visible{outline:2px solid #2563eb;outline-offset:3px}
+.native-copy-panel{position:fixed;z-index:10050;box-sizing:border-box;max-height:min(420px,calc(100vh - 24px));overflow:auto;background:var(--sand-bg-elevated,#fff);color:var(--sand-text-primary,#17202a);border:1px solid var(--sand-border-default,#dedee3);border-radius:14px;box-shadow:0 12px 40px #0002;font:13px/1.45 system-ui;padding:14px;text-align:left}
+.native-copy-panel header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.native-copy-panel header button{border:0;background:transparent;color:inherit;font:22px system-ui;cursor:pointer;min-width:28px;min-height:28px}
+.native-copy-panel ul{list-style:none;margin:10px 0;padding:0}
+.native-copy-panel li{display:flex;gap:10px;padding:10px 0;border-top:1px solid var(--sand-border-default,#eee)}
+.native-copy-panel li>div{min-width:0;display:flex;flex-direction:column;gap:4px}
+.native-copy-panel li strong{font-size:12px;font-weight:500;overflow-wrap:anywhere}
+.native-copy-index{flex:none;border-radius:50%;width:24px;height:24px;background:#2563eb10;color:#2563eb;text-align:center;line-height:24px;font-weight:600}
+.native-copy-state{font-size:11px;color:#64748b}
+.native-copy-state.is-working,.native-copy-state.is-starting{color:#2563eb}
+.native-copy-state.is-succeeded{color:#238453}
+.native-copy-state.is-failed,.native-copy-state.is-interrupted{color:#b44e38}
+.native-copy-panel footer,.native-copy-stale{font-size:11px;color:#777}
+@media(prefers-reduced-motion:no-preference){.native-copy-badge.is-working{animation:native-copy-glow 1.8s ease-in-out infinite}@keyframes native-copy-glow{50%{box-shadow:0 0 0 5px #2563eb10}}}
