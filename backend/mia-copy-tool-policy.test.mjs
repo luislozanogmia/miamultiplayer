@@ -37,3 +37,39 @@ print(json.dumps([m._on_pre_tool_call(tool_name=tool, args=args, session_id=sess
   assert.equal(decisions[9].action, 'block', 'unlinked copies fail closed');
   assert.equal(decisions[10], null, 'the parent bot is unchanged');
 });
+
+test('reader shell and code execution remain blocked with actionable handback; parent and writer are unchanged', async () => {
+  const script = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("copies", sys.argv[1] + "/__init__.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m._copy_sessions.update({"reader": {"writer": False, "linked": True},
+                         "writer": {"writer": True, "linked": True}})
+calls = [("terminal", {"command": "git diff --stat"}),
+         ("terminal", {"command": "node --test bot-copy-turns.test.mjs"}),
+         ("execute_code", {"code": "print(1)"})]
+allowed = ["read_file", "search_files", "web_search", "web_extract", "vision_analyze"]
+print(json.dumps({
+    "blocked": [m._on_pre_tool_call(tool_name=t, args=a, session_id="reader") for t, a in calls],
+    "reads": [m._on_pre_tool_call(tool_name=t, args={}, session_id="reader") for t in allowed],
+    "parent": [m._on_pre_tool_call(tool_name=t, args=a, session_id="parent") for t, a in calls],
+    "writer": [m._on_pre_tool_call(tool_name=t, args=a, session_id="writer") for t, a in calls],
+    "description": m.FORK_SCHEMA["description"]
+}))
+`;
+  const { stdout } = await promisify(execFile)('python3', ['-c', script, pluginDir]);
+  const result = JSON.parse(stdout);
+  for (const decision of result.blocked) {
+    assert.equal(decision.action, 'block');
+    assert.match(decision.message, /even for read-only commands/);
+    assert.match(decision.message, /read_file\/search_files/);
+    assert.match(decision.message, /parent must run them and finish the job/);
+    assert.match(decision.message, /Inherited execution instructions do not override/);
+    assert.match(decision.message, /Do not retry via another tool or request approval/);
+  }
+  assert.deepEqual(result.reads, Array(5).fill(null));
+  assert.deepEqual(result.parent, Array(3).fill(null), 'no new parent restriction');
+  assert.deepEqual(result.writer, Array(3).fill(null), 'writer still reaches existing approvals');
+  assert.match(result.description, /cannot use terminal, shell, Git, tests or execute_code/);
+  assert.match(result.description, /parent; run those commands and finish verification yourself/);
+});

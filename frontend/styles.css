@@ -1252,11 +1252,8 @@
   .chat-thinking-shimmer{display:inline-block;color:#aeb2b6;background:linear-gradient(90deg,#aeb2b6 0%,#aeb2b6 40%,#ffffff 50%,#aeb2b6 60%,#aeb2b6 100%);background-size:220% 100%;background-position:140% 0;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:chatThinkingSweep 1.8s ease-in-out infinite;}
   @keyframes chatThinkingSweep{0%{background-position:140% 0;}100%{background-position:-40% 0;}}
   .chat-md-table{width:100%;min-width:0;max-width:100%;margin:8px 0;overflow-x:auto;box-sizing:border-box;border:1px solid var(--sand-border-default);border-radius:8px;}
-  .chat-md-table table{border-collapse:collapse;width:100%;font-size:13px;}
-  /* Cells wrap between words, so a table fits its bubble and scrolls only when
-     one word (a long address) cannot fit. The min width keeps a column from
-     collapsing into a one-word-per-line stack. */
-  .chat-md-table th,.chat-md-table td{min-width:10ch;padding:6px 10px;text-align:left;vertical-align:top;border-bottom:1px solid var(--sand-border-default);white-space:normal;overflow-wrap:normal;word-break:normal;}
+  .chat-md-table table{border-collapse:collapse;width:100%;font-size:13px;table-layout:auto;}
+  .chat-md-table th,.chat-md-table td{padding:6px 10px;min-width:9ch;text-align:left;vertical-align:top;border-bottom:1px solid var(--sand-border-default);white-space:normal;overflow-wrap:anywhere;word-break:normal;}
   .chat-md-table tr:last-child td{border-bottom:none;}
   .chat-md-table thead th{font-family:var(--styled-sans);font-size:10.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--sand-text-secondary);background:var(--sand-fill-secondary);}
   .chat-md-hr{border:none;border-top:1px solid var(--sand-border-default);margin:10px 0;}
@@ -3986,6 +3983,8 @@ body.browser-collab-mode .ch-icon-btn.conversation-action-btn svg,body.automatio
 /* The left pane folds out of the chat layout too. */
 body:not(.browser-collab-mode).left-pane-closed .chat-layout{grid-template-columns:minmax(0,1fr)!important;}
 body:not(.browser-collab-mode).left-pane-closed .chat-layout > .chat-sidebar{display:none!important;}
+/* Hover uses these same open/closed layouts as the pane button, not a
+   second offset overlay; browser bounds therefore follow the native view. */
 html.mac-inset-titlebar body:not(.browser-collab-mode).left-pane-closed #chatTabsRow{padding-left:76px;}
 /* With no tab row the address bar is the top row, so it clears the window buttons. */
 html.mac-inset-titlebar body:not(.browser-collab-mode).left-pane-closed #chatTabsRow[hidden]+.local-browser-toolbar{padding-left:76px;}
@@ -4441,6 +4440,19 @@ body:has(.app-prompt-overlay.open, .drawer-overlay.open, .styled-scrim.open) .mi
 .chat-msg-row:hover>.chat-msg-body>.chat-msg-react-add,.chat-msg-row:hover>.chat-msg-body>.chat-msg-text>.chat-msg-react-add,.chat-msg-react-add:focus-visible{opacity:1;}
 .chat-msg-react-add:hover{color:var(--sand-text-primary);}
 @media (hover:none){.chat-msg-react-add{opacity:1;}}
+/* Mia in a web page: the desktop browser's tab in front, streamed (web-browser-view.js). */
+.web-browser-view{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:var(--sand-bg-elevated,#fff);outline:none;cursor:default;}
+.web-browser-view img{width:100%;height:100%;object-fit:contain;user-select:none;-webkit-user-drag:none;}
+.web-browser-view-note{position:absolute;inset:auto 0 45% 0;text-align:center;font:13px/18px var(--styled-sans,system-ui);color:var(--sand-text-secondary,#6b6b6b);}
+.web-browser-view-tabs{display:flex;align-items:center;gap:4px;flex:1 1 auto;min-width:0;overflow-x:auto;padding:0 6px;}
+.web-browser-view-tab{display:flex;align-items:center;max-width:220px;min-width:0;border-radius:8px 8px 0 0;padding:2px 4px 2px 10px;font:12px/18px var(--styled-sans,system-ui);}
+.web-browser-view-tab.active{background:var(--sand-bg-elevated,#fff);box-shadow:0 0 0 1px var(--sand-border-subtle,#e5e1da);}
+.web-browser-view-tab button{appearance:none;border:0;background:none;font:inherit;color:inherit;cursor:pointer;}
+.web-browser-view-tab button:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;text-align:left;}
+.web-browser-view-tab .close{padding:0 6px;opacity:.6;}
+.web-browser-view-add{appearance:none;border:0;background:none;font:16px/20px var(--styled-sans,system-ui);cursor:pointer;padding:0 8px;}
+.web-browser-view-mirror{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff;}
+.web-browser-view-shield{position:absolute;inset:0;}
 /* Copy button: last item in a message's header, pushed to the far end
    (the left end on your own messages, whose header runs right to left). A
    grouped follow-up has no header, so the button floats at the top beside

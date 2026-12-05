@@ -65,6 +65,7 @@ test('narrow chat pane: tables wrap inside the bubble and the avatar column stay
 
   const cells = declarations(source, '.chat-md-table th,.chat-md-table td');
   assert.doesNotMatch(cells, /white-space:nowrap/, 'cells wrap');
+  assert.match(cells, /overflow-wrap:anywhere;/, 'long words and URLs break');
   assert.match(cells, /min-width:\d+ch;/, 'columns keep a floor so many columns scroll instead of crushing');
   const wrapper = declarations(source, '.chat-md-table');
   assert.match(wrapper, /max-width:100%;/);

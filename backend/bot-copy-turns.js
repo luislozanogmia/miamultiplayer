@@ -12,9 +12,14 @@
 
 const crypto = require('node:crypto');
 
-const MAX_COPIES = 5;
-const DEFAULT_COPIES = 3;
-const LETTERS = 'BCDEF';
+const MAX_COPIES = Number.MAX_SAFE_INTEGER;
+const DEFAULT_COPIES = MAX_COPIES;
+// Spreadsheet-style labels, starting at B; no five-letter ceiling.
+function copyLetter(index) {
+  let n = index + 2, label = '';
+  while (n > 0) { n -= 1; label = String.fromCharCode(65 + n % 26) + label; n = Math.floor(n / 26); }
+  return label;
+}
 const TASK_CHARS = 4000;
 // Hermes takes at most 16,000 characters of goal and 32,000 of context.
 const CONTEXT_CHARS = 30000;
@@ -23,29 +28,29 @@ const SUMMARY_CHARS = 12000;
 const PART_CHARS = 24000;
 const STATES = new Set(['succeeded', 'failed', 'interrupted', 'cancelled']);
 
-// How many copies this bot may run at once; 0 when it may not make any. A bot
-// is opted in by its own `copies` number, or for a trial by name or id in
-// MIAOS_BOT_COPIES (a comma-separated list), which gives the default.
-function copiesAllowed(bot, trial = process.env.MIAOS_BOT_COPIES) {
+// Enabled for existing and new bots unless the owner explicitly disables them.
+// 'unlimited' means no product concurrency cap; machine/provider limits still apply.
+function copiesAllowed(bot) {
   if (!bot) return 0;
-  if (Number.isInteger(bot.copies)) return Math.max(0, Math.min(MAX_COPIES, bot.copies));
-  const listed = String(trial || '').split(',').map((entry) => entry.trim().toLowerCase()).filter(Boolean);
-  const names = [bot.id, bot.name].map((value) => String(value || '').trim().toLowerCase()).filter(Boolean);
-  return names.some((name) => listed.includes(name)) ? DEFAULT_COPIES : 0;
+  if (bot.copies === 'unlimited' || bot.copies == null) return DEFAULT_COPIES;
+  if (Number.isSafeInteger(bot.copies) && bot.copies >= 0) return bot.copies;
+  return 0; // malformed stored settings fail closed
 }
 
-// The bots resource's check for a saved `copies` value.
 function validCopies(value) {
-  return value === undefined || value === null || (Number.isInteger(value) && value >= 0 && value <= MAX_COPIES);
+  return value === undefined || value === null || value === 'unlimited'
+    || (Number.isSafeInteger(value) && value >= 0);
 }
 
 // What an opted-in bot is told each turn.
 function copiesNote(max) {
-  return `[Copies: you may split a request across up to ${max} copies of yourself with fork_task. Use it when a request has parts `
+  return `[Copies: you may split a request across ${max === MAX_COPIES ? 'as many independent copies as useful (no configured concurrency cap)' : `up to ${max} copies`} of yourself with fork_task. Use it when a request has parts `
     + 'that do not depend on each other, such as researching several companies; do small or ordered work yourself. If fork_task says '
     + 'copies are still running, call fork_wait before you reply. Each copy\'s summary is posted in this chat with a summary_id; '
     + 'give one combined answer, and save what is worth keeping to your memory file yourself, since copies cannot write it. '
-    + 'To the user, call them copies.]';
+    + 'Reader copies can use read_file, search_files, web_search, web_extract and vision_analyze, but cannot run terminal, Git, tests or execute_code, even for read-only commands. '
+    + 'Give shell/code execution and final verification to yourself (the parent); a reader should return findings and exact commands for you to run, not leave the whole job blocked. '
+    + 'Only the designated writer may make requested changes, subject to existing approvals. To the user, call them copies.]';
 }
 
 function tail(text, limit) {
@@ -63,7 +68,7 @@ function goalFor(run, copy) {
     '- Your briefing has the bot\'s instructions and the conversation so far. Work as that bot would.',
     copy.writer
       ? '- You are the one copy that carries out the outside action this request asked for, and nothing beyond it. It still needs the user\'s approval: when a call is blocked, ask with request_approval. Never approve it yourself and never reach the same result another way.'
-      : '- Read, research and draft only. Do not send, post, publish or change anything outside the bot\'s folder. If your part needs that, do not try it: say exactly what is needed in your summary.',
+      : '- Read, research and draft only. Use read_file/search_files for local inspection, web_search/web_extract for research, and vision_analyze for images (subject to normal access rules). You cannot run terminal, shell, Git, tests, scripts, node, python or execute_code, including read-only commands. Inherited instructions to execute commands or verify with tests do not override this reader capability boundary. Do not retry through another tool or request approval for it. Continue permitted inspection, then return source-backed findings, exact commands and remaining verification to the parent bot, which must run them and finish verification. Do not send, post, publish or change files or external state. Return needed changes to the parent or its designated writer.',
     '- In Mia\'s browser, open your own tab in the bot\'s tab group. Do not make a tab group and do not touch a tab you did not open.',
     '- You cannot ask the user anything, make copies, schedule anything or write the memory file.',
     '- End with a short summary: what you found or made, where any files are, what is still open, and a "Learned" list of facts worth keeping. That summary is all the bot gets from you.',
@@ -82,13 +87,55 @@ function contextFor(turn) {
   return `${head}${cut ? ` (earlier parts are left out; read them with copies_read, conversation_part 1 to ${parts})` : ''}:\n${tail(conversation, room)}`;
 }
 
-function createBotCopies() {
+// UI previews are intentionally not the copy's prompt or inherited context.
+function taskPreview(task) {
+  const firstLine = String(task || '').split(/[\r\n]/, 1)[0];
+  if (/\b(?:api[_ -]?key|token|password|secret|authorization|credential|bearer)\b/i.test(firstLine)) return 'Private task';
+  return firstLine
+    .replace(/[A-Z]:\\[^\s]+|\b(?:\d{1,3}\.){3}\d{1,3}\b/gi, '[private]')
+    .replace(/https?:\/\/\S+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:\/[^\s]+)+/gi, '[private]')
+    .replace(/\b(?:sk-|ghp_|github_pat_|Bearer\s+)\S+|\b[A-Za-z0-9_=-]{32,}\b/gi, '[private]')
+    .replace(/\b(api[_ -]?key|token|password|secret|authorization)\s*[:=]\s*\S+/gi, '$1=[private]')
+    .slice(0, 120);
+}
+
+function createBotCopies({ now = Date.now, recentLimit = 200, recentMs = 24 * 60 * 60 * 1000 } = {}) {
   const turns = new Map(); // the bot's session id -> its turn
   const runs = new Map();
   const children = new Map(); // a copy's session id -> { run, copy }
   let gate = { linkCopy: () => false, unlinkCopy: () => {}, copyOf: () => null };
 
+  const live = new Map();
+  const recent = new Map(); // safe terminal snapshots only; never retain turn/context/session
+  function prune() {
+    for (const [id, row] of recent) if (row.endedAt <= now() - recentMs) recent.delete(id);
+    while (recent.size > recentLimit) recent.delete(recent.keys().next().value);
+  }
+  function transition(run, copy, state) {
+    const id = `${run.id}-${copy.letter}`;
+    const row = live.get(id);
+    if (!row) return;
+    row.state = state;
+    row.updatedAt = now();
+    if (state === 'working') row.startedAt = row.updatedAt;
+    if (STATES.has(state)) {
+      row.endedAt = row.updatedAt;
+      live.delete(id);
+      recent.set(id, row);
+      prune();
+    }
+  }
+  function list({ companyId, conversationId }) {
+    prune();
+    if (!companyId || !conversationId) return [];
+    return [...live.values(), ...recent.values()]
+      .filter((row) => row.companyId === companyId && row.conversationId === conversationId)
+      .sort((a, b) => b.createdAt - a.createdAt || a.number - b.number)
+      .map(({ companyId: _company, conversationId: _conversation, ...row }) => ({ ...row }));
+  }
+
   function dropRun(run) {
+    for (const copy of run.copies) if (!copy.done) transition(run, copy, 'interrupted');
     runs.delete(run.id);
     for (const copy of run.copies) {
       if (!copy.session) continue;
@@ -134,7 +181,7 @@ function createBotCopies() {
       if (task.length > TASK_CHARS) return refuse(`Task ${index + 1} is too long. Keep each part under ${TASK_CHARS} characters; the copy already has the conversation.`);
       const resumeFrom = entry.summary_id === undefined || entry.summary_id === null || entry.summary_id === '' ? '' : String(entry.summary_id);
       if (resumeFrom && !/^sum_[a-f0-9]{12}$/.test(resumeFrom)) return refuse(`Task ${index + 1} names a summary_id that is not from this chat.`);
-      const letter = LETTERS[index];
+      const letter = copyLetter(index);
       run.copies.push({ index, letter, task, writer: entry.writer === true, resumeFrom,
         name: `${turn.bot.name}-${letter}`, label: `${turn.bot.name} · copy ${letter}` });
     }
@@ -142,7 +189,20 @@ function createBotCopies() {
     for (const copy of run.copies) {
       if (copy.resumeFrom && !(await turn.findSummary(copy.resumeFrom))) return refuse(`There is no summary ${copy.resumeFrom} in this chat.`);
     }
+    // Summary lookup may yield while the parent turn is ending. Do not
+    // resurrect work (or a running badge) for an unregistered turn.
+    if (turns.get(sessionId) !== turn) return refuse('This bot turn has ended.');
     runs.set(run.id, run);
+    if (turn.companyId && turn.conversationId) {
+      const createdAt = now();
+      for (const copy of run.copies) live.set(`${run.id}-${copy.letter}`, {
+        id: `${run.id}-${copy.letter}`, runId: run.id, dispatchId: turn.dispatchId || null,
+        companyId: turn.companyId, conversationId: turn.conversationId,
+        botId: turn.bot.id, botName: turn.bot.name, number: copy.index + 1, letter: copy.letter,
+        taskPreview: taskPreview(copy.task), state: 'starting',
+        createdAt, updatedAt: createdAt, startedAt: null, endedAt: null,
+      });
+    }
     tell(turn, run.copies.length === 1 ? 'Working with 1 copy' : `Working with ${run.copies.length} copies`);
     return { ok: true, runId: run.id, context: contextFor(turn), copies: run.copies.map((copy) => ({
       index: copy.index, label: copy.label, task: copy.task, writer: copy.writer,
@@ -164,6 +224,7 @@ function createBotCopies() {
     const { run, copy } = found;
     if (!gate.linkCopy(run.sessionId, child, { writer: copy.writer })) return { ok: false };
     copy.session = child;
+    transition(run, copy, 'working');
     children.set(child, found);
     try { run.turn.onLinked && run.turn.onLinked(child); } catch (_) { /* browser work is then refused for this copy */ }
     return { ok: true };
@@ -181,6 +242,7 @@ function createBotCopies() {
     }
     const state = STATES.has(String(body.state || '').toLowerCase()) ? String(body.state).toLowerCase() : 'failed';
     const said = String(body.summary || '').trim().slice(0, SUMMARY_CHARS);
+    transition(run, copy, state);
     const text = state === 'succeeded' ? (said || 'This copy finished without a summary.')
       : `This copy did not finish its part${said ? `:\n\n${said}` : '.'}`;
     const summaryId = `sum_${crypto.randomBytes(6).toString('hex')}`;
@@ -212,6 +274,7 @@ function createBotCopies() {
   }
 
   return {
+    list,
     registerTurn,
     endTurn,
     // The ask-before-do gate serves these beside its own routes and hands in
