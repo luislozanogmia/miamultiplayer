@@ -8416,6 +8416,9 @@ app.get('/api/browser/actor', requireAuth, (req, res) => {
     return res.status(200).json({ actor: browserActorForScheduledRun(sessionId, String(req.userEmail || '').trim().toLowerCase()) });
   }
   if (!target || !target.browserActiveUntil || target.browserActiveUntil <= Date.now()) return res.status(200).json({ actor: null });
+  // Outside her own chat, Mia uses this person's browser only for a turn they wrote.
+  if (!target.botId && !target.ownsConversation
+    && target.miaUserTurnOwner !== String(req.userEmail || '').trim().toLowerCase()) return res.status(200).json({ actor: null });
   let conversation;
   try {
     conversation = nativeConversationService.getConversation({
@@ -9776,11 +9779,15 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         gatewayStoredSessionAtStart = String(session.storedSessionId || '');
         activeGatewayRecord = { dispatchId: dispatch.id, sessionId: session.sessionId, capabilityRevision: connectionInventory.revision, agentName: agent.name };
         nativeActiveGatewaySessions.set(gatewayKey, activeGatewayRecord);
-        if (ownsGatewayConversation) {
+        // Mia has the app and her browser in any chat when the person wrote
+        // the message; the checks that read this target hold her to that person.
+        const personTurn = trigger.senderType === 'user' && Boolean(String(trigger.senderId || '').trim());
+        if (ownsGatewayConversation || personTurn) {
           const browserTarget = {
             companyId: conversation.companyId,
             conversationId: conversation.id,
-            miaUserTurnOwner: trigger.senderType === 'user' ? senderLabel : null,
+            ownsConversation: ownsGatewayConversation,
+            miaUserTurnOwner: personTurn ? senderLabel : null,
             // The model this turn runs on (the chat's picker), the one a bot
             // Mia makes in this chat gets.
             chatModel: inferenceOptions.provider && inferenceOptions.model
@@ -9788,7 +9795,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
           };
           activateBrowserRun(browserTarget, 'dispatch');
           nativeGatewaySessionConversations.set(String(session.sessionId), browserTarget);
-          persistNativeHermesGatewaySession(conversation, trigger.id, session.storedSessionId, gatewaySessionKey);
+          if (ownsGatewayConversation) persistNativeHermesGatewaySession(conversation, trigger.id, session.storedSessionId, gatewaySessionKey);
         }
       },
       signal,
@@ -11228,7 +11235,9 @@ const miaAppAnswers = miaAppRoutes.registerMiaAppRoutes(miaAppRouter, {
     if (!target || !target.browserActiveUntil || target.browserActiveUntil <= Date.now()) return null;
     try {
       const conversation = nativeConversationService.getConversation({ companyId: target.companyId, conversationId: target.conversationId, principal: { principalId: owner, principalType: 'user' } });
-      if (target.botId || conversation.type !== 'agent' || String(conversation.createdBy).toLowerCase() !== owner) return null;
+      // Her own chat, or any chat this person can read where they wrote the turn.
+      const ownChat = conversation.type === 'agent' && String(conversation.createdBy).toLowerCase() === owner;
+      if (target.botId || !(ownChat || target.miaUserTurnOwner === owner)) return null;
       return { ...target, workspace: target.companyId === nativeCompanyId('solo', owner) ? 'solo' : DEFAULT_WORKSPACE_ID,
         teamWorkspace: conversation.metadata?.teamWorkspace,
         miaUserTurn: target.browserDispatchActive === true && target.miaUserTurnOwner === owner };
@@ -11249,9 +11258,13 @@ const miaAppAnswers = miaAppRoutes.registerMiaAppRoutes(miaAppRouter, {
     const event = nativeConversationRepository.getEvent({ companyId, id: eventId, includeDeleted: false });
     const proposal = event && event.metadata && event.metadata.miaAppProposal;
     const conversation = event && nativeConversationRepository.getConversation({ companyId, id: event.conversationId });
-    if (!proposal || !conversation || conversation.type !== 'agent'
-      || String(conversation.createdBy || '').toLowerCase() !== owner
-      || String(proposal.requestedBy || '').toLowerCase() !== owner) return null;
+    if (!proposal || !conversation || String(proposal.requestedBy || '').toLowerCase() !== owner) return null;
+    // Her own chat, or another chat the person who asked can still read.
+    if (conversation.type !== 'agent' || String(conversation.createdBy || '').toLowerCase() !== owner) {
+      try {
+        nativeConversationService.getConversation({ companyId, conversationId: conversation.id, principal: { principalId: owner, principalType: 'user' } });
+      } catch (_) { return null; }
+    }
     return { event, proposal, companyId, workspace, conversationId: event.conversationId };
   },
   updateCard({ event, companyId }, proposal) {
