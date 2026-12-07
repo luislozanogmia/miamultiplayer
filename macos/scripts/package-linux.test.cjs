@@ -13,6 +13,7 @@ const {
   linuxPackageControl,
   linuxPostInstallScript,
   linuxDesktopEntry,
+  normalizeLinuxPackageModes,
 } = require("./package-linux.cjs");
 const { assertNoRuntimeState } = require("./package-mac.cjs");
 
@@ -57,6 +58,24 @@ test("Linux Google runtime fails closed for absent, wrong, and symlinked inputs"
   fs.symlinkSync("binary", path.join(root, "gws"));
   assert.throws(() => stageLinuxGoogleWorkspaceRuntime(output, root), /regular gws and LICENSE/);
   assert.equal(fs.existsSync(output), false);
+}));
+
+test("Linux package folders staged through private temp folders install readable for every user", () => fixture(root => {
+  const app = path.join(root, "opt", "miaos", "app");
+  fs.mkdirSync(path.join(app, "resources"), { recursive: true, mode: 0o700 });
+  fs.chmodSync(app, 0o700);
+  fs.writeFileSync(path.join(app, "Mia"), "binary", { mode: 0o700 });
+  fs.writeFileSync(path.join(app, "resources", "app.asar"), "archive", { mode: 0o600 });
+  fs.writeFileSync(path.join(app, "chrome-sandbox"), "sandbox", { mode: 0o4755 });
+  fs.symlinkSync("Mia", path.join(app, "mia-link"));
+  normalizeLinuxPackageModes(root);
+  const mode = (target) => fs.statSync(path.join(app, target)).mode & 0o7777;
+  assert.equal(fs.statSync(app).mode & 0o777, 0o755);
+  assert.equal(mode("resources"), 0o755);
+  assert.equal(mode("Mia"), 0o755);
+  assert.equal(mode("resources/app.asar"), 0o644);
+  assert.equal(mode("chrome-sandbox"), 0o755, "postinst, not the archive, sets the setuid bit as root");
+  assert.ok(fs.lstatSync(path.join(app, "mia-link")).isSymbolicLink());
 }));
 
 test("Linux Desktop registration is readable after root-owned installation, absent for unconfigured forks", () => fixture(root => {
