@@ -159,6 +159,7 @@ const { stripTaskOpeningNotice, humanTaskStatus, shouldPostTaskStatus } = requir
 const { createProviderWaitTracker } = require('./provider-wait-status');
 const { MAX_INSTRUCTIONS: MAX_BOT_INSTRUCTIONS, buildAgentSetupPrompt, normalizeAgentDraft } = require('./agent-setup');
 const botGenericCopy = require('./bot-generic-copy');
+const { parseSlashCommandText } = require('./slash-command-text');
 const miaBotSetupActions = require('./mia-bot-setup-actions');
 const { INSTANCE_NAME, INSTANCE_TEAM_DESCRIPTION, INSTANCE_DOMAINS, INSTANCE_PASSWORD } = require('./instance');
 const cronSync = require('./cron-sync');
@@ -2522,7 +2523,10 @@ app.post('/api/dev/clean-slate', requireLocalDevelopment, requireAuth, async (re
   // go so the reset can delete them too.
   const storedGatewaySessionIds = nativeConversationRepository
     .listConversations({ companyId, includeDeleted: true, limit: 1000 })
-    .map((conversation) => conversation.metadata && conversation.metadata.hermesGatewaySessionId)
+    .flatMap((conversation) => [
+      conversation.metadata && conversation.metadata.hermesGatewaySessionId,
+      ...Object.values((conversation.metadata && conversation.metadata.agentSessions) || {}).map((entry) => entry && entry.sessionId),
+    ])
     .filter(Boolean);
   const legacySoloRooms = ['department_rooms', 'dm_rooms'].flatMap((table) =>
     db.loadAll(conn, table)
@@ -8072,18 +8076,26 @@ function nativeHermesGatewaySeedMessages(systemPrompt, events, triggerId) {
   return messages;
 }
 
-// Hermes slash commands that work in Mia's own chat. The composer marks them
-// (metadata.slashCommand) so a message that merely starts with "/" stays text.
-// /clear is a composer action (it starts a new conversation) and never
-// reaches the backend.
-const NATIVE_SLASH_COMMANDS = new Set(['goal', 'loop', 'compact', 'compress']);
-
+// Hermes slash commands, in an agent's own chat or tagged anywhere ("@bot1
+// /goal …"). The composer marks them (metadata.slashCommand) so a message that
+// merely starts with "/" stays text. /clear is a composer action (it starts a
+// new conversation) and never reaches the backend.
 function nativeSlashCommand(trigger) {
   const metadata = trigger && trigger.metadata && typeof trigger.metadata === 'object' ? trigger.metadata : {};
   if (metadata.slashCommand !== true) return null;
-  const match = /^\/([a-z]+)(?:\s+([\s\S]*))?$/i.exec(String(nativeEventText(trigger) || '').trim());
-  if (!match || !NATIVE_SLASH_COMMANDS.has(match[1].toLowerCase())) return null;
-  return { name: match[1].toLowerCase(), arg: String(match[2] || '').trim() };
+  const parsed = parseSlashCommandText(nativeEventText(trigger));
+  return parsed ? { name: parsed.name, arg: parsed.arg } : null;
+}
+
+// Outside an agent's own chat, each agent keeps one session per person who
+// tags it there, so that person's /goal, /loop and /compact act on it.
+function sharedSessionSlot(agentKey, person) {
+  return `${agentKey}|${String(person || '').trim().toLowerCase()}`;
+}
+function sharedSession(conversation, slot) {
+  const sessions = conversation && conversation.metadata && conversation.metadata.agentSessions;
+  const entry = slot && sessions && typeof sessions === 'object' ? sessions[slot] : null;
+  return entry && typeof entry === 'object' ? entry : {};
 }
 
 // A bot keeps one Hermes session in its own chat (the one its sender
@@ -8568,7 +8580,7 @@ async function handleNativeHermesSessionEvent(sessionId, kind, data) {
   }
 }
 
-function persistNativeHermesGatewaySession(conversation, eventId, storedSessionId, profile) {
+function persistNativeHermesGatewaySession(conversation, eventId, storedSessionId, profile, slot = null) {
   if (!conversation || !eventId || !storedSessionId) return conversation;
   return nativeConversationRepository.persistGatewaySessionIfEventLive({
     companyId: conversation.companyId,
@@ -8576,6 +8588,7 @@ function persistNativeHermesGatewaySession(conversation, eventId, storedSessionI
     eventId,
     sessionId: storedSessionId,
     profile,
+    ...(slot ? { slot } : {}),
     updatedAt: new Date().toISOString(),
   });
 }
@@ -9435,10 +9448,11 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
   const replyPrincipalType = isGatewayAgent ? 'agent' : 'bot';
   const replyEventType = isGatewayAgent ? 'agent_message' : 'bot_message';
   const slashCommand = nativeSlashCommand(trigger);
-  // Outside its own chat a bot starts a fresh session every turn, so a goal or
-  // a compaction there would be forgotten by the next message.
   const privateBotChat = !isGatewayAgent && ownsPrivateBotConversation(conversation, agent, trigger);
-  if (slashCommand && !isGatewayAgent && !privateBotChat) {
+  // Anywhere else a bot keeps one session per person who tags it.
+  const botSlot = !isGatewayAgent && !privateBotChat && String(trigger.senderId || '').trim()
+    ? sharedSessionSlot(agent.id, trigger.senderId) : null;
+  if (slashCommand && !isGatewayAgent && !privateBotChat && !botSlot) {
     return createNativeDispatchReplyEvent(dispatch, trigger, {
       type: replyEventType,
       content: { text: `/${slashCommand.name} works in your own chat with ${agent.name}.` },
@@ -9725,17 +9739,22 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     const systemPrompt = buildHermesGatewaySystemPrompt(agent, senderLabel, globalInstructions.agent);
     const ownsGatewayConversation = conversation.type === 'agent'
       && String(conversation.createdBy || '').toLowerCase() === senderLabel;
-    const resumedGatewaySessionId = ownsGatewayConversation && conversation.metadata
-      && (conversation.metadata.hermesGatewayProfile
-        ? conversation.metadata.hermesGatewayProfile === gatewaySessionKey
-        : gatewayProfile === MIAOS_AGENT_HERMES_PROFILE)
-      ? conversation.metadata.hermesGatewaySessionId
-      : null;
     // Mia has the app, her browser and the bot setup card in any chat when
     // the person wrote the message; the checks that read the browser target
     // below hold her to that person.
     const personTurn = trigger.senderType === 'user' && Boolean(String(trigger.senderId || '').trim());
     const miaActsForPerson = (ownsGatewayConversation || personTurn) && !slashCommand;
+    // Her own chat keeps one session; any other chat keeps one per person
+    // who tags her there.
+    const miaSlot = !ownsGatewayConversation && personTurn ? sharedSessionSlot('gateway', senderLabel) : null;
+    const keepsGatewaySession = ownsGatewayConversation || Boolean(miaSlot);
+    const miaShared = sharedSession(conversation, miaSlot);
+    const resumedGatewaySessionId = ownsGatewayConversation && conversation.metadata
+      && (conversation.metadata.hermesGatewayProfile
+        ? conversation.metadata.hermesGatewayProfile === gatewaySessionKey
+        : gatewayProfile === MIAOS_AGENT_HERMES_PROFILE)
+      ? conversation.metadata.hermesGatewaySessionId
+      : miaSlot && miaShared.profile === gatewaySessionKey ? miaShared.sessionId || null : null;
     const contractHash = hermesGatewayContractHash(globalInstructions.agent);
     const repeatContract = hermesGatewayContractNeeded(resumedGatewaySessionId, contractHash);
     let gatewayStoredSessionAtStart = '';
@@ -9764,7 +9783,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     const gatewayKey = nativeDispatchChainKey(dispatch);
     ownsMiaChat = ownsGatewayConversation && !slashCommand;
     miaSetsUpBots = miaActsForPerson;
-    if (slashCommand && !ownsGatewayConversation) {
+    if (slashCommand && !keepsGatewaySession) {
       return createNativeDispatchReplyEvent(dispatch, trigger, {
         type: replyEventType,
         content: { text: `/${slashCommand.name} works in your own chat with Mia.` },
@@ -9780,8 +9799,8 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       storedSessionId: resumedGatewaySessionId,
       seedMessages: nativeHermesGatewaySeedMessages(systemPrompt, historyEvents, trigger.id),
       title: conversation.name || 'Mia conversation',
-      // Her own chat keeps one session, so it is worth compacting while quiet.
-      options: ownsGatewayConversation ? { ...inferenceOptions, compactWhenIdle: true } : inferenceOptions,
+      // A kept session is worth compacting while quiet.
+      options: keepsGatewaySession ? { ...inferenceOptions, compactWhenIdle: true } : inferenceOptions,
       onEvent: postHermesProgress,
       onSession: (session) => {
         throwIfNativeDispatchUserInactive(dispatch, trigger);
@@ -9802,7 +9821,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
           };
           activateBrowserRun(browserTarget, 'dispatch');
           nativeGatewaySessionConversations.set(String(session.sessionId), browserTarget);
-          if (ownsGatewayConversation) persistNativeHermesGatewaySession(conversation, trigger.id, session.storedSessionId, gatewaySessionKey);
+          if (keepsGatewaySession) persistNativeHermesGatewaySession(conversation, trigger.id, session.storedSessionId, gatewaySessionKey, miaSlot);
         }
       },
       signal,
@@ -9847,28 +9866,32 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     throwIfNativeDispatchUserInactive(dispatch, trigger);
     await hermesProgressSequence;
     throwIfNativeDispatchUserInactive(dispatch, trigger);
-    if (ownsGatewayConversation) {
+    if (keepsGatewaySession) {
       const sessionOwner = persistNativeHermesGatewaySession(
         conversation,
         trigger.id,
         gatewayResult.storedSessionId,
-        gatewaySessionKey
+        gatewaySessionKey,
+        miaSlot
       );
       if (gatewayResult.storedSessionId && !sessionOwner) return;
     }
     inferenceResult = gatewayResult;
     rawReply = gatewayResult.text;
-  } else if (privateBotChat) {
-    // The bot's own chat keeps one session. Its durable instructions seed the
-    // session once; what changes per turn (platform state, Google write
-    // instructions) travels with each message instead.
+  } else if (privateBotChat || botSlot) {
+    // The bot's own chat keeps one session, and any other chat one per person
+    // who tags it. Its durable instructions seed the session once; what
+    // changes per turn (platform state, Google write instructions) travels
+    // with each message instead.
+    const botShared = sharedSession(conversation, botSlot);
     const systemPrompt = buildHermesTaskPrompt(botPromptAgent, [], '', senderLabel, '', [], false, globalInstructions.bot);
     // The skills list stays out of the key: a skill added later is announced
     // in the next message instead of starting the session over. The key
     // carries the skills this session already knows.
     const skillFreePrompt = buildHermesTaskPrompt({ ...botPromptAgent, bundledSkills: [] }, [], '', senderLabel, '', [], false, globalInstructions.bot);
     const sessionBase = nativeBotSessionKey(googleBotProfile, skillFreePrompt + '\nConnection capabilities: ' + connectionInventory.revision);
-    const [storedBase, storedSkills = ''] = String(conversation.metadata && conversation.metadata.hermesGatewayProfile || '').split('@');
+    const storedProfile = privateBotChat ? conversation.metadata && conversation.metadata.hermesGatewayProfile : botShared.profile;
+    const [storedBase, storedSkills = ''] = String(storedProfile || '').split('@');
     const sameSession = storedBase === sessionBase;
     const knownSkills = storedSkills.split(',').filter(Boolean);
     const currentSkills = (Array.isArray(botPromptAgent.skills) ? botPromptAgent.skills : []).map(String);
@@ -9881,12 +9904,13 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         googleWorkspaceActions.googleWorkspaceWriteKinds(message, safeGoogleRefs)
       )
       : '';
-    const maxCopies = copiesAllowed(agent);
+    // Copies, automation edits and instruction edits stay in the bot's own chat.
+    const maxCopies = privateBotChat ? copiesAllowed(agent) : 0;
     const turnMessage = [
       platformContext ? `Current Mia platform state for this turn (authoritative):\n${String(platformContext).trim()}` : '',
       googleActionInstruction,
-      slashCommand ? '' : botAutomationActions.automationActionInstruction(agent, { timezone: localTimezoneName(), askBeforeDo: currentInstructionSettings(ownerOf(agent)).askBeforeDo !== false }),
-      slashCommand ? '' : botInstructionActions.instructionActionInstruction(),
+      slashCommand || !privateBotChat ? '' : botAutomationActions.automationActionInstruction(agent, { timezone: localTimezoneName(), askBeforeDo: currentInstructionSettings(ownerOf(agent)).askBeforeDo !== false }),
+      slashCommand || !privateBotChat ? '' : botInstructionActions.instructionActionInstruction(),
       // Asking Mia for a new app is for the owner's own chat with the bot.
       slashCommand || EFFECTIVE_RELEASE_PROFILE.agentSearchOnly ? '' : botMcpRequests.mcpAppsInstruction({
         apps: botMcpApps.apps, available: botMcpApps.available, canRequest: privateBotChat && botMcpApps.available }),
@@ -9905,9 +9929,8 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     let activeBotRecord = null;
     let copiesSession = null;
     const botRunArgs = {
-      storedSessionId: sameSession
-        ? conversation.metadata.hermesGatewaySessionId
-        : null,
+      storedSessionId: !sameSession ? null
+        : privateBotChat ? conversation.metadata.hermesGatewaySessionId : botShared.sessionId || null,
       seedMessages: nativeHermesGatewaySeedMessages(systemPrompt, historyEvents, trigger.id),
       title: conversation.name || agent.name || 'Bot conversation',
       options: { ...inferenceOptions, compactWhenIdle: true },
@@ -9963,7 +9986,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
             },
           });
         }
-        persistNativeHermesGatewaySession(conversation, trigger.id, session.storedSessionId, sessionKey);
+        persistNativeHermesGatewaySession(conversation, trigger.id, session.storedSessionId, sessionKey, botSlot);
       },
       signal,
     };

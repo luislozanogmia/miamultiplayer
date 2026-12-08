@@ -279,3 +279,44 @@ test('a removed working row gives up its key so a turn run again can post one', 
     fixture.db.close();
   }
 });
+
+const command = (id, text) => ({ ...event(id, text), metadata: { slashCommand: true } });
+
+test('a slash command goes to each agent tagged before it, and Mia only when tagged', () => {
+  const deliveries = (text) => buildConversationDispatchPlan({
+    event: command('evt-cmd', text), conversation: conversation('group'), participants: [mia, worker, otherWorker],
+  }).deliveries.map((delivery) => delivery.botId || delivery.kind);
+  assert.deepEqual(deliveries('@Sourcing /goal draft the brief'), ['agent-1']);
+  assert.deepEqual(deliveries('@Sourcing @Analysis /goal draft the brief'), ['agent-1', 'agent-2']);
+  assert.deepEqual(deliveries('@Mia @Sourcing /goal draft the brief'), ['gateway', 'agent-1']);
+  assert.deepEqual(deliveries('@Mia /compact'), ['gateway']);
+  // Untagged, or tags only inside the command's text: just a message in the chat.
+  assert.deepEqual(deliveries('/goal draft the brief'), []);
+  assert.deepEqual(deliveries('/goal ask @Sourcing for the numbers'), []);
+});
+
+test('the same text without the command mark still routes as a message', () => {
+  const plan = buildConversationDispatchPlan({
+    event: event('evt-text', '@Sourcing @Analysis /goal draft'), conversation: conversation('group'), participants: [mia, worker, otherWorker],
+  });
+  assert.equal(plan.decision.includeGateway, true);
+});
+
+test('each agent keeps its own session per person in a shared chat, cleared on restart', () => {
+  const { repository, conversation: record, event: trigger } = durableFixture();
+  const save = (slot, sessionId) => repository.persistGatewaySessionIfEventLive({
+    companyId: 'company-a', conversationId: record.id, eventId: trigger.id, sessionId, profile: 'p', slot,
+  });
+  save('agent-1|owner', 's1');
+  save('agent-2|owner', 's2');
+  const saved = save('gateway|owner', 's3');
+  assert.deepEqual(saved.metadata.agentSessions, {
+    'agent-1|owner': { sessionId: 's1', profile: 'p' },
+    'agent-2|owner': { sessionId: 's2', profile: 'p' },
+    'gateway|owner': { sessionId: 's3', profile: 'p' },
+  });
+  assert.equal(saved.metadata.hermesGatewaySessionId, undefined, 'the chat\'s own slot is untouched');
+  repository.restartConversation({ companyId: 'company-a', id: record.id });
+  const restarted = repository.getConversation({ companyId: 'company-a', id: record.id });
+  assert.equal(restarted.metadata.agentSessions, undefined);
+});

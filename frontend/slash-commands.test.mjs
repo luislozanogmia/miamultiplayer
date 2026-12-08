@@ -26,7 +26,7 @@ const conversations = [
 ];
 
 // The real composer command functions with stubbed surroundings.
-function harness({ roomId = 'mia', kind = 'agent', messages = [] } = {}) {
+function harness({ roomId = 'mia', kind = 'agent', messages = [], hub = false } = {}) {
   const sent = [];
   const toasts = [];
   let freshRequests = 0;
@@ -34,7 +34,7 @@ function harness({ roomId = 'mia', kind = 'agent', messages = [] } = {}) {
   const loopChip = { hidden: true, innerHTML: '' };
   const context = vm.createContext({
     hubWorkspace: () => false,
-    inHubRoom: () => false,
+    inHubRoom: () => hub,
     teamBotRoom: () => false,
     Object,
     Promise,
@@ -56,7 +56,7 @@ function harness({ roomId = 'mia', kind = 'agent', messages = [] } = {}) {
   });
   vm.runInContext(constant('COMPOSER_SLASH_COMMANDS') + constant('HERMES_SLASH_COMMAND_NAMES'), context);
   for (const name of [
-    'activeConversationRecord', 'composerSlashCommands', 'slashTriggerAt', 'composerHermesCommand',
+    'activeConversationRecord', 'ownAgentChat', 'composerSlashCommands', 'slashTriggerAt', 'composerHermesCommand',
     'sendActiveRoomMessage', 'roomGoalState', 'loopCadenceText', 'renderGoalChip', 'drawControlChip',
   ]) load(context, name);
   return { context, sent, toasts, chip, loopChip, freshRequests: () => freshRequests };
@@ -64,19 +64,35 @@ function harness({ roomId = 'mia', kind = 'agent', messages = [] } = {}) {
 
 const names = (commands) => Array.from(commands, (command) => command.name);
 
-test('Mia\'s chat and a bot\'s own chat offer every command, other rooms none', () => {
+test('Mia\'s chat and a bot\'s own chat offer every command; other chats the agent commands; company channels none', () => {
   assert.deepEqual(names(harness({ roomId: 'mia' }).context.composerSlashCommands()), ['goal', 'loop', 'compact', 'clear']);
   assert.deepEqual(names(harness({ roomId: 'bot' }).context.composerSlashCommands()), ['goal', 'loop', 'compact', 'clear']);
-  assert.deepEqual(names(harness({ roomId: 'dept', kind: 'department' }).context.composerSlashCommands()), []);
+  assert.deepEqual(names(harness({ roomId: 'dept', kind: 'department' }).context.composerSlashCommands()), ['goal', 'loop', 'compact']);
+  assert.deepEqual(names(harness({ roomId: 'dept', kind: 'department', hub: true }).context.composerSlashCommands()), []);
 });
 
-test('the menu opens only for a leading "/" and the command name', () => {
+test('the menu opens for a leading "/" in an agent\'s own chat, and after tags anywhere', () => {
   const { context } = harness();
   const at = (value) => context.slashTriggerAt({ value, selectionStart: value.length });
   assert.equal(at('/').query, '');
   assert.equal(at('/Go').query, 'go');
   assert.equal(at('/goal fix'), null, 'closes once the argument starts');
   assert.equal(at('see /goal'), null, 'only at the start of the draft');
+  assert.equal(at('@Writer /go').query, 'go');
+  assert.equal(at('@Writer @Research Bot /').tags, '@Writer @Research Bot ');
+
+  const shared = harness({ roomId: 'dept', kind: 'department' }).context;
+  const sharedAt = (value) => shared.slashTriggerAt({ value, selectionStart: value.length });
+  assert.equal(sharedAt('/go'), null, 'untagged, a command in a shared chat is only text');
+  assert.equal(sharedAt('@Writer /go').query, 'go');
+});
+
+test('a tagged command is marked so each tagged agent runs it', async () => {
+  const { context, sent } = harness({ roomId: 'dept', kind: 'department' });
+  await context.sendActiveRoomMessage('@Writer @Research /goal draft the brief', null, null, 'dept');
+  await context.sendActiveRoomMessage('ask @Writer /goal later', null, null, 'dept');
+  assert.equal(sent[0].metadata.slashCommand, true);
+  assert.equal(sent[1].metadata, undefined);
 });
 
 test('Hermes commands are marked; paths and look-alikes stay text', async () => {

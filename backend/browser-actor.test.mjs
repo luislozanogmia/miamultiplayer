@@ -310,12 +310,14 @@ test('Mia app tools work in any chat the person can read, for a turn they wrote'
   assert.equal(resolveTurn('yours', 'stranger'), null, 'someone who cannot read the chat gets nothing');
 });
 
-test('Mia registers her session in any chat when a person wrote the turn, and keeps one session only in her own chat', () => {
+test('Mia registers her session in any chat when a person wrote the turn; her own chat keeps one session, others one per person', () => {
   const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
   assert.match(source, /const personTurn = trigger\.senderType === 'user' && Boolean\(String\(trigger\.senderId \|\| ''\)\.trim\(\)\);/);
   assert.match(source, /activeGatewayRecord\);\n\s*if \(ownsGatewayConversation \|\| personTurn\) \{/);
   assert.match(source, /ownsConversation: ownsGatewayConversation,\n\s*miaUserTurnOwner: personTurn \? senderLabel : null,/);
-  assert.match(source, /if \(ownsGatewayConversation\) persistNativeHermesGatewaySession\(conversation, trigger\.id, session\.storedSessionId, gatewaySessionKey\);/);
+  assert.match(source, /if \(keepsGatewaySession\) persistNativeHermesGatewaySession\(conversation, trigger\.id, session\.storedSessionId, gatewaySessionKey, miaSlot\);/);
+  // Another chat keeps her session per person, never in the chat's own slot.
+  assert.match(source, /const miaSlot = !ownsGatewayConversation && personTurn \? sharedSessionSlot\('gateway', senderLabel\) : null;/);
 });
 
 test('a card Mia posts in another chat can be approved only by the person who asked, while they can read that chat', () => {

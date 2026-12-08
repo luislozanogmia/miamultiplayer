@@ -5,6 +5,7 @@
 // scheduling, and Hermes remain outside this module.
 
 const { resolveConversationRouting } = require('./conversation-routing');
+const { parseSlashCommandText } = require('./slash-command-text');
 
 function required(value, field) {
   if (typeof value !== 'string' || value.trim() === '') throw new Error(`${field} must be a non-empty string`);
@@ -29,8 +30,13 @@ function buildConversationDispatchPlan({ event, conversation, participants, body
   if (!conversation || typeof conversation !== 'object') throw new Error('conversation is required');
   const eventId = required(event.id, 'event.id');
   const conversationId = required(conversation.id, 'conversation.id');
+  // A slash command goes only to the agents tagged before it; the command's
+  // own text never tags anyone.
+  const text = eventBody(event, body);
+  const command = event.metadata && event.metadata.slashCommand === true ? parseSlashCommandText(text) : null;
   const decision = route({
-    body: eventBody(event, body),
+    body: command ? command.tags : text,
+    command: Boolean(command),
     conversationType: conversation.type,
     participants,
     selectedParticipant,

@@ -1210,6 +1210,8 @@ function createConversationRepository(db) {
       targetMetadata.departments = Array.isArray(targetMetadata.departments)
         ? targetMetadata.departments
         : (Array.isArray(sourceMetadata.departments) ? sourceMetadata.departments : []);
+      // Shared-chat sessions were seeded from the pre-merge transcript too.
+      delete targetMetadata.agentSessions;
       targetMetadata.historyMergedAt = now;
       targetMetadata.historyMergedFrom = Array.from(new Set([
         ...(Array.isArray(targetMetadata.historyMergedFrom) ? targetMetadata.historyMergedFrom : []),
@@ -1257,6 +1259,7 @@ function createConversationRepository(db) {
     const metadata = { ...fromJson(existing.metadata, 'conversation.metadata') };
     delete metadata.hermesGatewaySessionId;
     delete metadata.hermesGatewayProfile;
+    delete metadata.agentSessions;
     metadata.historyResetAt = now;
     const encodedMetadata = jsonText(metadata, 'metadata', {});
     return runImmediate(db, () => {
@@ -1291,7 +1294,9 @@ function createConversationRepository(db) {
   // of the live transcript. Restart and session persistence serialize through
   // the same transaction, so a stale in-flight Hermes turn cannot restore the
   // session that restart intentionally removed.
-  function persistGatewaySessionIfEventLive({ companyId, conversationId, eventId, sessionId, profile, updatedAt }) {
+  // A slot ("agent|person") keeps a session for one agent and one person in a
+  // shared chat; without one it is the chat's own agent session.
+  function persistGatewaySessionIfEventLive({ companyId, conversationId, eventId, sessionId, profile, updatedAt, slot }) {
     const normalizedCompanyId = requiredString(companyId, 'companyId');
     const normalizedConversationId = requiredString(conversationId, 'conversationId');
     const normalizedEventId = requiredString(eventId, 'eventId');
@@ -1309,10 +1314,22 @@ function createConversationRepository(db) {
       ).get(normalizedCompanyId, normalizedConversationId, normalizedEventId);
       if (!row) return null;
       const metadata = fromJson(row.metadata, 'conversation.metadata');
-      if (metadata.hermesGatewaySessionId === normalizedSessionId
-        && (!normalizedProfile || metadata.hermesGatewayProfile === normalizedProfile)) return conversationRow(row);
-      metadata.hermesGatewaySessionId = normalizedSessionId;
-      if (normalizedProfile) metadata.hermesGatewayProfile = normalizedProfile;
+      if (slot) {
+        const normalizedSlot = requiredString(slot, 'slot');
+        const sessions = metadata.agentSessions && typeof metadata.agentSessions === 'object' ? metadata.agentSessions : {};
+        const current = sessions[normalizedSlot] || {};
+        if (current.sessionId === normalizedSessionId
+          && (!normalizedProfile || current.profile === normalizedProfile)) return conversationRow(row);
+        metadata.agentSessions = {
+          ...sessions,
+          [normalizedSlot]: { sessionId: normalizedSessionId, ...(normalizedProfile ? { profile: normalizedProfile } : current.profile ? { profile: current.profile } : {}) },
+        };
+      } else {
+        if (metadata.hermesGatewaySessionId === normalizedSessionId
+          && (!normalizedProfile || metadata.hermesGatewayProfile === normalizedProfile)) return conversationRow(row);
+        metadata.hermesGatewaySessionId = normalizedSessionId;
+        if (normalizedProfile) metadata.hermesGatewayProfile = normalizedProfile;
+      }
       db.prepare(
         `UPDATE conversations SET metadata = ?, updated_at = ?
           WHERE company_id = ? AND id = ?`
