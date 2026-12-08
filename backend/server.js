@@ -7093,7 +7093,7 @@ app.post('/api/bots/:id/instruction-proposals/:eventId', requireInteractiveAuth,
 
 // Mia's bot setup card answers her <MIA_BOT_SETUP> request: accepted once
 // the user creates the bot from the card, dismissed when they close it.
-// Only the person who asked, in their own Mia chat, can answer it.
+// Only the person who asked can answer it, while they can still read the chat.
 app.post('/api/browser/shared-session', requireAuth, (req, res) => {
   sharedBrowserUntil = (req.body || {}).active === true ? Date.now() + SHARED_BROWSER_TTL_MS : 0;
   res.json({ ok: true });
@@ -7114,10 +7114,13 @@ app.post('/api/mia/bot-setup-requests/:eventId', requireAuth, (req, res) => {
   }
   const request = event && event.metadata && event.metadata.botSetupRequest;
   const conversation = event && nativeConversationRepository.getConversation({ companyId, id: event.conversationId });
-  if (!request || !conversation || conversation.type !== 'agent'
-    || String(conversation.createdBy || '').toLowerCase() !== owner
-    || String(request.requestedBy || '').toLowerCase() !== owner) {
+  if (!request || !conversation || String(request.requestedBy || '').toLowerCase() !== owner) {
     return res.status(404).json({ error: 'not_found' });
+  }
+  if (conversation.type !== 'agent' || String(conversation.createdBy || '').toLowerCase() !== owner) {
+    try {
+      nativeConversationService.getConversation({ companyId, conversationId: conversation.id, principal: { principalId: owner, principalType: 'user' } });
+    } catch (_) { return res.status(404).json({ error: 'not_found' }); }
   }
   if (request.status !== 'pending') return res.status(409).json({ error: 'already_answered', request });
   const botId = decision === 'accepted' ? String((req.body || {}).botId || '').slice(0, 120) : '';
@@ -9528,9 +9531,11 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
   let rawReply;
   let inferenceResult;
   let validatedArtifacts = [];
-  // Set for a normal turn in Mia's own chat, the only place her bot setup
-  // block opens the setup card.
+  // Set for a normal turn in Mia's own chat.
   let ownsMiaChat = false;
+  // Set for a normal turn of Mia's that the person wrote, in any chat: her
+  // bot setup block opens the setup card there.
+  let miaSetsUpBots = false;
   // Shared verbose-diagnostics progress poster. Both dispatch flavors route
   // gateway events through the same Hermes gateway client (client.run()'s
   // onEvent), so both need the same coalescing/posting wiring — this used to
@@ -9726,6 +9731,11 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         : gatewayProfile === MIAOS_AGENT_HERMES_PROFILE)
       ? conversation.metadata.hermesGatewaySessionId
       : null;
+    // Mia has the app, her browser and the bot setup card in any chat when
+    // the person wrote the message; the checks that read the browser target
+    // below hold her to that person.
+    const personTurn = trigger.senderType === 'user' && Boolean(String(trigger.senderId || '').trim());
+    const miaActsForPerson = (ownsGatewayConversation || personTurn) && !slashCommand;
     const contractHash = hermesGatewayContractHash(globalInstructions.agent);
     const repeatContract = hermesGatewayContractNeeded(resumedGatewaySessionId, contractHash);
     let gatewayStoredSessionAtStart = '';
@@ -9741,8 +9751,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       ghostCli: !EFFECTIVE_RELEASE_PROFILE.agentSearchOnly,
     }),
     sharedBrowserNote(),
-    // Only Mia's own chat shows the bot setup card.
-    ownsGatewayConversation && !slashCommand ? miaBotSetupActions.botSetupInstruction() : '',
+    miaActsForPerson ? miaBotSetupActions.botSetupInstruction() : '',
     // TEMPORARY (bot files tidy-up): remove in 0.3.6.
     ownsGatewayConversation && conversation.companyId === nativeCompanyId('solo', senderLabel)
       && !slashCommand ? botFilesTidyTurnNote(trigger) : '',
@@ -9750,10 +9759,11 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       && !slashCommand ? automationAppReviewTurnNote(trigger, senderLabel, conversation) : '',
     slashCommand ? '' : nextStep.nextStepInstruction(),
     aiModeRun ? aiMode.turnNote(aiModeHub(conversation, trigger))
-      : ownsGatewayConversation && !slashCommand ? aiMode.aboutNote() : '',
+      : miaActsForPerson ? aiMode.aboutNote() : '',
     ].filter(Boolean).join('\n\n');
     const gatewayKey = nativeDispatchChainKey(dispatch);
     ownsMiaChat = ownsGatewayConversation && !slashCommand;
+    miaSetsUpBots = miaActsForPerson;
     if (slashCommand && !ownsGatewayConversation) {
       return createNativeDispatchReplyEvent(dispatch, trigger, {
         type: replyEventType,
@@ -9779,9 +9789,6 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         gatewayStoredSessionAtStart = String(session.storedSessionId || '');
         activeGatewayRecord = { dispatchId: dispatch.id, sessionId: session.sessionId, capabilityRevision: connectionInventory.revision, agentName: agent.name };
         nativeActiveGatewaySessions.set(gatewayKey, activeGatewayRecord);
-        // Mia has the app and her browser in any chat when the person wrote
-        // the message; the checks that read this target hold her to that person.
-        const personTurn = trigger.senderType === 'user' && Boolean(String(trigger.senderId || '').trim());
         if (ownsGatewayConversation || personTurn) {
           const browserTarget = {
             companyId: conversation.companyId,
@@ -10055,7 +10062,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
   throwIfNativeDispatchUserInactive(dispatch, trigger);
   // Only the bot's own chat may act on its automations; anywhere else the
   // block is dropped unread.
-  // Mia's block only counts in her own chat.
+  // Mia's bot setup block counts in any chat the person wrote to her in.
   // A bot's request for a new MCP app goes to Mia (nativeBotMcpRequest).
   const mcpRequest = privateBotChat
     ? await nativeBotMcpRequest(agent, actionReply, trigger, conversation)
@@ -10067,7 +10074,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     ? nativeMiaTidyPlan(actionReply, senderLabel, trigger) : { text: actionReply, metadata: null };
   const automationAction = privateBotChat
     ? await nativeBotAutomationAction(agent, botFilesTidy.stripTidyPlanBlocks(miaBotSetupActions.stripBotSetupBlocks(instructionUpdate.text)), trigger)
-    : ownsMiaChat
+    : miaSetsUpBots
       ? nativeMiaBotSetupRequest(botAutomationActions.stripAutomationBlocks(tidyPlan.text), senderLabel)
       : { text: stripAgentActionBlocks(actionReply), metadata: null };
   const visibleText = instructionUpdate.metadata && instructionUpdate.metadata.instructionProposal

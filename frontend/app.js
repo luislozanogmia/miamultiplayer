@@ -15069,8 +15069,9 @@
     var openApproval = openAskBeforeDoRequest(roomId);
     if(openApproval && window.MiaChatScroll) window.MiaChatScroll.revealRequest(state, openApproval.id);
     updateChatSuggestions(roomId);
-    if(chatWs.activeKind === 'agent' && isMiaOrchestrator(chatWs.activeLabel)) syncMiaBotSetupRequest(roomId, state);
-    var botDraftFlow = chatWs.activeKind === 'agent' && isMiaOrchestrator(chatWs.activeLabel) ? state.botDraft : null;
+    // Mia's bot setup card opens in whichever chat she was asked in.
+    syncMiaBotSetupRequest(roomId, state);
+    var botDraftFlow = state.botDraft || null;
     // Older pages are still there, so "no messages" would not be true yet.
     if(inHubRoom() && !state.messages.length && !state.thinking && state.historyCursor){
       replaceChatTimeline(thread, roomId, state, chatHistoryControlHtml(state), options);
@@ -18297,8 +18298,8 @@
     // setup card (see syncMiaBotSetupRequest). While the card is drafting or
     // creating, wait; an unsubmitted card closes when the user moves on.
     var sendRoomId = boundRoomId || chatWs.activeRoomId;
-    if(!threadRootId && !preparedAttachment && chatWs.activeKind === 'agent'
-      && isMiaOrchestrator(chatWs.activeLabel, 'gateway')){
+    // The card can be open in any chat where Mia was asked for a bot.
+    if(!threadRootId && !preparedAttachment && chatRoomState(sendRoomId).botDraft){
       var draftFlow = chatRoomState(sendRoomId).botDraft;
       if(draftFlow && (miaBotDraftBusy(draftFlow) || draftFlow.creation && draftFlow.phase === 'review')){
         return Promise.resolve({status: 409, data: {botSetup: true, message:'Finish the current bot creation first.'}});
@@ -18309,7 +18310,7 @@
     return sendNativeConversationEvent(text, threadRootId, preparedAttachment, sendRoomId);
   }
 
-  /* ============ CHAT: building a bot from Mia's chat ============
+  /* ============ CHAT: building a bot from a chat with Mia ============
      Mia's model decides when the user wants a bot: her reply then carries a
      pending metadata.botSetupRequest. /api/bots/interpret turns it into an
      editable review card in this chat. A new message dismisses an

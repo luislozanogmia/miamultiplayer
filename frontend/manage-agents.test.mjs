@@ -580,13 +580,21 @@ test('no keyword rule starts bot creation; every message reaches Mia', async () 
   for (const name of ['isBotCreationIntent', 'botCreationIntentNeedsDetails', 'recentBotPurpose', 'startMiaBotDraft', 'continueMiaBotDraft']) {
     assert.doesNotMatch(source, new RegExp(`function ${name}\\(`), name);
   }
-  const routeStart = source.indexOf("if(!threadRootId && !preparedAttachment && chatWs.activeKind === 'agent'");
+  const routeStart = source.indexOf("if(!threadRootId && !preparedAttachment && chatRoomState(sendRoomId).botDraft)");
   const routeEnd = source.indexOf('return sendNativeConversationEvent(', routeStart);
   assert.ok(routeStart >= 0 && routeEnd > routeStart);
   const route = source.slice(routeStart, routeEnd);
   assert.doesNotMatch(route, /\.test\(text\)/, 'the send path does not match words in the message');
   assert.match(route, /draftFlow\.phase === 'review'\) cancelMiaBotDraft\(sendRoomId\);/);
-  assert.match(source, /isMiaOrchestrator\(chatWs\.activeLabel\)\) syncMiaBotSetupRequest\(roomId, state\);/);
+  assert.match(source, /\n    syncMiaBotSetupRequest\(roomId, state\);\n    var botDraftFlow = state\.botDraft \|\| null;/);
+});
+
+test('Mia opens her bot setup card in any chat the person asked her in, for that person only', async () => {
+  const source = await readFile(appUrl, 'utf8');
+  // Not limited to her own chat: the card follows the request, and the
+  // requester check keeps it to the person who asked.
+  assert.doesNotMatch(source, /isMiaOrchestrator\(chatWs\.activeLabel\)\) syncMiaBotSetupRequest/);
+  assert.match(source, /if\(requester && currentUser && requester !== String\(currentUser\)\.toLowerCase\(\)\) return null;/);
 });
 
 test('Mia\'s chat clarifies, drafts, and creates a bot with the shared review card', async () => {
