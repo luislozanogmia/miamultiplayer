@@ -87,6 +87,7 @@ const {
   runSlashCommandViaHermesGateway,
   readHermesGatewaySessionControl,
   cancelHermesGatewayTurn,
+  interruptHermesGatewaySession,
   setHermesGatewaySessionEventHandler,
   steerHermesGatewaySession,
   getHermesGatewayModelOptions,
@@ -159,6 +160,7 @@ const { stripTaskOpeningNotice, humanTaskStatus, shouldPostTaskStatus } = requir
 const { createProviderWaitTracker } = require('./provider-wait-status');
 const { MAX_INSTRUCTIONS: MAX_BOT_INSTRUCTIONS, buildAgentSetupPrompt, normalizeAgentDraft } = require('./agent-setup');
 const botGenericCopy = require('./bot-generic-copy');
+const { parseSlashCommandText } = require('./slash-command-text');
 const miaBotSetupActions = require('./mia-bot-setup-actions');
 const { INSTANCE_NAME, INSTANCE_TEAM_DESCRIPTION, INSTANCE_DOMAINS, INSTANCE_PASSWORD } = require('./instance');
 const cronSync = require('./cron-sync');
@@ -1414,7 +1416,7 @@ app.use('/api/hub-bots/workflow', requireSessionAuth, require('./hub-workflow-cl
   filesSupported: !MIAOS_AGENT_SEARCH_ONLY,
 }));
 
-async function runSharedBotTurn({ owner, bot, trigger, contextText, history, channel, signal, modelSelection, modelFallback = false, asker = null, files = [], unreadableFiles = [] }) {
+async function runSharedBotTurn({ owner, bot, trigger, contextText, history, channel, signal, modelSelection, modelFallback = false, asker = null, files = [], unreadableFiles = [], command = null }) {
     // The requester's composer model choice applies to the runs they start,
     // validated against their own connected inventory exactly like Solo.
     // A workflow step's model (modelFallback) was chosen by whoever wrote the
@@ -1444,12 +1446,21 @@ async function runSharedBotTurn({ owner, bot, trigger, contextText, history, cha
     // The run's Hermes session may use this computer's browser for its owner,
     // the same as their own bot chats; see /api/browser/actor.
     const runSessions = [];
+    let approvalsBound = false;
+    let cleaned = false;
+    const cleanupRun = () => {
+      if (cleaned) return;
+      cleaned = true;
+      runSessions.forEach((id) => sharedBotRunSessions.delete(id));
+      if (approvalsBound) approvals.end();
+    };
     const ownBrowser = !!(asker && asker.own) && !EFFECTIVE_RELEASE_PROFILE.agentSearchOnly;
     const approvals = ownBrowser ? await sharedRunAskBeforeDo({ owner, asker, channel, sharedBot }) : null;
     const onSession = (session) => {
       const id = String(session && session.sessionId || '');
       if (!id) return;
-      if (approvals) approvals.bind(session);
+      if (sharedBotRunSessions.has(id)) return;
+      if (approvals) { approvals.bind(session); approvalsBound = true; }
       runSessions.push(id);
       // The person's own copy of this bot, when there is one, so its pages
       // join the same tab group as in their own chat with it.
@@ -1474,7 +1485,8 @@ async function runSharedBotTurn({ owner, bot, trigger, contextText, history, cha
         console.error('team bot folder unavailable');
       }
     }
-    const turn = await runBotReplyTurn({
+    const providerLabel = String(HERMES_AUTH_PROVIDER_LABELS[userOptions.provider] || '').replace(/\s+subscription$/i, '');
+    const turnArgs = {
       // A company bot with a shared folder has one memory for the whole
       // company, whoever asks: the app syncs it into the run's work folder
       // before the run and back after it.
@@ -1517,11 +1529,150 @@ async function runSharedBotTurn({ owner, bot, trigger, contextText, history, cha
         onSession,
       },
       signal,
-    }).finally(() => { runSessions.forEach((id) => sharedBotRunSessions.delete(id)); if (approvals) approvals.end(); });
+    };
+    let turn;
+    try {
+      turn = await (command ? runSharedBotCommand(turnArgs, command, providerLabel, cleanupRun) : runBotReplyTurn(turnArgs));
+    } finally {
+      if (!command || !runSessions.some((id) => hubCommandSessions.has(id))) cleanupRun();
+    }
     return {
       text: cleanBotReplyText(sharedBot.name, turn.rawReply).text,
-      provider: String(HERMES_AUTH_PROVIDER_LABELS[userOptions.provider] || '').replace(/\s+subscription$/i, ''),
+      provider: providerLabel,
     };
+}
+
+// A slash command in a company channel ("@bot /goal ..."): the bot runs it on
+// the session it keeps for this person in that channel (hub-bot-client), so a
+// later "/goal pause" reaches the same goal. A goal or loop keeps working
+// after this reply; its later turns go to the channel as follow-ups.
+async function runSharedBotCommand(args, command, providerLabel, cleanupRun) {
+  const { withHubCommandLock } = require('./hub-live-command-monitor');
+  return withHubCommandLock(command.key || JSON.stringify([args.senderLabel,args.agent.id]),
+    () => runSharedBotCommandLocked(args, command, providerLabel, cleanupRun));
+}
+
+async function runSharedBotCommandLocked(args, command, providerLabel, cleanupRun) {
+  const parsed = parseSlashCommandText(args.message);
+  if (!parsed || parsed.name !== command.name) return runBotReplyTurn(args);
+  const { onSession, ...rest } = args.inferenceOptions;
+  const options = { ...rest, compactWhenIdle: true };
+  // The key leaves out per-turn context, so the session outlives a new day
+  // or a change in the channel; a new bot version starts a new one.
+  const sessionKey = nativeBotSessionKey(options.profile,
+    buildHermesTaskPrompt(args.agent, [], '', args.senderLabel, '', [], false, args.globalInstructions));
+  const saved = command.session();
+  const controlWord = parsed.arg.split(/\s+/)[0].toLowerCase();
+  const isControl = parsed.name === 'goal'
+    ? ['status','pause','resume','clear','stop'].includes(controlWord)
+    : parsed.name === 'loop' && ['status','pause','resume','stop','clear'].includes(controlWord);
+  const previous = saved && [...hubCommandSessions.values()].find((entry) => entry.storedSessionId === saved.session_id);
+  if (previous && !isControl) {
+    return { rawReply: 'Stop the current goal or loop before starting another one for this bot here.', artifacts: [] };
+  }
+  let notice = '';
+  let liveSessionId = '';
+  let liveRecord = null;
+  const commandOptions = previous && isControl ? previous.options : options;
+  const commandProfile = previous && isControl ? saved.profile : sessionKey;
+  bindNativeHermesSessionEvents();
+  let result;
+  try {
+    result = await runSlashCommandViaHermesGateway({
+    storedSessionId: previous && isControl ? previous.storedSessionId
+      : saved && saved.profile === sessionKey ? saved.session_id : null,
+    seedMessages: args.seedMessages(buildHermesTaskPrompt(args.agent, [], '', args.senderLabel, args.platformContext,
+      args.googleRefs, false, args.globalInstructions)),
+    title: args.agent.name || 'Company bot',
+    options: commandOptions,
+    name: parsed.name,
+    arg: parsed.arg,
+    onSession: (session) => {
+      if (onSession) onSession(session);
+      if (session.storedSessionId) command.saveSession(session.storedSessionId, commandProfile);
+      if (NATIVE_CONTROL_COMMANDS.includes(parsed.name) && !isControl) {
+        liveSessionId = String(session.sessionId);
+        if (hubCommandSessions.has(liveSessionId)) throw new Error('live_command_already_running');
+        liveRecord = { name: parsed.name, agentName: args.agent.name,
+          followup: command.followup, status: command.status, cancel: command.cancel, cleanupRun,
+          provider: providerLabel, storedSessionId: session.storedSessionId, options };
+        hubCommandSessions.set(liveSessionId, liveRecord);
+      }
+    },
+    // "Goal set …" comes first, then the goal's first turn.
+    onNotice: (text) => { notice = String(text || '').trim(); },
+    signal: args.signal,
+    });
+  } catch (error) {
+    if (liveSessionId && hubCommandSessions.get(liveSessionId) === liveRecord) hubCommandSessions.delete(liveSessionId);
+    throw error;
+  }
+  if (liveSessionId) {
+    const live = hubCommandSessions.get(liveSessionId);
+    if (result?.commandError || !live) {
+      if (hubCommandSessions.get(liveSessionId) === liveRecord) hubCommandSessions.delete(liveSessionId);
+    } else {
+      live.monitor = require('./hub-live-command-monitor').createHubLiveCommandMonitor({
+        status: live.status,
+        stop: () => stopHubCommand(liveSessionId, live),
+      });
+    }
+  }
+  if (previous && isControl && !result?.commandError && ['clear','stop'].includes(controlWord)) {
+    const priorSessionId = [...hubCommandSessions.entries()].find(([, entry]) => entry === previous)?.[0];
+    try { await previous.cancel(); }
+    catch (_) { console.warn('[team-bot] cleared locally; Hub cancellation will expire its run'); }
+    if (priorSessionId) finishHubCommand(priorSessionId, previous);
+  }
+  return { rawReply: [notice, result && result.text].filter(Boolean).join('\n\n'), artifacts: [] };
+}
+
+// Live Hermes session id -> the company channel run whose /goal or /loop it
+// carries on (runSharedBotCommand).
+const hubCommandSessions = new Map();
+
+async function stopHubCommand(sessionId, command) {
+  if (hubCommandSessions.get(sessionId) !== command) return true;
+  if (command.stopPromise) return command.stopPromise;
+  command.stopPromise = stopHubCommandNow(sessionId, command);
+  try { return await command.stopPromise; }
+  finally { command.stopPromise = null; }
+}
+
+async function stopHubCommandNow(sessionId, command) {
+  try {
+    const interrupted = await interruptHermesGatewaySession(sessionId);
+    if (interrupted && !['interrupted', 'not_interrupted'].includes(interrupted.status)) return false;
+    const result = await runSlashCommandViaHermesGateway({
+      storedSessionId: command.storedSessionId, seedMessages: [],
+      title: command.agentName || 'Company bot', options: command.options,
+      name: command.name, arg: command.name === 'goal' ? 'clear' : 'stop',
+    });
+    if (result?.commandError) return false;
+    hubCommandSessions.delete(sessionId);
+    command.monitor?.close();
+    command.cleanupRun();
+    return true;
+  } catch (_) {
+    console.warn('[team-bot] could not stop an ended ' + command.name + '; retrying');
+    return false;
+  }
+}
+
+function finishHubCommand(sessionId, command) {
+  if (hubCommandSessions.get(sessionId) !== command) return;
+  hubCommandSessions.delete(sessionId);
+  command.monitor?.close();
+  command.cleanupRun();
+}
+
+// Posts a later goal or loop turn to its company channel. Once the Hub says
+// the command ended (stopped, a week old, or at its limit), the goal or loop
+// is cleared here too so it stops working.
+async function postHubCommandFollowup(sessionId, command, text) {
+  const outcome = await command.followup(text, command.provider).catch(() => 'missed');
+  if (outcome !== 'ended' || hubCommandSessions.get(sessionId) !== command) return;
+  await stopHubCommand(sessionId, command);
 }
 
 function nativeConversationPrincipal(email, workspaceId = DEFAULT_WORKSPACE_ID) {
@@ -2523,7 +2674,8 @@ app.post('/api/dev/clean-slate', requireLocalDevelopment, requireAuth, async (re
   const storedGatewaySessionIds = nativeConversationRepository
     .listConversations({ companyId, includeDeleted: true, limit: 1000 })
     .map((conversation) => conversation.metadata && conversation.metadata.hermesGatewaySessionId)
-    .filter(Boolean);
+    .filter(Boolean)
+    .concat(nativeConversationRepository.listSharedGatewaySessionIds({ companyId }));
   const legacySoloRooms = ['department_rooms', 'dm_rooms'].flatMap((table) =>
     db.loadAll(conn, table)
       .filter((record) => sameOwner(record, owner) && workspaceIdForRecord(record) === 'solo')
@@ -7093,7 +7245,7 @@ app.post('/api/bots/:id/instruction-proposals/:eventId', requireInteractiveAuth,
 
 // Mia's bot setup card answers her <MIA_BOT_SETUP> request: accepted once
 // the user creates the bot from the card, dismissed when they close it.
-// Only the person who asked, in their own Mia chat, can answer it.
+// Only the person who asked can answer it, while they can still read the chat.
 app.post('/api/browser/shared-session', requireAuth, (req, res) => {
   sharedBrowserUntil = (req.body || {}).active === true ? Date.now() + SHARED_BROWSER_TTL_MS : 0;
   res.json({ ok: true });
@@ -7114,10 +7266,13 @@ app.post('/api/mia/bot-setup-requests/:eventId', requireAuth, (req, res) => {
   }
   const request = event && event.metadata && event.metadata.botSetupRequest;
   const conversation = event && nativeConversationRepository.getConversation({ companyId, id: event.conversationId });
-  if (!request || !conversation || conversation.type !== 'agent'
-    || String(conversation.createdBy || '').toLowerCase() !== owner
-    || String(request.requestedBy || '').toLowerCase() !== owner) {
+  if (!request || !conversation || String(request.requestedBy || '').toLowerCase() !== owner) {
     return res.status(404).json({ error: 'not_found' });
+  }
+  if (conversation.type !== 'agent' || String(conversation.createdBy || '').toLowerCase() !== owner) {
+    try {
+      nativeConversationService.getConversation({ companyId, conversationId: conversation.id, principal: { principalId: owner, principalType: 'user' } });
+    } catch (_) { return res.status(404).json({ error: 'not_found' }); }
   }
   if (request.status !== 'pending') return res.status(409).json({ error: 'already_answered', request });
   const botId = decision === 'accepted' ? String((req.body || {}).botId || '').slice(0, 120) : '';
@@ -8069,18 +8224,27 @@ function nativeHermesGatewaySeedMessages(systemPrompt, events, triggerId) {
   return messages;
 }
 
-// Hermes slash commands that work in Mia's own chat. The composer marks them
-// (metadata.slashCommand) so a message that merely starts with "/" stays text.
-// /clear is a composer action (it starts a new conversation) and never
-// reaches the backend.
-const NATIVE_SLASH_COMMANDS = new Set(['goal', 'loop', 'compact', 'compress']);
-
+// Hermes slash commands, in an agent's own chat or tagged anywhere ("@bot1
+// /goal …"). The composer marks them (metadata.slashCommand) so a message that
+// merely starts with "/" stays text. /clear is a composer action (it starts a
+// new conversation) and never reaches the backend.
 function nativeSlashCommand(trigger) {
   const metadata = trigger && trigger.metadata && typeof trigger.metadata === 'object' ? trigger.metadata : {};
   if (metadata.slashCommand !== true) return null;
-  const match = /^\/([a-z]+)(?:\s+([\s\S]*))?$/i.exec(String(nativeEventText(trigger) || '').trim());
-  if (!match || !NATIVE_SLASH_COMMANDS.has(match[1].toLowerCase())) return null;
-  return { name: match[1].toLowerCase(), arg: String(match[2] || '').trim() };
+  const parsed = parseSlashCommandText(nativeEventText(trigger));
+  return parsed ? { name: parsed.name, arg: parsed.arg } : null;
+}
+
+// Outside an agent's own chat, each agent keeps one session per person who
+// tags it there, so that person's /goal, /loop and /compact act on it.
+function sharedSessionSlot(agentKey, person) {
+  return `${agentKey}|${String(person || '').trim().toLowerCase()}`;
+}
+function sharedSession(conversation, slot) {
+  if (!conversation || !slot) return {};
+  return nativeConversationRepository.getSharedGatewaySession({
+    companyId: conversation.companyId, conversationId: conversation.id, slot,
+  });
 }
 
 // A bot keeps one Hermes session in its own chat (the one its sender
@@ -8416,6 +8580,9 @@ app.get('/api/browser/actor', requireAuth, (req, res) => {
     return res.status(200).json({ actor: browserActorForScheduledRun(sessionId, String(req.userEmail || '').trim().toLowerCase()) });
   }
   if (!target || !target.browserActiveUntil || target.browserActiveUntil <= Date.now()) return res.status(200).json({ actor: null });
+  // Outside her own chat, Mia uses this person's browser only for a turn they wrote.
+  if (!target.botId && !target.ownsConversation
+    && target.miaUserTurnOwner !== String(req.userEmail || '').trim().toLowerCase()) return res.status(200).json({ actor: null });
   let conversation;
   try {
     conversation = nativeConversationService.getConversation({
@@ -8487,8 +8654,9 @@ const LOOP_COMPLETE_LINE = /^[ \t]*LOOP_COMPLETE[ \t]*[.!]?[ \t]*$/gim;
 
 async function handleNativeHermesSessionEvent(sessionId, kind, data) {
   const target = nativeGatewaySessionConversations.get(String(sessionId || ''));
-  if (!target || !data) return;
-  const metadata = { runtime: 'hermes', agentName: target.agentName || 'Mia' };
+  const hubCommand = target ? null : hubCommandSessions.get(String(sessionId || ''));
+  if (!(target || hubCommand) || !data) return;
+  const metadata = { runtime: 'hermes', agentName: (target || hubCommand).agentName || 'Mia' };
   let text = '';
   let artifacts = [];
   if (kind === 'turn.complete') {
@@ -8508,7 +8676,7 @@ async function handleNativeHermesSessionEvent(sessionId, kind, data) {
     text = shown.replace(LOOP_COMPLETE_LINE, '').trim();
     metadata.goalContinuation = true;
     // Like a normal bot reply, only files inside the bot's workspace attach.
-    artifacts = target.agent
+    artifacts = target && target.agent
       ? cronSync.validateBotArtifacts(target.agent, Array.isArray(data.artifacts) ? data.artifacts : [])
       : [];
     // A wakeup that only said the loop is done: Hermes' "Loop finished" line follows.
@@ -8535,6 +8703,15 @@ async function handleNativeHermesSessionEvent(sessionId, kind, data) {
     text = userFacingModelDispatchError(Object.assign(new Error('Hermes gateway returned no reply text'), { code: 'HERMES_NO_REPLY_TEXT' }));
   }
   if (!text && artifacts.length === 0) return;
+  // A company channel gets the turn's words and the goal's or loop's final
+  // word, not each "↻ Continuing" line: those would use up its follow-ups.
+  if (hubCommand) {
+    if (text && !(metadata.goalStatus && !metadata.goalFinal)) await postHubCommandFollowup(String(sessionId), hubCommand, text);
+    if ((metadata.goalStatus && metadata.goal === null) || (metadata.loopStatus && metadata.loop === null)) {
+      finishHubCommand(String(sessionId), hubCommand);
+    }
+    return;
+  }
   const conversation = nativeConversationRepository.getConversation({ companyId: target.companyId, id: target.conversationId });
   if (!conversation) return;
   const principal = target.botId
@@ -8562,7 +8739,7 @@ async function handleNativeHermesSessionEvent(sessionId, kind, data) {
   }
 }
 
-function persistNativeHermesGatewaySession(conversation, eventId, storedSessionId, profile) {
+function persistNativeHermesGatewaySession(conversation, eventId, storedSessionId, profile, slot = null) {
   if (!conversation || !eventId || !storedSessionId) return conversation;
   return nativeConversationRepository.persistGatewaySessionIfEventLive({
     companyId: conversation.companyId,
@@ -8570,6 +8747,7 @@ function persistNativeHermesGatewaySession(conversation, eventId, storedSessionI
     eventId,
     sessionId: storedSessionId,
     profile,
+    ...(slot ? { slot } : {}),
     updatedAt: new Date().toISOString(),
   });
 }
@@ -9398,10 +9576,10 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
   const parentEventId = nativeReplyParentEventId(trigger);
   const agent = nativeDispatchActor(dispatch, conversation, trigger);
   const globalInstructions = promptInstructions(isGatewayAgent ? trigger.senderId : ownerOf(agent));
-  // One scope per conversation and actor: a bot outside its own chat gets a new
-  // Hermes session each turn, and the yes arrives on the next one.
+  // Keep each person's approvals separate when they address the same actor
+  // in a shared conversation.
   const bindAskBeforeDoTurn = (session) => askBeforeDoGate?.bindTurn(session, {
-    scope: `${conversation.id}:${agent.id || 'mia'}`,
+    scope: `${conversation.id}:${agent.id || 'mia'}:${String(trigger.senderId || '').trim().toLowerCase()}`,
     enabled: globalInstructions.bot.askBeforeDo,
     requester: trigger.senderId,
     conversationId: conversation.id,
@@ -9429,10 +9607,11 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
   const replyPrincipalType = isGatewayAgent ? 'agent' : 'bot';
   const replyEventType = isGatewayAgent ? 'agent_message' : 'bot_message';
   const slashCommand = nativeSlashCommand(trigger);
-  // Outside its own chat a bot starts a fresh session every turn, so a goal or
-  // a compaction there would be forgotten by the next message.
   const privateBotChat = !isGatewayAgent && ownsPrivateBotConversation(conversation, agent, trigger);
-  if (slashCommand && !isGatewayAgent && !privateBotChat) {
+  // Anywhere else a bot keeps one session per person who tags it.
+  const botSlot = !isGatewayAgent && !privateBotChat && String(trigger.senderId || '').trim()
+    ? sharedSessionSlot(agent.id, trigger.senderId) : null;
+  if (slashCommand && !isGatewayAgent && !privateBotChat && !botSlot) {
     return createNativeDispatchReplyEvent(dispatch, trigger, {
       type: replyEventType,
       content: { text: `/${slashCommand.name} works in your own chat with ${agent.name}.` },
@@ -9525,9 +9704,11 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
   let rawReply;
   let inferenceResult;
   let validatedArtifacts = [];
-  // Set for a normal turn in Mia's own chat, the only place her bot setup
-  // block opens the setup card.
+  // Set for a normal turn in Mia's own chat.
   let ownsMiaChat = false;
+  // Set for a normal turn of Mia's that the person wrote, in any chat: her
+  // bot setup block opens the setup card there.
+  let miaSetsUpBots = false;
   // Shared verbose-diagnostics progress poster. Both dispatch flavors route
   // gateway events through the same Hermes gateway client (client.run()'s
   // onEvent), so both need the same coalescing/posting wiring — this used to
@@ -9717,12 +9898,22 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     const systemPrompt = buildHermesGatewaySystemPrompt(agent, senderLabel, globalInstructions.agent);
     const ownsGatewayConversation = conversation.type === 'agent'
       && String(conversation.createdBy || '').toLowerCase() === senderLabel;
+    // Mia has the app, her browser and the bot setup card in any chat when
+    // the person wrote the message; the checks that read the browser target
+    // below hold her to that person.
+    const personTurn = trigger.senderType === 'user' && Boolean(String(trigger.senderId || '').trim());
+    const miaActsForPerson = (ownsGatewayConversation || personTurn) && !slashCommand;
+    // Her own chat keeps one session; any other chat keeps one per person
+    // who tags her there.
+    const miaSlot = !ownsGatewayConversation && personTurn ? sharedSessionSlot('gateway', senderLabel) : null;
+    const keepsGatewaySession = ownsGatewayConversation || Boolean(miaSlot);
+    const miaShared = sharedSession(conversation, miaSlot);
     const resumedGatewaySessionId = ownsGatewayConversation && conversation.metadata
       && (conversation.metadata.hermesGatewayProfile
         ? conversation.metadata.hermesGatewayProfile === gatewaySessionKey
         : gatewayProfile === MIAOS_AGENT_HERMES_PROFILE)
       ? conversation.metadata.hermesGatewaySessionId
-      : null;
+      : miaSlot && miaShared.profile === gatewaySessionKey ? miaShared.sessionId || null : null;
     const contractHash = hermesGatewayContractHash(globalInstructions.agent);
     const repeatContract = hermesGatewayContractNeeded(resumedGatewaySessionId, contractHash);
     let gatewayStoredSessionAtStart = '';
@@ -9738,8 +9929,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       ghostCli: !EFFECTIVE_RELEASE_PROFILE.agentSearchOnly,
     }),
     sharedBrowserNote(),
-    // Only Mia's own chat shows the bot setup card.
-    ownsGatewayConversation && !slashCommand ? miaBotSetupActions.botSetupInstruction() : '',
+    miaActsForPerson ? miaBotSetupActions.botSetupInstruction() : '',
     // TEMPORARY (bot files tidy-up): remove in 0.3.6.
     ownsGatewayConversation && conversation.companyId === nativeCompanyId('solo', senderLabel)
       && !slashCommand ? botFilesTidyTurnNote(trigger) : '',
@@ -9747,11 +9937,12 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       && !slashCommand ? automationAppReviewTurnNote(trigger, senderLabel, conversation) : '',
     slashCommand ? '' : nextStep.nextStepInstruction(),
     aiModeRun ? aiMode.turnNote(aiModeHub(conversation, trigger))
-      : ownsGatewayConversation && !slashCommand ? aiMode.aboutNote() : '',
+      : miaActsForPerson ? aiMode.aboutNote() : '',
     ].filter(Boolean).join('\n\n');
     const gatewayKey = nativeDispatchChainKey(dispatch);
     ownsMiaChat = ownsGatewayConversation && !slashCommand;
-    if (slashCommand && !ownsGatewayConversation) {
+    miaSetsUpBots = miaActsForPerson;
+    if (slashCommand && !keepsGatewaySession) {
       return createNativeDispatchReplyEvent(dispatch, trigger, {
         type: replyEventType,
         content: { text: `/${slashCommand.name} works in your own chat with Mia.` },
@@ -9767,8 +9958,8 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       storedSessionId: resumedGatewaySessionId,
       seedMessages: nativeHermesGatewaySeedMessages(systemPrompt, historyEvents, trigger.id),
       title: conversation.name || 'Mia conversation',
-      // Her own chat keeps one session, so it is worth compacting while quiet.
-      options: ownsGatewayConversation ? { ...inferenceOptions, compactWhenIdle: true } : inferenceOptions,
+      // A kept session is worth compacting while quiet.
+      options: keepsGatewaySession ? { ...inferenceOptions, compactWhenIdle: true } : inferenceOptions,
       onEvent: postHermesProgress,
       onSession: (session) => {
         throwIfNativeDispatchUserInactive(dispatch, trigger);
@@ -9776,11 +9967,12 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         gatewayStoredSessionAtStart = String(session.storedSessionId || '');
         activeGatewayRecord = { dispatchId: dispatch.id, sessionId: session.sessionId, capabilityRevision: connectionInventory.revision, agentName: agent.name };
         nativeActiveGatewaySessions.set(gatewayKey, activeGatewayRecord);
-        if (ownsGatewayConversation) {
+        if (ownsGatewayConversation || personTurn) {
           const browserTarget = {
             companyId: conversation.companyId,
             conversationId: conversation.id,
-            miaUserTurnOwner: trigger.senderType === 'user' ? senderLabel : null,
+            ownsConversation: ownsGatewayConversation,
+            miaUserTurnOwner: personTurn ? senderLabel : null,
             // The model this turn runs on (the chat's picker), the one a bot
             // Mia makes in this chat gets.
             chatModel: inferenceOptions.provider && inferenceOptions.model
@@ -9788,7 +9980,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
           };
           activateBrowserRun(browserTarget, 'dispatch');
           nativeGatewaySessionConversations.set(String(session.sessionId), browserTarget);
-          persistNativeHermesGatewaySession(conversation, trigger.id, session.storedSessionId, gatewaySessionKey);
+          if (keepsGatewaySession) persistNativeHermesGatewaySession(conversation, trigger.id, session.storedSessionId, gatewaySessionKey, miaSlot);
         }
       },
       signal,
@@ -9833,28 +10025,32 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     throwIfNativeDispatchUserInactive(dispatch, trigger);
     await hermesProgressSequence;
     throwIfNativeDispatchUserInactive(dispatch, trigger);
-    if (ownsGatewayConversation) {
+    if (keepsGatewaySession) {
       const sessionOwner = persistNativeHermesGatewaySession(
         conversation,
         trigger.id,
         gatewayResult.storedSessionId,
-        gatewaySessionKey
+        gatewaySessionKey,
+        miaSlot
       );
       if (gatewayResult.storedSessionId && !sessionOwner) return;
     }
     inferenceResult = gatewayResult;
     rawReply = gatewayResult.text;
-  } else if (privateBotChat) {
-    // The bot's own chat keeps one session. Its durable instructions seed the
-    // session once; what changes per turn (platform state, Google write
-    // instructions) travels with each message instead.
+  } else if (privateBotChat || botSlot) {
+    // The bot's own chat keeps one session, and any other chat one per person
+    // who tags it. Its durable instructions seed the session once; what
+    // changes per turn (platform state, Google write instructions) travels
+    // with each message instead.
+    const botShared = sharedSession(conversation, botSlot);
     const systemPrompt = buildHermesTaskPrompt(botPromptAgent, [], '', senderLabel, '', [], false, globalInstructions.bot);
     // The skills list stays out of the key: a skill added later is announced
     // in the next message instead of starting the session over. The key
     // carries the skills this session already knows.
     const skillFreePrompt = buildHermesTaskPrompt({ ...botPromptAgent, bundledSkills: [] }, [], '', senderLabel, '', [], false, globalInstructions.bot);
     const sessionBase = nativeBotSessionKey(googleBotProfile, skillFreePrompt + '\nConnection capabilities: ' + connectionInventory.revision);
-    const [storedBase, storedSkills = ''] = String(conversation.metadata && conversation.metadata.hermesGatewayProfile || '').split('@');
+    const storedProfile = privateBotChat ? conversation.metadata && conversation.metadata.hermesGatewayProfile : botShared.profile;
+    const [storedBase, storedSkills = ''] = String(storedProfile || '').split('@');
     const sameSession = storedBase === sessionBase;
     const knownSkills = storedSkills.split(',').filter(Boolean);
     const currentSkills = (Array.isArray(botPromptAgent.skills) ? botPromptAgent.skills : []).map(String);
@@ -9867,12 +10063,13 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
         googleWorkspaceActions.googleWorkspaceWriteKinds(message, safeGoogleRefs)
       )
       : '';
-    const maxCopies = copiesAllowed(agent);
+    // Copies, automation edits and instruction edits stay in the bot's own chat.
+    const maxCopies = privateBotChat ? copiesAllowed(agent) : 0;
     const turnMessage = [
       platformContext ? `Current Mia platform state for this turn (authoritative):\n${String(platformContext).trim()}` : '',
       googleActionInstruction,
-      slashCommand ? '' : botAutomationActions.automationActionInstruction(agent, { timezone: localTimezoneName(), askBeforeDo: currentInstructionSettings(ownerOf(agent)).askBeforeDo !== false }),
-      slashCommand ? '' : botInstructionActions.instructionActionInstruction(),
+      slashCommand || !privateBotChat ? '' : botAutomationActions.automationActionInstruction(agent, { timezone: localTimezoneName(), askBeforeDo: currentInstructionSettings(ownerOf(agent)).askBeforeDo !== false }),
+      slashCommand || !privateBotChat ? '' : botInstructionActions.instructionActionInstruction(),
       // Asking Mia for a new app is for the owner's own chat with the bot.
       slashCommand || EFFECTIVE_RELEASE_PROFILE.agentSearchOnly ? '' : botMcpRequests.mcpAppsInstruction({
         apps: botMcpApps.apps, available: botMcpApps.available, canRequest: privateBotChat && botMcpApps.available }),
@@ -9891,9 +10088,8 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     let activeBotRecord = null;
     let copiesSession = null;
     const botRunArgs = {
-      storedSessionId: sameSession
-        ? conversation.metadata.hermesGatewaySessionId
-        : null,
+      storedSessionId: !sameSession ? null
+        : privateBotChat ? conversation.metadata.hermesGatewaySessionId : botShared.sessionId || null,
       seedMessages: nativeHermesGatewaySeedMessages(systemPrompt, historyEvents, trigger.id),
       title: conversation.name || agent.name || 'Bot conversation',
       options: { ...inferenceOptions, compactWhenIdle: true },
@@ -9949,7 +10145,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
             },
           });
         }
-        persistNativeHermesGatewaySession(conversation, trigger.id, session.storedSessionId, sessionKey);
+        persistNativeHermesGatewaySession(conversation, trigger.id, session.storedSessionId, sessionKey, botSlot);
       },
       signal,
     };
@@ -10048,7 +10244,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
   throwIfNativeDispatchUserInactive(dispatch, trigger);
   // Only the bot's own chat may act on its automations; anywhere else the
   // block is dropped unread.
-  // Mia's block only counts in her own chat.
+  // Mia's bot setup block counts in any chat the person wrote to her in.
   // A bot's request for a new MCP app goes to Mia (nativeBotMcpRequest).
   const mcpRequest = privateBotChat
     ? await nativeBotMcpRequest(agent, actionReply, trigger, conversation)
@@ -10060,7 +10256,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     ? nativeMiaTidyPlan(actionReply, senderLabel, trigger) : { text: actionReply, metadata: null };
   const automationAction = privateBotChat
     ? await nativeBotAutomationAction(agent, botFilesTidy.stripTidyPlanBlocks(miaBotSetupActions.stripBotSetupBlocks(instructionUpdate.text)), trigger)
-    : ownsMiaChat
+    : miaSetsUpBots
       ? nativeMiaBotSetupRequest(botAutomationActions.stripAutomationBlocks(tidyPlan.text), senderLabel)
       : { text: stripAgentActionBlocks(actionReply), metadata: null };
   const visibleText = instructionUpdate.metadata && instructionUpdate.metadata.instructionProposal
@@ -11228,7 +11424,9 @@ const miaAppAnswers = miaAppRoutes.registerMiaAppRoutes(miaAppRouter, {
     if (!target || !target.browserActiveUntil || target.browserActiveUntil <= Date.now()) return null;
     try {
       const conversation = nativeConversationService.getConversation({ companyId: target.companyId, conversationId: target.conversationId, principal: { principalId: owner, principalType: 'user' } });
-      if (target.botId || conversation.type !== 'agent' || String(conversation.createdBy).toLowerCase() !== owner) return null;
+      // Her own chat, or any chat this person can read where they wrote the turn.
+      const ownChat = conversation.type === 'agent' && String(conversation.createdBy).toLowerCase() === owner;
+      if (target.botId || !(ownChat || target.miaUserTurnOwner === owner)) return null;
       return { ...target, workspace: target.companyId === nativeCompanyId('solo', owner) ? 'solo' : DEFAULT_WORKSPACE_ID,
         teamWorkspace: conversation.metadata?.teamWorkspace,
         miaUserTurn: target.browserDispatchActive === true && target.miaUserTurnOwner === owner };
@@ -11249,9 +11447,13 @@ const miaAppAnswers = miaAppRoutes.registerMiaAppRoutes(miaAppRouter, {
     const event = nativeConversationRepository.getEvent({ companyId, id: eventId, includeDeleted: false });
     const proposal = event && event.metadata && event.metadata.miaAppProposal;
     const conversation = event && nativeConversationRepository.getConversation({ companyId, id: event.conversationId });
-    if (!proposal || !conversation || conversation.type !== 'agent'
-      || String(conversation.createdBy || '').toLowerCase() !== owner
-      || String(proposal.requestedBy || '').toLowerCase() !== owner) return null;
+    if (!proposal || !conversation || String(proposal.requestedBy || '').toLowerCase() !== owner) return null;
+    // Her own chat, or another chat the person who asked can still read.
+    if (conversation.type !== 'agent' || String(conversation.createdBy || '').toLowerCase() !== owner) {
+      try {
+        nativeConversationService.getConversation({ companyId, conversationId: conversation.id, principal: { principalId: owner, principalType: 'user' } });
+      } catch (_) { return null; }
+    }
     return { event, proposal, companyId, workspace, conversationId: event.conversationId };
   },
   updateCard({ event, companyId }, proposal) {

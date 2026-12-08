@@ -37,6 +37,19 @@ CREATE TABLE IF NOT EXISTS conversations (
   UNIQUE (company_id, id)
 );
 
+-- Shared agent sessions are private runtime state. Conversation metadata is
+-- supplied by clients and returned to every member, so it cannot hold them.
+CREATE TABLE IF NOT EXISTS conversation_agent_sessions (
+  company_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  slot TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  profile TEXT NOT NULL,
+  PRIMARY KEY (company_id, conversation_id, slot),
+  FOREIGN KEY (company_id, conversation_id)
+    REFERENCES conversations (company_id, id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS conversation_members (
   company_id TEXT NOT NULL,
   conversation_id TEXT NOT NULL,
@@ -257,6 +270,10 @@ function runImmediate(db, operation) {
 
 function conversationRow(row) {
   if (!row) return null;
+  const metadata = fromJson(row.metadata, 'conversation.metadata');
+  // Older candidate builds stored these in public metadata. Never return or
+  // resume that untrusted state.
+  delete metadata.agentSessions;
   return {
     id: row.id,
     companyId: row.company_id,
@@ -267,7 +284,7 @@ function conversationRow(row) {
     updatedAt: row.updated_at,
     archivedAt: row.archived_at,
     deletedAt: row.deleted_at,
-    metadata: fromJson(row.metadata, 'conversation.metadata'),
+    metadata,
     ...(row.last_event_at !== undefined ? { lastEventAt: row.last_event_at || null } : {}),
   };
 }
@@ -1210,6 +1227,8 @@ function createConversationRepository(db) {
       targetMetadata.departments = Array.isArray(targetMetadata.departments)
         ? targetMetadata.departments
         : (Array.isArray(sourceMetadata.departments) ? sourceMetadata.departments : []);
+      // Shared-chat sessions were seeded from the pre-merge transcript too.
+      delete targetMetadata.agentSessions;
       targetMetadata.historyMergedAt = now;
       targetMetadata.historyMergedFrom = Array.from(new Set([
         ...(Array.isArray(targetMetadata.historyMergedFrom) ? targetMetadata.historyMergedFrom : []),
@@ -1231,6 +1250,8 @@ function createConversationRepository(db) {
             SET metadata = ?, updated_at = ?
           WHERE company_id = ? AND id = ?`
       ).run(jsonText(targetMetadata, 'metadata', {}), now, normalizedCompanyId, targetConversationId);
+      db.prepare('DELETE FROM conversation_agent_sessions WHERE company_id = ? AND conversation_id = ?')
+        .run(normalizedCompanyId, targetConversationId);
 
       return {
         conversation: conversationRow(db.prepare(
@@ -1257,6 +1278,7 @@ function createConversationRepository(db) {
     const metadata = { ...fromJson(existing.metadata, 'conversation.metadata') };
     delete metadata.hermesGatewaySessionId;
     delete metadata.hermesGatewayProfile;
+    delete metadata.agentSessions;
     metadata.historyResetAt = now;
     const encodedMetadata = jsonText(metadata, 'metadata', {});
     return runImmediate(db, () => {
@@ -1275,6 +1297,8 @@ function createConversationRepository(db) {
             SET last_read_event_id = NULL, updated_at = ?
           WHERE company_id = ? AND conversation_id = ?`
       ).run(now, normalizedCompanyId, conversationId);
+      db.prepare('DELETE FROM conversation_agent_sessions WHERE company_id = ? AND conversation_id = ?')
+        .run(normalizedCompanyId, conversationId);
       db.prepare(
         `UPDATE conversations SET metadata = ?, updated_at = ?
           WHERE company_id = ? AND id = ?`
@@ -1291,7 +1315,9 @@ function createConversationRepository(db) {
   // of the live transcript. Restart and session persistence serialize through
   // the same transaction, so a stale in-flight Hermes turn cannot restore the
   // session that restart intentionally removed.
-  function persistGatewaySessionIfEventLive({ companyId, conversationId, eventId, sessionId, profile, updatedAt }) {
+  // A slot ("agent|person") keeps a session for one agent and one person in a
+  // shared chat; without one it is the chat's own agent session.
+  function persistGatewaySessionIfEventLive({ companyId, conversationId, eventId, sessionId, profile, updatedAt, slot }) {
     const normalizedCompanyId = requiredString(companyId, 'companyId');
     const normalizedConversationId = requiredString(conversationId, 'conversationId');
     const normalizedEventId = requiredString(eventId, 'eventId');
@@ -1308,19 +1334,44 @@ function createConversationRepository(db) {
             AND e.id = ? AND e.deleted_at IS NULL`
       ).get(normalizedCompanyId, normalizedConversationId, normalizedEventId);
       if (!row) return null;
-      const metadata = fromJson(row.metadata, 'conversation.metadata');
-      if (metadata.hermesGatewaySessionId === normalizedSessionId
-        && (!normalizedProfile || metadata.hermesGatewayProfile === normalizedProfile)) return conversationRow(row);
-      metadata.hermesGatewaySessionId = normalizedSessionId;
-      if (normalizedProfile) metadata.hermesGatewayProfile = normalizedProfile;
-      db.prepare(
-        `UPDATE conversations SET metadata = ?, updated_at = ?
-          WHERE company_id = ? AND id = ?`
-      ).run(jsonText(metadata, 'metadata', {}), now, normalizedCompanyId, normalizedConversationId);
+      if (slot) {
+        const normalizedSlot = requiredString(slot, 'slot');
+        const current = db.prepare('SELECT session_id,profile FROM conversation_agent_sessions WHERE company_id=? AND conversation_id=? AND slot=?')
+          .get(normalizedCompanyId, normalizedConversationId, normalizedSlot);
+        if (current?.session_id === normalizedSessionId
+          && (!normalizedProfile || current.profile === normalizedProfile)) return conversationRow(row);
+        db.prepare(`INSERT INTO conversation_agent_sessions (company_id,conversation_id,slot,session_id,profile)
+          VALUES (?,?,?,?,?) ON CONFLICT(company_id,conversation_id,slot) DO UPDATE SET session_id=excluded.session_id,profile=excluded.profile`)
+          .run(normalizedCompanyId, normalizedConversationId, normalizedSlot, normalizedSessionId, normalizedProfile || current?.profile || '');
+        return conversationRow(row);
+      } else {
+        const metadata = fromJson(row.metadata, 'conversation.metadata');
+        if (metadata.hermesGatewaySessionId === normalizedSessionId
+          && (!normalizedProfile || metadata.hermesGatewayProfile === normalizedProfile)) return conversationRow(row);
+        metadata.hermesGatewaySessionId = normalizedSessionId;
+        if (normalizedProfile) metadata.hermesGatewayProfile = normalizedProfile;
+        db.prepare(
+          `UPDATE conversations SET metadata = ?, updated_at = ?
+            WHERE company_id = ? AND id = ?`
+        ).run(jsonText(metadata, 'metadata', {}), now, normalizedCompanyId, normalizedConversationId);
+      }
       return conversationRow(db.prepare(
         'SELECT * FROM conversations WHERE company_id = ? AND id = ?'
       ).get(normalizedCompanyId, normalizedConversationId));
     });
+  }
+
+  function getSharedGatewaySession({ companyId, conversationId, slot }) {
+    const row = db.prepare(`SELECT s.session_id,s.profile FROM conversation_agent_sessions s
+      JOIN conversations c ON c.company_id=s.company_id AND c.id=s.conversation_id
+      WHERE s.company_id=? AND s.conversation_id=? AND s.slot=? AND c.deleted_at IS NULL`)
+      .get(requiredString(companyId, 'companyId'), requiredString(conversationId, 'conversationId'), requiredString(slot, 'slot'));
+    return row ? { sessionId: row.session_id, profile: row.profile } : {};
+  }
+
+  function listSharedGatewaySessionIds({ companyId }) {
+    return db.prepare('SELECT session_id FROM conversation_agent_sessions WHERE company_id=?')
+      .all(requiredString(companyId, 'companyId')).map((row) => row.session_id);
   }
 
   function addMember({ companyId, conversationId, principalId, principalType, role = 'member', state = 'active', joinedAt, metadata = {} }) {
@@ -2351,6 +2402,8 @@ function createConversationRepository(db) {
     mergeConversations,
     restartConversation,
     persistGatewaySessionIfEventLive,
+    getSharedGatewaySession,
+    listSharedGatewaySessionIds,
     addMember,
     listMembers,
     getMember,

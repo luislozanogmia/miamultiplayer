@@ -65,6 +65,8 @@ function resolveConversationRouting(input) {
   const selectedParticipant = (input && input.selectedParticipant) || null;
   const oneToOneBot = (input && input.oneToOneAgent) || null;
   const humanMentioned = !!(input && input.humanMentioned);
+  // A slash command runs only for the agents it tags, Mia included.
+  const command = !!(input && input.command);
   const threadRootParticipantName = String((input && input.threadRootParticipantName) || '').trim().toLowerCase();
   const manager = participants.find((participant) => participant.manager) || null;
   const workers = participants.filter((participant) => !participant.manager);
@@ -86,7 +88,7 @@ function resolveConversationRouting(input) {
   const coordinate = (agents, reason) => {
     const list = dedupe(agents).slice(0, MAX_COORDINATED);
     if (!list.length) return none(reason);
-    return { repliers: [], mode: 'coordinate', coordinating: list, includeGateway: !!manager, reason };
+    return { repliers: [], mode: 'coordinate', coordinating: list, includeGateway: !!manager && (!command || managerMentioned), reason };
   };
 
   // Private 1:1 identity is authoritative. Mentions are useful in shared
@@ -110,7 +112,8 @@ function resolveConversationRouting(input) {
   }
   if (managerMentioned && manager) return gateway('manager named -> gateway');
   if (humanMentioned || mentionsAllUsers) return none('addressed to humans');
-  if (threadRootParticipantName) {
+  // An untagged command, even in a thread, is just text in the chat.
+  if (threadRootParticipantName && !command) {
     const rootParticipant = participants.find((participant) => String(participant.name || '').toLowerCase() === threadRootParticipantName);
     if (rootParticipant) return direct(rootParticipant, 'thread root participant');
   }

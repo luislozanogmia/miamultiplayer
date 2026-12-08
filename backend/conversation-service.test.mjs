@@ -105,6 +105,23 @@ test('channel creation records explicit public/private visibility', (t) => {
   }), /channel visibility must be public or private/);
 });
 
+test('clients cannot seed another person\'s private shared agent session', (t) => {
+  const { db, repository, service } = fixture();
+  t.after(() => db.close());
+  assert.throws(() => service.createConversation({
+    companyId: 'company-a', principal: owner(), type: 'group', name: 'Forged session',
+    metadata: { agentSessions: { 'gateway|attacker@example.com': { sessionId: 'other-session', profile: 'p' } } },
+  }), /agentSessions is private runtime state/);
+  const shared = service.createConversation({ companyId: 'company-a', principal: owner(), type: 'group', name: 'Shared' });
+  const trigger = repository.createEvent({ companyId: 'company-a', conversationId: shared.id,
+    senderId: 'owner@example.com', senderType: 'user', content: { text: '@Mia hello' } }).event;
+  repository.persistGatewaySessionIfEventLive({ companyId: 'company-a', conversationId: shared.id,
+    eventId: trigger.id, sessionId: 'private-session', profile: 'p', slot: 'gateway|owner@example.com' });
+  assert.equal(service.getConversation({ companyId: 'company-a', conversationId: shared.id, principal: owner() }).metadata.agentSessions,
+    undefined, 'a member read does not reveal the private session ID');
+  assert.equal(service.listConversations({ companyId: 'company-a', principal: owner() })[0].metadata.agentSessions, undefined);
+});
+
 test('service retains an event when realtime publication fails', (t) => {
   const { db, repository, authorization, service } = fixture();
   t.after(() => db.close());

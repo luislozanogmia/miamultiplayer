@@ -114,7 +114,9 @@ function turnNote(hub) {
     'pictures): draw with CSS, inline SVG and text. The canvas is dark, with white text on a clear ground ' +
     'already set, and these colors ready: var(--accent) the gold, var(--soft) quiet text, var(--rule) ' +
     'lines, var(--panel) a raised surface. Fill the width, keep it readable from a step back, and one ' +
-    'screen tall when you can. It is yours to edit: when the person asks for a change, write the whole ' +
+    'screen tall when you can. You can move things with CSS animation (@keyframes, transitions) when motion ' +
+    'shows something a still drawing cannot: a flow, an order of steps, a change over time. Keep it short ' +
+    'and calm, one or two moving parts, and never motion for decoration alone. It is yours to edit: when the person asks for a change, write the whole ' +
     'canvas again with the change. A button on your canvas reaches you: write <button data-say="what ' +
     'pressing it means, in the person\'s words">Label</button> and a press comes to you as their next ' +
     'direction, with what they typed into any field you drew. Nothing else on the canvas does ' +

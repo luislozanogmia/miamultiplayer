@@ -13,11 +13,26 @@ function createHubBotJournal(db) {
     job_id TEXT NOT NULL, registration_id TEXT NOT NULL, claim_id TEXT NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('prepared','started','reply_ready','published','discarded')),
     reply TEXT, PRIMARY KEY(origin,owner,subject,team_id,channel_id,job_id)
+  );
+  CREATE TABLE IF NOT EXISTS hub_bot_sessions (
+    origin TEXT NOT NULL, owner TEXT NOT NULL, subject TEXT NOT NULL, team_id TEXT NOT NULL, channel_id TEXT NOT NULL,
+    registration_id TEXT NOT NULL, session_id TEXT NOT NULL, profile TEXT NOT NULL,
+    PRIMARY KEY(origin,owner,subject,team_id,channel_id,registration_id)
   );`);
   const scope = s => [s.origin,s.owner,s.subject,s.teamId,s.channelId];
   const where = 'origin=? AND owner=? AND subject=? AND team_id=? AND channel_id=?';
   const getRun = (s,jobId) => db.prepare(`SELECT * FROM hub_bot_runs WHERE ${where} AND job_id=?`).get(...scope(s),jobId);
   return {
+    // The session a company bot keeps for this person's slash commands in one
+    // channel, so a later "/goal pause" reaches the goal it set.
+    commandSession(s,registrationId) {
+      return db.prepare(`SELECT session_id,profile FROM hub_bot_sessions WHERE ${where} AND registration_id=?`).get(...scope(s),registrationId) || null;
+    },
+    saveCommandSession(s,registrationId,sessionId,profile) {
+      db.prepare(`INSERT INTO hub_bot_sessions VALUES (?,?,?,?,?,?,?,?)
+        ON CONFLICT(origin,owner,subject,team_id,channel_id,registration_id) DO UPDATE SET session_id=excluded.session_id,profile=excluded.profile`)
+        .run(...scope(s),registrationId,String(sessionId),String(profile));
+    },
     // `known` is the id this bot already has in the company's marketplace.
     bind(s,bot,known) {
       return db.transaction(() => {

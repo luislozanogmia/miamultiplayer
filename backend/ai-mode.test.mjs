@@ -109,6 +109,8 @@ test('the turn note tells Mia about nine cards and her own canvas', () => {
   assert.match(note, /Three to nine cards, shown three in a row/);
   assert.match(note, /```canvas/);
   assert.match(note, /No scripts, and nothing from outside/);
+  assert.match(note, /You can move things with CSS animation/);
+  assert.match(note, /never motion for decoration alone/);
   assert.match(note, /Never build a page as a file and open it in the browser to show something you made/);
 });
 

@@ -9,6 +9,17 @@ automatically through the in-app updater.
 
 ## [Unreleased]
 
+## [0.3.15] — 2026-12-08
+
+### Added
+- Mia can use her app and browser tools, and suggest bot setup, when you tag her in a chat you wrote to outside her own chat. Tagged slash commands reach only the named agents, with a separate continuing session for each person in shared chats.
+- Company channel goals and loops post later updates in that channel with the matching Hub release. Flow canvas animation respects reduced motion settings.
+
+### Fixed
+- Linux packages install with files readable by each local user.
+- Folder approvals in shared chats belong to the person who approved them. Shared agent session IDs stay in private app storage and cannot be supplied through chat metadata.
+- A stopped or expired company goal or loop promptly stops its local work, including browser access. A second goal must wait until the current one stops.
+
 ## [0.3.14] — 2026-12-03
 
 ### Added

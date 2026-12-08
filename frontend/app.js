@@ -15069,8 +15069,9 @@
     var openApproval = openAskBeforeDoRequest(roomId);
     if(openApproval && window.MiaChatScroll) window.MiaChatScroll.revealRequest(state, openApproval.id);
     updateChatSuggestions(roomId);
-    if(chatWs.activeKind === 'agent' && isMiaOrchestrator(chatWs.activeLabel)) syncMiaBotSetupRequest(roomId, state);
-    var botDraftFlow = chatWs.activeKind === 'agent' && isMiaOrchestrator(chatWs.activeLabel) ? state.botDraft : null;
+    // Mia's bot setup card opens in whichever chat she was asked in.
+    syncMiaBotSetupRequest(roomId, state);
+    var botDraftFlow = state.botDraft || null;
     // Older pages are still there, so "no messages" would not be true yet.
     if(inHubRoom() && !state.messages.length && !state.thinking && state.historyCursor){
       replaceChatTimeline(thread, roomId, state, chatHistoryControlHtml(state), options);
@@ -18277,7 +18278,7 @@
       if(plainYes || plainNo) return answered.then(function(){ return {status: 200}; });
     }
     if(!threadRootId && !preparedAttachment && /^\/clear$/i.test(String(text || '').trim())){
-      if(!composerSlashCommands().length){
+      if(!ownAgentChat()){
         showBenchToast('/clear starts a new conversation in Mia and bot chats.');
         return Promise.resolve({status: 400});
       }
@@ -18297,8 +18298,8 @@
     // setup card (see syncMiaBotSetupRequest). While the card is drafting or
     // creating, wait; an unsubmitted card closes when the user moves on.
     var sendRoomId = boundRoomId || chatWs.activeRoomId;
-    if(!threadRootId && !preparedAttachment && chatWs.activeKind === 'agent'
-      && isMiaOrchestrator(chatWs.activeLabel, 'gateway')){
+    // The card can be open in any chat where Mia was asked for a bot.
+    if(!threadRootId && !preparedAttachment && chatRoomState(sendRoomId).botDraft){
       var draftFlow = chatRoomState(sendRoomId).botDraft;
       if(draftFlow && (miaBotDraftBusy(draftFlow) || draftFlow.creation && draftFlow.phase === 'review')){
         return Promise.resolve({status: 409, data: {botSetup: true, message:'Finish the current bot creation first.'}});
@@ -18309,7 +18310,7 @@
     return sendNativeConversationEvent(text, threadRootId, preparedAttachment, sendRoomId);
   }
 
-  /* ============ CHAT: building a bot from Mia's chat ============
+  /* ============ CHAT: building a bot from a chat with Mia ============
      Mia's model decides when the user wants a bot: her reply then carries a
      pending metadata.botSetupRequest. /api/bots/interpret turns it into an
      editable review card in this chat. A new message dismisses an
@@ -18902,8 +18903,10 @@
   }
 
   // Slash commands the composer offers. Hermes runs goal/loop/compact on
-  // the chat's own session (Mia's, or a bot's own chat); /clear is a composer action that starts a
-  // new conversation and never reaches the backend.
+  // the agent's session: in Mia's or a bot's own chat as typed, anywhere else
+  // for each agent tagged before the command ("@bot1 /goal …"). /clear is a
+  // composer action that starts a new conversation and never reaches the
+  // backend.
   var COMPOSER_SLASH_COMMANDS = [
     {name: 'goal', args: '<what to achieve>', desc: 'Keep working until it is done'},
     {name: 'loop', args: '[5m] <what to repeat>', desc: 'Repeat this on a timer while Mia is open'},
@@ -18944,7 +18947,9 @@
   // composer. Both keep working after the user leaves the chat, so their
   // controls stay in reach.
   function renderGoalChip(){
-    var offered = chatWs.activeKind === 'agent' && composerSlashCommands().length;
+    // Elsewhere several agents can each hold a goal; there you steer one by
+    // tagging it ("@bot1 /goal pause").
+    var offered = ownAgentChat();
     var goal = offered ? roomGoalState(chatWs.activeRoomId) : null;
     var loop = offered ? roomGoalState(chatWs.activeRoomId, 'loop') : null;
     var live = function(state, title){ return !!(state && title && (state.status === 'active' || state.status === 'paused')); };
@@ -18981,29 +18986,36 @@
     return (chatWs.nativeConversations || []).filter(function(item){ return item.id === chatWs.activeRoomId; })[0] || null;
   }
 
-  // Mia's chat and a bot's own chat keep one Hermes session, so every
-  // command works there. Other rooms: none.
-  function composerSlashCommands(){
+  // Mia's chat and a bot's own chat: every command, untagged. Any other chat
+  // on this computer: the agent commands, after a tag. Company channels run
+  // bots through the Hub, which does not take commands.
+  function ownAgentChat(){
     var conversation = activeConversationRecord();
-    if(!conversation || chatWs.activeKind !== 'agent') return [];
-    if(isNativeMiaConversation(conversation)) return COMPOSER_SLASH_COMMANDS;
-    var metadata = conversation.metadata || {};
-    if(conversation.type === 'bot' && metadata.botId) return COMPOSER_SLASH_COMMANDS;
-    return [];
+    if(!conversation || chatWs.activeKind !== 'agent') return false;
+    if(isNativeMiaConversation(conversation)) return true;
+    return conversation.type === 'bot' && !!(conversation.metadata || {}).botId;
+  }
+  function composerSlashCommands(){
+    if(ownAgentChat()) return COMPOSER_SLASH_COMMANDS;
+    if(!activeConversationRecord() || inHubRoom()) return [];
+    return COMPOSER_SLASH_COMMANDS.filter(function(command){ return command.name !== 'clear'; });
   }
 
-  // "/" at the start of the draft, followed only by the command name so far.
+  // "/" at the start of the draft, or after its tags ("@bot1 /"), followed
+  // only by the command name so far. Outside an agent's own chat a command
+  // needs a tag; untagged it is just text in the chat.
   function slashTriggerAt(input){
     var caret = input.selectionStart == null ? input.value.length : input.selectionStart;
-    var match = /^\/([a-z]*)$/i.exec(input.value.slice(0, caret));
+    var match = /^((?:@[^\/\n]*?\s+)?)\/([a-z]*)$/i.exec(input.value.slice(0, caret));
     if(!match || input.value.slice(caret).trim()) return null;
-    return {query: match[1].toLowerCase()};
+    if(!match[1] && !ownAgentChat()) return null;
+    return {query: match[2].toLowerCase(), tags: match[1]};
   }
 
-  // A draft that is one of Hermes' commands, so the backend runs it as a
-  // command instead of handing "/goal …" to the model as text.
+  // A draft that is one of Hermes' commands, tagged or not, so the backend
+  // runs it as a command instead of handing "/goal …" to the model as text.
   function composerHermesCommand(text){
-    var match = /^\/([a-z]+)(?:\s|$)/i.exec(String(text || '').trim());
+    var match = /^(?:@[^\/\n]*?\s+)?\/([a-z]+)(?:\s|$)/i.exec(String(text || '').trim());
     return match && HERMES_SLASH_COMMAND_NAMES.indexOf(match[1].toLowerCase()) !== -1 ? match[1].toLowerCase() : null;
   }
 
@@ -19017,6 +19029,7 @@
     chatMention.matches = commands;
     if(chatMention.query !== trigger.query) chatMention.highlight = 0;
     chatMention.query = trigger.query;
+    chatMention.slashTags = trigger.tags || '';
     var pop = el('#chatMentionPopover');
     if(pop) pop.classList.add('open');
     positionMentionPopover();
@@ -19044,7 +19057,7 @@
   function selectSlashCommand(command){
     var input = el('#ccInput');
     if(!command || !input) return false;
-    input.value = '/' + command.name + (command.args ? ' ' : '');
+    input.value = (chatMention.slashTags || '') + '/' + command.name + (command.args ? ' ' : '');
     closeMentionPopover();
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);

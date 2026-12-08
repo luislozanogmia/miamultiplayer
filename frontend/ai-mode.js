@@ -273,7 +273,9 @@ function readCards(body){
 // Mia's canvas: a view she draws herself when cards are not the best way to show it. It lives in a
 // frame that runs no scripts and loads nothing from outside.
 var CANVAS_BASE='<!doctype html><meta charset="utf-8"><style>:root{color-scheme:dark;--accent:#E3A61B;--soft:rgba(255,255,255,.62);--rule:rgba(255,255,255,.16);--panel:rgba(255,255,255,.06)}'+
-  'html{background:#14120f}body{margin:0;padding:18px;color:#fff;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}*{box-sizing:border-box}button,[data-say],[role=button]{cursor:pointer}</style>';
+  'html{background:#14120f}body{margin:0;padding:18px;color:#fff;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}*{box-sizing:border-box}button,[data-say],[role=button]{cursor:pointer}'+
+  // Reduced motion settles each animation on its last frame at once, so what it reveals still shows.
+  '@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-delay:0s!important;animation-iteration-count:1!important;transition-duration:.01ms!important;transition-delay:0s!important}}</style>';
 var canvas={el:null,src:'',at:0,timer:null};
 function readCanvas(text){
   text=String(text||'');
