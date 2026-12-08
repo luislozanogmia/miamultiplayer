@@ -272,8 +272,14 @@ function createHubBotClient({db,dataDirectory,getBot,listBots,bundleSkills=()=>[
       // the Hub says it was stopped, its week ended or it reached its limit.
       const command=['goal','loop','compact','compress'].includes(claim.command)?{
         name:claim.command,
+        key:JSON.stringify([s.origin,s.owner,s.subject,s.teamId,s.channelId,run.registration_id]),
         session:()=>journal.commandSession(s,run.registration_id),
         saveSession:(sessionId,profile)=>journal.saveCommandSession(s,run.registration_id,sessionId,profile),
+        status:async()=>{
+          if(!localIdentityValid(s)) return {active:false};
+          return withFreshToken(s,initialToken,used=>requestHub(s.origin,used,'GET',base(s)+'/bot-dispatches/'+run.job_id+'/status',undefined,fetcher));
+        },
+        cancel:async()=>withFreshToken(s,initialToken,used=>requestHub(s.origin,used,'POST',base(s)+'/bot-dispatches/'+run.job_id+'/cancel',{},fetcher)),
         followup:async(text,provider)=>{
           if(!localIdentityValid(s)) return 'ended';
           try {

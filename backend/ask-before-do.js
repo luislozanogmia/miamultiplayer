@@ -222,18 +222,25 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
   const sessions = new Map();
   const requests = new Map();
   const open = new Map();
-  // Folders of the person's own files they let Mia use, per chat. A yes lasts
-  // for that chat until Mia restarts; turning ask-before-do off needs none.
+  // Folders of the person's own files they let Mia use, per person and chat.
+  // A yes lasts for that person's chat until Mia restarts.
   const folderGrants = new Map();
   const MAX_FOLDER_GRANT_CHATS = 500;
 
+  function folderGrantKey(state) {
+    const requester = String(state.requester || '').trim().toLowerCase();
+    if (!requester) return null;
+    return JSON.stringify([requester, String(state.conversationId || state.scope || '')]);
+  }
+
   function folderGranted(state, folder) {
-    const granted = folderGrants.get(String(state.conversationId || state.scope || ''));
+    const key = folderGrantKey(state);
+    const granted = key && folderGrants.get(key);
     return !!(folder && granted && granted.has(folder));
   }
   function grantFolder(state, folder) {
-    if (!folder) return;
-    const chat = String(state.conversationId || state.scope || '');
+    const chat = folderGrantKey(state);
+    if (!folder || !chat) return;
     if (!folderGrants.has(chat) && folderGrants.size >= MAX_FOLDER_GRANT_CHATS) folderGrants.delete(folderGrants.keys().next().value);
     if (!folderGrants.has(chat)) folderGrants.set(chat, new Set());
     folderGrants.get(chat).add(folder);

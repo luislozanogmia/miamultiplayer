@@ -310,13 +310,16 @@ test('each agent keeps its own session per person in a shared chat, cleared on r
   save('agent-1|owner', 's1');
   save('agent-2|owner', 's2');
   const saved = save('gateway|owner', 's3');
-  assert.deepEqual(saved.metadata.agentSessions, {
-    'agent-1|owner': { sessionId: 's1', profile: 'p' },
-    'agent-2|owner': { sessionId: 's2', profile: 'p' },
-    'gateway|owner': { sessionId: 's3', profile: 'p' },
-  });
+  assert.equal(saved.metadata.agentSessions, undefined, 'session IDs are never public chat metadata');
+  const get = (slot) => repository.getSharedGatewaySession({ companyId: 'company-a', conversationId: record.id, slot });
+  assert.deepEqual(get('agent-1|owner'), { sessionId: 's1', profile: 'p' });
+  assert.deepEqual(get('agent-2|owner'), { sessionId: 's2', profile: 'p' });
+  assert.deepEqual(get('gateway|owner'), { sessionId: 's3', profile: 'p' });
+  assert.deepEqual(get('gateway|attacker'), {}, 'another person cannot reuse the saved slot');
+  assert.deepEqual(repository.listSharedGatewaySessionIds({ companyId: 'company-a' }).sort(), ['s1','s2','s3']);
   assert.equal(saved.metadata.hermesGatewaySessionId, undefined, 'the chat\'s own slot is untouched');
   repository.restartConversation({ companyId: 'company-a', id: record.id });
   const restarted = repository.getConversation({ companyId: 'company-a', id: record.id });
   assert.equal(restarted.metadata.agentSessions, undefined);
+  assert.deepEqual(get('gateway|owner'), {}, 'restart removes private shared sessions');
 });

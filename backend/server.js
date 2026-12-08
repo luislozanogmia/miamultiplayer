@@ -87,6 +87,7 @@ const {
   runSlashCommandViaHermesGateway,
   readHermesGatewaySessionControl,
   cancelHermesGatewayTurn,
+  interruptHermesGatewaySession,
   setHermesGatewaySessionEventHandler,
   steerHermesGatewaySession,
   getHermesGatewayModelOptions,
@@ -1445,12 +1446,21 @@ async function runSharedBotTurn({ owner, bot, trigger, contextText, history, cha
     // The run's Hermes session may use this computer's browser for its owner,
     // the same as their own bot chats; see /api/browser/actor.
     const runSessions = [];
+    let approvalsBound = false;
+    let cleaned = false;
+    const cleanupRun = () => {
+      if (cleaned) return;
+      cleaned = true;
+      runSessions.forEach((id) => sharedBotRunSessions.delete(id));
+      if (approvalsBound) approvals.end();
+    };
     const ownBrowser = !!(asker && asker.own) && !EFFECTIVE_RELEASE_PROFILE.agentSearchOnly;
     const approvals = ownBrowser ? await sharedRunAskBeforeDo({ owner, asker, channel, sharedBot }) : null;
     const onSession = (session) => {
       const id = String(session && session.sessionId || '');
       if (!id) return;
-      if (approvals) approvals.bind(session);
+      if (sharedBotRunSessions.has(id)) return;
+      if (approvals) { approvals.bind(session); approvalsBound = true; }
       runSessions.push(id);
       // The person's own copy of this bot, when there is one, so its pages
       // join the same tab group as in their own chat with it.
@@ -1520,8 +1530,12 @@ async function runSharedBotTurn({ owner, bot, trigger, contextText, history, cha
       },
       signal,
     };
-    const turn = await (command ? runSharedBotCommand(turnArgs, command, providerLabel) : runBotReplyTurn(turnArgs))
-      .finally(() => { runSessions.forEach((id) => sharedBotRunSessions.delete(id)); if (approvals) approvals.end(); });
+    let turn;
+    try {
+      turn = await (command ? runSharedBotCommand(turnArgs, command, providerLabel, cleanupRun) : runBotReplyTurn(turnArgs));
+    } finally {
+      if (!command || !runSessions.some((id) => hubCommandSessions.has(id))) cleanupRun();
+    }
     return {
       text: cleanBotReplyText(sharedBot.name, turn.rawReply).text,
       provider: providerLabel,
@@ -1532,7 +1546,13 @@ async function runSharedBotTurn({ owner, bot, trigger, contextText, history, cha
 // the session it keeps for this person in that channel (hub-bot-client), so a
 // later "/goal pause" reaches the same goal. A goal or loop keeps working
 // after this reply; its later turns go to the channel as follow-ups.
-async function runSharedBotCommand(args, command, providerLabel) {
+async function runSharedBotCommand(args, command, providerLabel, cleanupRun) {
+  const { withHubCommandLock } = require('./hub-live-command-monitor');
+  return withHubCommandLock(command.key || JSON.stringify([args.senderLabel,args.agent.id]),
+    () => runSharedBotCommandLocked(args, command, providerLabel, cleanupRun));
+}
+
+async function runSharedBotCommandLocked(args, command, providerLabel, cleanupRun) {
   const parsed = parseSlashCommandText(args.message);
   if (!parsed || parsed.name !== command.name) return runBotReplyTurn(args);
   const { onSession, ...rest } = args.inferenceOptions;
@@ -1542,28 +1562,68 @@ async function runSharedBotCommand(args, command, providerLabel) {
   const sessionKey = nativeBotSessionKey(options.profile,
     buildHermesTaskPrompt(args.agent, [], '', args.senderLabel, '', [], false, args.globalInstructions));
   const saved = command.session();
+  const controlWord = parsed.arg.split(/\s+/)[0].toLowerCase();
+  const isControl = parsed.name === 'goal'
+    ? ['status','pause','resume','clear','stop'].includes(controlWord)
+    : parsed.name === 'loop' && ['status','pause','resume','stop','clear'].includes(controlWord);
+  const previous = saved && [...hubCommandSessions.values()].find((entry) => entry.storedSessionId === saved.session_id);
+  if (previous && !isControl) {
+    return { rawReply: 'Stop the current goal or loop before starting another one for this bot here.', artifacts: [] };
+  }
   let notice = '';
+  let liveSessionId = '';
+  let liveRecord = null;
+  const commandOptions = previous && isControl ? previous.options : options;
+  const commandProfile = previous && isControl ? saved.profile : sessionKey;
   bindNativeHermesSessionEvents();
-  const result = await runSlashCommandViaHermesGateway({
-    storedSessionId: saved && saved.profile === sessionKey ? saved.session_id : null,
+  let result;
+  try {
+    result = await runSlashCommandViaHermesGateway({
+    storedSessionId: previous && isControl ? previous.storedSessionId
+      : saved && saved.profile === sessionKey ? saved.session_id : null,
     seedMessages: args.seedMessages(buildHermesTaskPrompt(args.agent, [], '', args.senderLabel, args.platformContext,
       args.googleRefs, false, args.globalInstructions)),
     title: args.agent.name || 'Company bot',
-    options,
+    options: commandOptions,
     name: parsed.name,
     arg: parsed.arg,
     onSession: (session) => {
       if (onSession) onSession(session);
-      if (session.storedSessionId) command.saveSession(session.storedSessionId, sessionKey);
-      if (NATIVE_CONTROL_COMMANDS.includes(parsed.name)) {
-        hubCommandSessions.set(String(session.sessionId), { name: parsed.name, agentName: args.agent.name,
-          followup: command.followup, provider: providerLabel, storedSessionId: session.storedSessionId, options });
+      if (session.storedSessionId) command.saveSession(session.storedSessionId, commandProfile);
+      if (NATIVE_CONTROL_COMMANDS.includes(parsed.name) && !isControl) {
+        liveSessionId = String(session.sessionId);
+        if (hubCommandSessions.has(liveSessionId)) throw new Error('live_command_already_running');
+        liveRecord = { name: parsed.name, agentName: args.agent.name,
+          followup: command.followup, status: command.status, cancel: command.cancel, cleanupRun,
+          provider: providerLabel, storedSessionId: session.storedSessionId, options };
+        hubCommandSessions.set(liveSessionId, liveRecord);
       }
     },
     // "Goal set …" comes first, then the goal's first turn.
     onNotice: (text) => { notice = String(text || '').trim(); },
     signal: args.signal,
-  });
+    });
+  } catch (error) {
+    if (liveSessionId && hubCommandSessions.get(liveSessionId) === liveRecord) hubCommandSessions.delete(liveSessionId);
+    throw error;
+  }
+  if (liveSessionId) {
+    const live = hubCommandSessions.get(liveSessionId);
+    if (result?.commandError || !live) {
+      if (hubCommandSessions.get(liveSessionId) === liveRecord) hubCommandSessions.delete(liveSessionId);
+    } else {
+      live.monitor = require('./hub-live-command-monitor').createHubLiveCommandMonitor({
+        status: live.status,
+        stop: () => stopHubCommand(liveSessionId, live),
+      });
+    }
+  }
+  if (previous && isControl && !result?.commandError && ['clear','stop'].includes(controlWord)) {
+    const priorSessionId = [...hubCommandSessions.entries()].find(([, entry]) => entry === previous)?.[0];
+    try { await previous.cancel(); }
+    catch (_) { console.warn('[team-bot] cleared locally; Hub cancellation will expire its run'); }
+    if (priorSessionId) finishHubCommand(priorSessionId, previous);
+  }
   return { rawReply: [notice, result && result.text].filter(Boolean).join('\n\n'), artifacts: [] };
 }
 
@@ -1571,21 +1631,48 @@ async function runSharedBotCommand(args, command, providerLabel) {
 // carries on (runSharedBotCommand).
 const hubCommandSessions = new Map();
 
+async function stopHubCommand(sessionId, command) {
+  if (hubCommandSessions.get(sessionId) !== command) return true;
+  if (command.stopPromise) return command.stopPromise;
+  command.stopPromise = stopHubCommandNow(sessionId, command);
+  try { return await command.stopPromise; }
+  finally { command.stopPromise = null; }
+}
+
+async function stopHubCommandNow(sessionId, command) {
+  try {
+    const interrupted = await interruptHermesGatewaySession(sessionId);
+    if (interrupted && !['interrupted', 'not_interrupted'].includes(interrupted.status)) return false;
+    const result = await runSlashCommandViaHermesGateway({
+      storedSessionId: command.storedSessionId, seedMessages: [],
+      title: command.agentName || 'Company bot', options: command.options,
+      name: command.name, arg: command.name === 'goal' ? 'clear' : 'stop',
+    });
+    if (result?.commandError) return false;
+    hubCommandSessions.delete(sessionId);
+    command.monitor?.close();
+    command.cleanupRun();
+    return true;
+  } catch (_) {
+    console.warn('[team-bot] could not stop an ended ' + command.name + '; retrying');
+    return false;
+  }
+}
+
+function finishHubCommand(sessionId, command) {
+  if (hubCommandSessions.get(sessionId) !== command) return;
+  hubCommandSessions.delete(sessionId);
+  command.monitor?.close();
+  command.cleanupRun();
+}
+
 // Posts a later goal or loop turn to its company channel. Once the Hub says
 // the command ended (stopped, a week old, or at its limit), the goal or loop
 // is cleared here too so it stops working.
 async function postHubCommandFollowup(sessionId, command, text) {
   const outcome = await command.followup(text, command.provider).catch(() => 'missed');
   if (outcome !== 'ended' || hubCommandSessions.get(sessionId) !== command) return;
-  hubCommandSessions.delete(sessionId);
-  await runSlashCommandViaHermesGateway({
-    storedSessionId: command.storedSessionId,
-    seedMessages: [],
-    title: command.agentName || 'Company bot',
-    options: command.options,
-    name: command.name,
-    arg: command.name === 'goal' ? 'clear' : 'stop',
-  }).catch(() => console.warn('[team-bot] could not end a stopped ' + command.name));
+  await stopHubCommand(sessionId, command);
 }
 
 function nativeConversationPrincipal(email, workspaceId = DEFAULT_WORKSPACE_ID) {
@@ -2586,11 +2673,9 @@ app.post('/api/dev/clean-slate', requireLocalDevelopment, requireAuth, async (re
   // go so the reset can delete them too.
   const storedGatewaySessionIds = nativeConversationRepository
     .listConversations({ companyId, includeDeleted: true, limit: 1000 })
-    .flatMap((conversation) => [
-      conversation.metadata && conversation.metadata.hermesGatewaySessionId,
-      ...Object.values((conversation.metadata && conversation.metadata.agentSessions) || {}).map((entry) => entry && entry.sessionId),
-    ])
-    .filter(Boolean);
+    .map((conversation) => conversation.metadata && conversation.metadata.hermesGatewaySessionId)
+    .filter(Boolean)
+    .concat(nativeConversationRepository.listSharedGatewaySessionIds({ companyId }));
   const legacySoloRooms = ['department_rooms', 'dm_rooms'].flatMap((table) =>
     db.loadAll(conn, table)
       .filter((record) => sameOwner(record, owner) && workspaceIdForRecord(record) === 'solo')
@@ -8156,9 +8241,10 @@ function sharedSessionSlot(agentKey, person) {
   return `${agentKey}|${String(person || '').trim().toLowerCase()}`;
 }
 function sharedSession(conversation, slot) {
-  const sessions = conversation && conversation.metadata && conversation.metadata.agentSessions;
-  const entry = slot && sessions && typeof sessions === 'object' ? sessions[slot] : null;
-  return entry && typeof entry === 'object' ? entry : {};
+  if (!conversation || !slot) return {};
+  return nativeConversationRepository.getSharedGatewaySession({
+    companyId: conversation.companyId, conversationId: conversation.id, slot,
+  });
 }
 
 // A bot keeps one Hermes session in its own chat (the one its sender
@@ -8621,6 +8707,9 @@ async function handleNativeHermesSessionEvent(sessionId, kind, data) {
   // word, not each "↻ Continuing" line: those would use up its follow-ups.
   if (hubCommand) {
     if (text && !(metadata.goalStatus && !metadata.goalFinal)) await postHubCommandFollowup(String(sessionId), hubCommand, text);
+    if ((metadata.goalStatus && metadata.goal === null) || (metadata.loopStatus && metadata.loop === null)) {
+      finishHubCommand(String(sessionId), hubCommand);
+    }
     return;
   }
   const conversation = nativeConversationRepository.getConversation({ companyId: target.companyId, id: target.conversationId });
@@ -9487,10 +9576,10 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
   const parentEventId = nativeReplyParentEventId(trigger);
   const agent = nativeDispatchActor(dispatch, conversation, trigger);
   const globalInstructions = promptInstructions(isGatewayAgent ? trigger.senderId : ownerOf(agent));
-  // One scope per conversation and actor: a bot outside its own chat gets a new
-  // Hermes session each turn, and the yes arrives on the next one.
+  // Keep each person's approvals separate when they address the same actor
+  // in a shared conversation.
   const bindAskBeforeDoTurn = (session) => askBeforeDoGate?.bindTurn(session, {
-    scope: `${conversation.id}:${agent.id || 'mia'}`,
+    scope: `${conversation.id}:${agent.id || 'mia'}:${String(trigger.senderId || '').trim().toLowerCase()}`,
     enabled: globalInstructions.bot.askBeforeDo,
     requester: trigger.senderId,
     conversationId: conversation.id,

@@ -542,6 +542,24 @@ test('a folder yes in one chat does not open it in another chat', async () => {
   assert.equal(gate.decide({ sessionId: 'other', summary: 'Use your files in ~/Downloads (for the rest of this chat)', fingerprint: 'ls2', folderKey: downloads }).allow, false);
 });
 
+test('a folder yes in a shared chat belongs only to the person who approved it', async () => {
+  const context = bound();
+  const { gate, turn } = context;
+  const downloads = 'd'.repeat(64);
+  const look = (sessionId, fingerprint) => gate.decide({ sessionId, category: 'files',
+    summary: 'Use your files in ~/Downloads (for the rest of this chat)', fingerprint, folderKey: downloads });
+  turn('a@example.com');
+  const first = look('stored', 'a-list');
+  await asking(context, first.message, ({ id }) => gate.answer({ id, requester: 'a@example.com', approved: true }));
+  assert.equal(look('stored', 'a-read').allow, true);
+
+  gate.bindTurn({ sessionId: 'b-session' }, { scope: 'c1:bot:b@example.com', conversationId: 'c1',
+    enabled: true, requester: 'b@example.com', present: async () => async () => {} });
+  assert.equal(look('b-session', 'b-read').allow, false, 'another member must approve their own files');
+  turn('a@example.com');
+  assert.equal(look('stored', 'a-later').allow, true, 'the original member keeps their chat grant');
+});
+
 test('the card for a folder of the person\'s own files reads as written', () => {
   assert.equal(approvalCard('Use your files in ~/Downloads (for the rest of this chat)').line,
     'Use your files in ~/Downloads (for the rest of this chat)');

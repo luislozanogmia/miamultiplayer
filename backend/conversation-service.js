@@ -19,6 +19,9 @@ function conversationMetadata(type, metadata) {
   const result = metadata && typeof metadata === 'object' && !Array.isArray(metadata)
     ? { ...metadata }
     : {};
+  if (Object.prototype.hasOwnProperty.call(result, 'agentSessions')) {
+    invalidInput('agentSessions is private runtime state');
+  }
   if (result.teamWorkspace !== undefined) {
     // A company's bot chat, or your own chat with Mia in that company.
     if ((type !== 'bot' && type !== 'agent') || typeof result.teamWorkspace !== 'string' || !TEAM_WORKSPACE_PATTERN.test(result.teamWorkspace)) {

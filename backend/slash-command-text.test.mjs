@@ -23,13 +23,14 @@ test('anything else stays a message', () => {
 test('a company channel command runs on the kept session, and only a live goal or loop posts follow-ups', async () => {
   const fs = await import('node:fs');
   const server = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
-  assert.match(server, /const turn = await \(command \? runSharedBotCommand\(turnArgs, command, providerLabel\) : runBotReplyTurn\(turnArgs\)\)/);
-  assert.match(server, /storedSessionId: saved && saved\.profile === sessionKey \? saved\.session_id : null,/);
-  assert.match(server, /if \(session\.storedSessionId\) command\.saveSession\(session\.storedSessionId, sessionKey\);/);
-  assert.match(server, /if \(NATIVE_CONTROL_COMMANDS\.includes\(parsed\.name\)\) \{\s*hubCommandSessions\.set\(/);
+  assert.match(server, /withHubCommandLock\(command\.key/);
+  assert.match(server, /previous && isControl \? previous\.storedSessionId/);
+  assert.match(server, /command\.saveSession\(session\.storedSessionId, commandProfile\)/);
+  assert.match(server, /hubCommandSessions\.set\(liveSessionId, liveRecord\)/);
+  assert.match(server, /createHubLiveCommandMonitor\(/);
   // "↻ Continuing" progress stays out of the channel; the final word goes in.
   assert.match(server, /if \(text && !\(metadata\.goalStatus && !metadata\.goalFinal\)\) await postHubCommandFollowup\(/);
   // Once the Hub ends the command, the goal or loop is cleared here too.
-  assert.match(server, /if \(outcome !== 'ended' \|\| hubCommandSessions\.get\(sessionId\) !== command\) return;\s*hubCommandSessions\.delete\(sessionId\);/);
+  assert.match(server, /if \(outcome !== 'ended' \|\| hubCommandSessions\.get\(sessionId\) !== command\) return;\s*await stopHubCommand\(sessionId, command\);/);
   assert.match(server, /arg: command\.name === 'goal' \? 'clear' : 'stop',/);
 });

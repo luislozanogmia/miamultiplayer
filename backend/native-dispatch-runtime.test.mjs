@@ -192,7 +192,7 @@ test('shared channel bot runs reuse the Solo bot turn and reply cleaning', () =>
   const start = source.indexOf("app.use('/api/hub-bots'");
   const hub = source.slice(start, source.indexOf('\nfunction nativeConversationPrincipal(', start));
   assert.match(hub, /await turnWorkspaceContext\(owner,/);
-  assert.match(hub, /await \(command \? runSharedBotCommand\(turnArgs, command, providerLabel\) : runBotReplyTurn\(turnArgs\)\)/);
+  assert.match(hub, /command \? runSharedBotCommand\(turnArgs, command, providerLabel, cleanupRun\) : runBotReplyTurn\(turnArgs\)/);
   assert.match(hub, /googleWriteAuthorized: false/);
   assert.match(hub, /text: cleanBotReplyText\(sharedBot\.name, turn\.rawReply\)\.text/);
   assert.doesNotMatch(hub, /scheduleInference\(|buildBotContext\(/);
