@@ -7,13 +7,13 @@ import {join} from 'node:path';
 const require=createRequire(import.meta.url),Database=require('better-sqlite3');
 const {createHubBotClient,runLabel,withRunLabel,withoutRunLabel,REPLY_BYTES}=require('./hub-bot-client');
 const owner='local-user@localhost',teamId='a'.repeat(32),channelId='c'.repeat(32),jobId='d'.repeat(32);
-function fixture(t,{replyFailures=0,revokeDuringRun=false,smallPages=false,removeDuringHistory=false,ownRequest=false,replyText='A distinct bot reply',displayName='',priorBotBody='',channelKind='channel',memberIds=['user_owner','user_human']}={}) {
+function fixture(t,{replyFailures=0,revokeDuringRun=false,smallPages=false,removeDuringHistory=false,ownRequest=false,replyText='A distinct bot reply',displayName='',priorBotBody='',channelKind='channel',memberIds=['user_owner','user_human'],command=null,followupStatus=200}={}) {
   const db=new Database(':memory:');t.after(()=>db.close());
   const dataDirectory=mkdtempSync(join(tmpdir(),'mia-hub-execution-'));
   writeFileSync(join(dataDirectory,'hub-connection.json'),JSON.stringify({url:'https://hub.example.test'}));
   let registration,claim,reply,revoked=false,runs=0,botAvailable=true;
   const triggerSequence=smallPages?40:2;
-  const received=[];
+  const received=[],followups=[];
   const response=(body,status=200)=>new Response(JSON.stringify(body),{status});
   const client=createHubBotClient({db,dataDirectory,isOwnerActive:()=>true,checkIntervalMs:5,retryDelayMs:1,tokenWaitMs:50,tokenPollMs:5,log:()=>{},
     getAccountIdentity:()=>({subject:'user_owner',email:'owner@example.test',issuer:'https://clerk.miamultiplayer.com'}),
@@ -36,7 +36,7 @@ function fixture(t,{replyFailures=0,revokeDuringRun=false,smallPages=false,remov
       if(url.endsWith('/claim')) {
         if(revoked) return response({error:'not_found'},404);
         claim=body.claimId;
-        return response({id:jobId,botId:registration.id,triggerSequence,requesterId:ownRequest?'user_owner':'user_human',executorId:'user_owner',botName:'Helper',definition:{version:1,instructions:'Approved shared purpose'},deadline:9999999999});
+        return response({id:jobId,botId:registration.id,triggerSequence,requesterId:ownRequest?'user_owner':'user_human',executorId:'user_owner',botName:'Helper',definition:{version:1,instructions:'Approved shared purpose'},deadline:9999999999,...(command?{command}:{})});
       }
       if(url.includes('/messages/after/')) {
         if(removeDuringHistory) botAvailable=false;
@@ -54,9 +54,10 @@ function fixture(t,{replyFailures=0,revokeDuringRun=false,smallPages=false,remov
         if(replyFailures-->0) return response({error:'service_unavailable'},503);
         assert.equal(body.claimId,claim);reply=body.text;return response({id:'e'.repeat(32),sequence:3});
       }
+      if(url.endsWith('/followup')) {followups.push({url,body});return followupStatus===200?response({id:body.id,sequence:4}):response({error:'dispatch_cancelled'},followupStatus);}
       throw new Error('Unexpected route');
     }});
-  return {client,input:{teamId,channelId,localBotId:'local',jobId},received,runs:()=>runs,reply:()=>reply};
+  return {client,input:{teamId,channelId,localBotId:'local',jobId},received,followups,runs:()=>runs,reply:()=>reply};
 }
 
 test('explicit approval executes once as approving participant for a handed-off request and retries delivery without inference',async t=>{
@@ -190,4 +191,33 @@ test('the bot turn uses the owner\'s Bot Instructions only for a private chat, e
   const start=server.indexOf('async function runSharedBotTurn(');
   const body=server.slice(start,server.indexOf('\n}\n',start));
   assert.match(body,/globalInstructions: channel\.privateChat === true\s*\? promptInstructions\(owner\)\.bot\s*: \{ askBeforeDo: currentInstructionSettings\(owner\)\.askBeforeDo \}/);
+});
+
+test('a slash command run gets the command, a session kept per bot in this channel, and posts follow-ups for its run',async t=>{
+  const f=fixture(t,{ownRequest:true,command:'goal'});
+  await f.client.share(owner,f.input,'fixture.token');
+  await f.client.poll(owner,f.input,'fixture.token');await f.client.idle();
+  const command=f.received[0].command;
+  assert.equal(command.name,'goal');
+  assert.equal(command.session(),null);
+  command.saveSession('stored-1','key-1');
+  assert.deepEqual({...command.session()},{session_id:'stored-1',profile:'key-1'});
+  assert.equal(await command.followup('Step one done','Grok'),'posted');
+  assert.equal(f.followups.length,1);
+  assert.match(f.followups[0].url,new RegExp('/bot-dispatches/'+jobId+'/followup$'));
+  assert.match(f.followups[0].body.id,/^[a-f0-9]{32}$/);
+  assert.equal(f.followups[0].body.text,'Step one done\n\n\u2063Grok · Ran on a colleague’s Mia');
+  assert.ok(f.followups[0].body.claimId);
+});
+
+test('a follow-up the Hub refuses ends the command; an ordinary run has no command',async t=>{
+  const f=fixture(t,{ownRequest:true,command:'loop',followupStatus:409});
+  await f.client.share(owner,f.input,'fixture.token');
+  await f.client.poll(owner,f.input,'fixture.token');await f.client.idle();
+  assert.equal(await f.received[0].command.followup('tick',''),'ended');
+
+  const g=fixture(t,{ownRequest:true});
+  await g.client.share(owner,g.input,'fixture.token');
+  await g.client.poll(owner,g.input,'fixture.token');await g.client.idle();
+  assert.equal(g.received[0].command,null);
 });

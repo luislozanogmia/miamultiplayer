@@ -1415,7 +1415,7 @@ app.use('/api/hub-bots/workflow', requireSessionAuth, require('./hub-workflow-cl
   filesSupported: !MIAOS_AGENT_SEARCH_ONLY,
 }));
 
-async function runSharedBotTurn({ owner, bot, trigger, contextText, history, channel, signal, modelSelection, modelFallback = false, asker = null, files = [], unreadableFiles = [] }) {
+async function runSharedBotTurn({ owner, bot, trigger, contextText, history, channel, signal, modelSelection, modelFallback = false, asker = null, files = [], unreadableFiles = [], command = null }) {
     // The requester's composer model choice applies to the runs they start,
     // validated against their own connected inventory exactly like Solo.
     // A workflow step's model (modelFallback) was chosen by whoever wrote the
@@ -1475,7 +1475,8 @@ async function runSharedBotTurn({ owner, bot, trigger, contextText, history, cha
         console.error('team bot folder unavailable');
       }
     }
-    const turn = await runBotReplyTurn({
+    const providerLabel = String(HERMES_AUTH_PROVIDER_LABELS[userOptions.provider] || '').replace(/\s+subscription$/i, '');
+    const turnArgs = {
       // A company bot with a shared folder has one memory for the whole
       // company, whoever asks: the app syncs it into the run's work folder
       // before the run and back after it.
@@ -1518,11 +1519,73 @@ async function runSharedBotTurn({ owner, bot, trigger, contextText, history, cha
         onSession,
       },
       signal,
-    }).finally(() => { runSessions.forEach((id) => sharedBotRunSessions.delete(id)); if (approvals) approvals.end(); });
+    };
+    const turn = await (command ? runSharedBotCommand(turnArgs, command, providerLabel) : runBotReplyTurn(turnArgs))
+      .finally(() => { runSessions.forEach((id) => sharedBotRunSessions.delete(id)); if (approvals) approvals.end(); });
     return {
       text: cleanBotReplyText(sharedBot.name, turn.rawReply).text,
-      provider: String(HERMES_AUTH_PROVIDER_LABELS[userOptions.provider] || '').replace(/\s+subscription$/i, ''),
+      provider: providerLabel,
     };
+}
+
+// A slash command in a company channel ("@bot /goal ..."): the bot runs it on
+// the session it keeps for this person in that channel (hub-bot-client), so a
+// later "/goal pause" reaches the same goal. A goal or loop keeps working
+// after this reply; its later turns go to the channel as follow-ups.
+async function runSharedBotCommand(args, command, providerLabel) {
+  const parsed = parseSlashCommandText(args.message);
+  if (!parsed || parsed.name !== command.name) return runBotReplyTurn(args);
+  const { onSession, ...rest } = args.inferenceOptions;
+  const options = { ...rest, compactWhenIdle: true };
+  // The key leaves out per-turn context, so the session outlives a new day
+  // or a change in the channel; a new bot version starts a new one.
+  const sessionKey = nativeBotSessionKey(options.profile,
+    buildHermesTaskPrompt(args.agent, [], '', args.senderLabel, '', [], false, args.globalInstructions));
+  const saved = command.session();
+  let notice = '';
+  bindNativeHermesSessionEvents();
+  const result = await runSlashCommandViaHermesGateway({
+    storedSessionId: saved && saved.profile === sessionKey ? saved.session_id : null,
+    seedMessages: args.seedMessages(buildHermesTaskPrompt(args.agent, [], '', args.senderLabel, args.platformContext,
+      args.googleRefs, false, args.globalInstructions)),
+    title: args.agent.name || 'Company bot',
+    options,
+    name: parsed.name,
+    arg: parsed.arg,
+    onSession: (session) => {
+      if (onSession) onSession(session);
+      if (session.storedSessionId) command.saveSession(session.storedSessionId, sessionKey);
+      if (NATIVE_CONTROL_COMMANDS.includes(parsed.name)) {
+        hubCommandSessions.set(String(session.sessionId), { name: parsed.name, agentName: args.agent.name,
+          followup: command.followup, provider: providerLabel, storedSessionId: session.storedSessionId, options });
+      }
+    },
+    // "Goal set …" comes first, then the goal's first turn.
+    onNotice: (text) => { notice = String(text || '').trim(); },
+    signal: args.signal,
+  });
+  return { rawReply: [notice, result && result.text].filter(Boolean).join('\n\n'), artifacts: [] };
+}
+
+// Live Hermes session id -> the company channel run whose /goal or /loop it
+// carries on (runSharedBotCommand).
+const hubCommandSessions = new Map();
+
+// Posts a later goal or loop turn to its company channel. Once the Hub says
+// the command ended (stopped, a week old, or at its limit), the goal or loop
+// is cleared here too so it stops working.
+async function postHubCommandFollowup(sessionId, command, text) {
+  const outcome = await command.followup(text, command.provider).catch(() => 'missed');
+  if (outcome !== 'ended' || hubCommandSessions.get(sessionId) !== command) return;
+  hubCommandSessions.delete(sessionId);
+  await runSlashCommandViaHermesGateway({
+    storedSessionId: command.storedSessionId,
+    seedMessages: [],
+    title: command.agentName || 'Company bot',
+    options: command.options,
+    name: command.name,
+    arg: command.name === 'goal' ? 'clear' : 'stop',
+  }).catch(() => console.warn('[team-bot] could not end a stopped ' + command.name));
 }
 
 function nativeConversationPrincipal(email, workspaceId = DEFAULT_WORKSPACE_ID) {
@@ -8505,8 +8568,9 @@ const LOOP_COMPLETE_LINE = /^[ \t]*LOOP_COMPLETE[ \t]*[.!]?[ \t]*$/gim;
 
 async function handleNativeHermesSessionEvent(sessionId, kind, data) {
   const target = nativeGatewaySessionConversations.get(String(sessionId || ''));
-  if (!target || !data) return;
-  const metadata = { runtime: 'hermes', agentName: target.agentName || 'Mia' };
+  const hubCommand = target ? null : hubCommandSessions.get(String(sessionId || ''));
+  if (!(target || hubCommand) || !data) return;
+  const metadata = { runtime: 'hermes', agentName: (target || hubCommand).agentName || 'Mia' };
   let text = '';
   let artifacts = [];
   if (kind === 'turn.complete') {
@@ -8526,7 +8590,7 @@ async function handleNativeHermesSessionEvent(sessionId, kind, data) {
     text = shown.replace(LOOP_COMPLETE_LINE, '').trim();
     metadata.goalContinuation = true;
     // Like a normal bot reply, only files inside the bot's workspace attach.
-    artifacts = target.agent
+    artifacts = target && target.agent
       ? cronSync.validateBotArtifacts(target.agent, Array.isArray(data.artifacts) ? data.artifacts : [])
       : [];
     // A wakeup that only said the loop is done: Hermes' "Loop finished" line follows.
@@ -8553,6 +8617,12 @@ async function handleNativeHermesSessionEvent(sessionId, kind, data) {
     text = userFacingModelDispatchError(Object.assign(new Error('Hermes gateway returned no reply text'), { code: 'HERMES_NO_REPLY_TEXT' }));
   }
   if (!text && artifacts.length === 0) return;
+  // A company channel gets the turn's words and the goal's or loop's final
+  // word, not each "↻ Continuing" line: those would use up its follow-ups.
+  if (hubCommand) {
+    if (text && !(metadata.goalStatus && !metadata.goalFinal)) await postHubCommandFollowup(String(sessionId), hubCommand, text);
+    return;
+  }
   const conversation = nativeConversationRepository.getConversation({ companyId: target.companyId, id: target.conversationId });
   if (!conversation) return;
   const principal = target.botId

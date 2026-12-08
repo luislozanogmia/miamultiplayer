@@ -1,5 +1,6 @@
 'use strict';
 const fs=require('node:fs');
+const {randomBytes}=require('node:crypto');
 const os=require('node:os');
 const path=require('node:path');
 const {createHubBotJournal}=require('./hub-bot-journal');
@@ -265,7 +266,28 @@ function createHubBotClient({db,dataDirectory,getBot,listBots,bundleSkills=()=>[
       skillFilesCleanup=preparedSkills.cleanup;
       const currentBot={id:'shared-'+run.registration_id+'-v'+claim.definition.version, registrationId:run.registration_id, name:claim.botName || 'Shared bot', instructions:claim.definition.instructions, bundledSkills:preparedSkills.skills};
       const attached=await triggerFile(s,trigger,token);
-      const reply=await runBot({owner:s.owner,bot:currentBot,trigger,history:history.filter(row=>row.sequence<claim.triggerSequence),
+      // A slash command ("@bot /goal ...") runs on the session this bot keeps
+      // for this person in this channel. A goal or loop keeps working after
+      // its first reply and posts each later turn here as a follow-up, until
+      // the Hub says it was stopped, its week ended or it reached its limit.
+      const command=['goal','loop','compact','compress'].includes(claim.command)?{
+        name:claim.command,
+        session:()=>journal.commandSession(s,run.registration_id),
+        saveSession:(sessionId,profile)=>journal.saveCommandSession(s,run.registration_id,sessionId,profile),
+        followup:async(text,provider)=>{
+          if(!localIdentityValid(s)) return 'ended';
+          try {
+            await withFreshToken(s,initialToken,used=>requestHub(s.origin,used,'POST',base(s)+'/bot-dispatches/'+run.job_id+'/followup',
+              {claimId:run.claim_id,id:randomBytes(16).toString('hex'),text:withRunLabel(text,runLabel(provider,s.memberName))},fetcher));
+            return 'posted';
+          } catch(error) {
+            const reason=error.reason||hubStopReason(error);
+            log('follow-up not posted',reason,run.job_id);
+            return reason==='claim_gone'?'ended':'missed';
+          }
+        },
+      }:null;
+      const reply=await runBot({owner:s.owner,bot:currentBot,trigger,history:history.filter(row=>row.sequence<claim.triggerSequence),command,
         channel:{teamId:s.teamId,teamName:s.teamName,channelId:s.channelId,privateChat},signal:controller.signal,modelSelection:selections.get(runKey(s,run.job_id))||null,asker:asker(s,run.registration_id,claim.requesterId===s.subject,openPages.get(runKey(s,run.job_id))),...attached});
       if(controller.signal.aborted) throw controller.signal.reason;
       journal.saveReply(s,run.job_id,withRunLabel(typeof reply==='string'?reply:reply && reply.text,runLabel(reply && reply.provider,s.memberName)));
