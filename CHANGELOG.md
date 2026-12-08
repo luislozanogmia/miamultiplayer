@@ -9,6 +9,9 @@ automatically through the in-app updater.
 
 ## [Unreleased]
 
+### Added
+- An automation step can be a script. A step written `run: <file>` names a script in the bot's folder (`.sh`, `.py`, `.js` or `.mjs`). During a run Mia runs that file herself and marks the step done or failed from its exit code, so the step happens the same way every time. Mia runs only the script as it was when the automation was saved; a script changed since then waits for the person.
+
 ## [0.3.14] — 2026-12-03
 
 ### Added

@@ -43,6 +43,7 @@ const {
 
 const { configuredHermesLaunch } = require('./runtime-paths');
 const { miaCodeLine } = require('./mia-code-reference');
+const { scriptOfStep } = require('./automation-script-steps');
 
 const HERMES_BIN = String(process.env.HERMES_BIN || '').trim();
 
@@ -917,8 +918,11 @@ function buildScheduledBotPrompt(bot, automation, options = {}) {
     steps.length ? [
       'Steps:',
       'Do these steps one at a time, in order. Finish each step before starting the next. If a step cannot be done, say which step failed and why, and go on with the steps that do not depend on it.',
-      ...steps.map((step, index) => `${index + 1}. ${step}`),
-    ].join('\n') : '',
+      ...steps.map((step, index) => `${index + 1}. ${scriptOfStep(step) ? `Script step, Mia runs ${scriptOfStep(step)}` : step}`),
+      steps.some(scriptOfStep)
+        ? 'Mia runs a script step herself: call report_step with that step number and state "working", and the call runs the script, records the step as done or failed, and returns its output. Never run a script step\'s file yourself, never report it done, failed or skipped, and read its output before the next step.'
+        : '',
+    ].filter(Boolean).join('\n') : '',
     // The user watches a live checklist built from these reports.
     steps.length && automationId ? [
       'Progress reports:',

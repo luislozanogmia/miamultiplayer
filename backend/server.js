@@ -167,6 +167,7 @@ const botGenericCopy = require('./bot-generic-copy');
 const miaBotSetupActions = require('./mia-bot-setup-actions');
 const { INSTANCE_NAME, INSTANCE_TEAM_DESCRIPTION, INSTANCE_DOMAINS, INSTANCE_PASSWORD } = require('./instance');
 const cronSync = require('./cron-sync');
+const automationScriptSteps = require('./automation-script-steps');
 const {
   createConversationRepository,
   USER_CANCELLED_DISPATCH_ERROR,
@@ -3681,6 +3682,22 @@ function linkBotSkills(bot) {
     console.error('skills: could not link skills for', bot && bot.id, error.message);
   }
 }
+// Pins every script step of the bot's automations to the file in the bot's
+// folder (see automation-script-steps.js). An automation whose steps did not
+// change keeps its pins, except the one named in `accepted`, which was just
+// reviewed.
+function pinBotScriptSteps(bot, existing, accepted) {
+  const automations = bot && Array.isArray(bot.automations) ? bot.automations : [];
+  if (!automations.some((automation) => automation && (automation.scriptPins
+    || (automation.steps || []).some(automationScriptSteps.scriptOfStep)))) return;
+  let directory = null;
+  try { directory = cronSync.botPackageDirectoryFor(bot); } catch (_) { /* no folder: nothing is pinned, so nothing runs */ }
+  for (const automation of automations) {
+    const previous = automation.id === accepted ? null
+      : ((existing && existing.automations) || []).find((item) => item && item.id === automation.id) || {};
+    automationScriptSteps.pinScriptSteps(automation, directory, previous);
+  }
+}
 async function syncBotAutomationWithInstructions(bot, existingJob, existingRegistry) {
   const owner = ownerOf(bot);
   const globalInstructions = promptInstructions(owner).bot;
@@ -6781,7 +6798,10 @@ registerResource({
     }
     return record;
   },
-  beforePersistUpdate: pauseBotIfAppGrantChanged,
+  beforePersistUpdate: async (existing, record) => {
+    pinBotScriptSteps(record, existing);
+    await pauseBotIfAppGrantChanged(existing, record);
+  },
   afterPersistUpdate: async (record, existing) => {
     linkBotSkills(record);
     await ensureNativeBotConversation(record);
@@ -6865,6 +6885,8 @@ registerResource({
         || automation.steps.some((step) => typeof step !== 'string' || !step.trim() || step.length > 500))) {
         return `automation.steps must be up to ${cronSync.MAX_AUTOMATION_STEPS} non-empty steps of up to 500 characters`;
       }
+      const scriptError = (automation.steps || []).map(automationScriptSteps.scriptStepError).find(Boolean);
+      if (scriptError) return scriptError;
       if (automation.time !== undefined && automation.time !== '' && !cronSync.isValidAutomationTime(automation.time)) {
         return 'automation.time must use HH:MM in 24-hour time';
       }
@@ -6939,6 +6961,8 @@ async function saveBotAutomationFromProposal(bot, proposal, { conversationId, co
     ],
   };
   cronSync.migrateBotAutomations(updatedBot);
+  // A reviewed save accepts the bot's scripts as they are now.
+  pinBotScriptSteps(updatedBot, bot, record.id);
   await pauseBotIfAppGrantChanged(bot, updatedBot);
   db.saveOne(conn, 'bots', updatedBot.id, updatedBot);
   if (updatedBot.status !== 'draft') {
