@@ -67,7 +67,7 @@ function callerPrincipal(principal, companyId, conversationId, operation) {
   return result;
 }
 
-function createConversationService({ repository, authorization, realtime = null, dispatch = null, resolveParticipants = null, ensureMembers = null }) {
+function createConversationService({ repository, authorization, realtime = null, dispatch = null, resolveParticipants = null, ensureMembers = null, activeGatewayContinuation = null }) {
   if (!repository || !authorization) throw new Error('native repository and authorization are required');
   if (dispatch !== null && (!dispatch || typeof dispatch.planAndEnqueue !== 'function')) throw new Error('native dispatch service is invalid');
   if (resolveParticipants !== null && typeof resolveParticipants !== 'function') throw new Error('native participant resolver is invalid');
@@ -464,15 +464,22 @@ function createConversationService({ repository, authorization, realtime = null,
   function createInvokedAgentEvent({ companyId, dispatchId, ...input }) {
     const normalizedCompanyId = required(companyId, 'companyId');
     const invokedDispatchId = required(dispatchId, 'dispatchId');
+    const { continuationSessionId, ...eventInput } = input;
     const invokedDispatch = repository.getDispatch({
       companyId: normalizedCompanyId,
       id: invokedDispatchId,
     });
-    if (!invokedDispatch || invokedDispatch.status !== 'claimed') {
+    const continued = invokedDispatch && invokedDispatch.status === 'completed'
+      && typeof activeGatewayContinuation === 'function'
+      && activeGatewayContinuation({ dispatch: invokedDispatch, sessionId: continuationSessionId });
+    if (!invokedDispatch || (invokedDispatch.status !== 'claimed' && !continued)) {
       invalidInput('private agent invocation requires a claimed dispatch');
     }
     if (invokedDispatch.targetType !== 'gateway' || invokedDispatch.targetId !== 'gateway') {
       invalidInput('private agent invocation requires the gateway target');
+    }
+    if (input.conversationId && input.conversationId !== invokedDispatch.conversationId) {
+      invalidInput('private agent invocation conversation does not match its dispatch');
     }
     const sourceEvent = repository.getEvent({
       companyId: normalizedCompanyId,
@@ -517,7 +524,7 @@ function createConversationService({ repository, authorization, realtime = null,
     if (input.type !== 'agent_message') invalidInput('private agent invocation may create only agent messages');
 
     const result = repository.createEvent({
-      ...input,
+      ...eventInput,
       companyId: normalizedCompanyId,
       conversationId: invokedDispatch.conversationId,
       senderId: 'gateway',
