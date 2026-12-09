@@ -4744,14 +4744,18 @@ details.site-notice-group{display:block}
   body.styled-skin{--workspace-rail-width:0px;--mia-phone-bar:calc(56px + env(safe-area-inset-bottom,0px));}
   body.styled-skin .chat-sidebar{padding-bottom:var(--mia-phone-bar);}
   body.styled-skin .chat-sidebar::before,body.styled-skin .chat-sidebar::after{display:none;}
-  body.styled-skin .workspace-rail{top:auto;right:0;width:auto;height:var(--mia-phone-bar);flex-direction:row;gap:2px;padding:0 6px env(safe-area-inset-bottom,0px);border-top:1px solid var(--sand-border-subtle);overflow-x:auto;overflow-y:hidden;scrollbar-width:none;}
+  body.styled-skin .workspace-rail{top:auto;right:0;width:auto;height:var(--mia-phone-bar);flex-direction:row;gap:2px;padding:0 0 env(safe-area-inset-bottom,0px) 2px;border-top:1px solid var(--sand-border-subtle);overflow-x:auto;overflow-y:hidden;scrollbar-width:none;scroll-snap-type:x proximity;scroll-padding-left:2px;}
   body.styled-skin .workspace-rail::-webkit-scrollbar{display:none;}
-  .workspace-rail-tile{flex:0 0 44px;width:44px;height:44px;}
+  .workspace-rail-tile{flex:0 0 44px;width:44px;height:44px;scroll-snap-align:start;}
   .workspace-rail-note,.workspace-rail-name{display:none;}
-  .workspace-rail-tile.active::before{left:12px;top:-6px;width:20px;height:4px;border-radius:0 0 4px 4px;}
-  .workspace-rail-account{position:sticky;right:0;background:var(--mia-canvas);}
-  .workspace-rail-sep{align-self:center;width:0;height:24px;border-top:0;border-left:1px solid var(--sand-border-subtle);}
-  .workspace-rail-spacer{min-width:4px;}
+  /* The selected tile keeps its outline; the side marker belongs to the upright rail. */
+  .workspace-rail-tile.active::before{display:none;}
+  /* The account button stays at the right end and the tiles scroll up to it.
+     Its box takes whatever is left of a whole number of 46px tile steps, so
+     the last tile beside it is never cut. */
+  .workspace-rail-account{position:sticky;right:0;flex:0 0 auto;width:50px;width:calc(100% + 2px - round(down,100% - 48px,46px));margin-left:-2px;padding-right:14px;justify-content:flex-end;background:var(--mia-canvas);}
+  .workspace-rail-sep{align-self:center;width:0;height:24px;margin:0 -1px 0 -2px;border-top:0;border-left:1px solid var(--sand-border-subtle);}
+  .workspace-rail-spacer{min-width:0;margin-left:-2px;}
   .workspace-rail .chat-acct-menu,.rail-notifications{position:fixed;left:8px;right:8px;bottom:calc(var(--mia-phone-bar) + 8px);width:auto;max-height:calc(100dvh - var(--mia-phone-bar) - 24px);overflow-y:auto;}
   .workspace-demo-view{bottom:var(--mia-phone-bar);}
   /* A view (Automations, Artifacts, Browser, Apps) with Mia beside it has no

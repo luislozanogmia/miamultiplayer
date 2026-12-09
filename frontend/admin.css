@@ -235,6 +235,11 @@ table.admin-table tr:hover td{background:var(--accent-soft);}
   table.admin-table th.admin-select-col{display:flex;align-items:center;gap:10px;min-height:44px;padding:0 14px;border-bottom:0;}
   table.admin-table th.admin-select-col::after{content:"Select all";}
   table.admin-table tr{padding:8px 0;border-bottom:1px solid var(--rule-strong);}
+  /* The row's checkbox shares the first line with the name, at its right end. */
+  table.admin-table tbody tr{display:flex;flex-wrap:wrap;}
+  table.admin-table tbody td{flex:0 0 100%;order:2;box-sizing:border-box;}
+  table.admin-table tbody td.admin-select-cell{flex:0 0 auto;order:1;}
+  table.admin-table tbody td.admin-select-cell + td{flex:1 1 0;order:0;}
   table.admin-table tbody tr:last-child{border-bottom:0;}
   table.admin-table td{display:flex;align-items:flex-start;gap:12px;min-width:0;padding:5px 14px;border-bottom:0;overflow-wrap:anywhere;}
   table.admin-table td:empty{display:none;}
@@ -243,7 +248,7 @@ table.admin-table tr:hover td{background:var(--accent-soft);}
   table.admin-table tr:hover td{background:transparent;}
   table.admin-table .admin-select-col,table.admin-table .admin-select-cell{width:auto;min-height:44px;align-items:center;padding-left:14px!important;padding-right:14px!important;}
   .admin-select-col input,.admin-select-cell input{width:22px;height:22px;}
-  .admin-row-control{white-space:normal;}
+  .admin-row-control{text-align:left;white-space:normal;}
   .admin-agent-departments{max-width:none;}
   .admin-row-actions{flex-wrap:wrap;}
   .admin-department-input{max-width:none;}
