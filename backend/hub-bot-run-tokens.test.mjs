@@ -21,7 +21,7 @@ function fixture(t,{runMs=0,claimStatus=()=>200,runBot,runTimeoutMs=10*60*1000,i
   const response=(body,status=200)=>new Response(JSON.stringify(body),{status});
   const client=createHubBotClient({db,dataDirectory,isOwnerActive:()=>true,checkIntervalMs:5,retryDelayMs:1,tokenWaitMs:200,tokenPollMs:2,runTimeoutMs,
     log:(event,code)=>logged.push({event,code}),
-    getAccountIdentity:()=>({subject:identity(),email:'owner@example.test',issuer:'https://clerk.miamultiplayer.com'}),
+    getAccountIdentity:()=>({subject:identity(),email:'owner@example.test',issuer:'https://clerk.mia-labs.com'}),
     getBot:id=>id==='local'?{id:'local',name:'Helper',instructions:'Shared purpose'}:null,listBots:()=>[],
     runBot:runBot||(async({signal})=>{
       started=true;

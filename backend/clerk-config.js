@@ -7,10 +7,11 @@
 // MIAOS_CLERK_INSTANCE=test selects the development instance (dev_mode.sh
 // does this). A fork overrides both with one complete CLERK_* tuple.
 const TEST_OAUTH_CALLBACK_ORIGIN = 'https://clerk.shared.lcl.dev';
+const PREVIOUS_PRODUCTION_ISSUER = 'https://clerk.miamultiplayer.com';
 const CLERK_INSTANCES = Object.freeze({
   production: Object.freeze({
-    publishableKey: 'pk_live_Y2xlcmsubWlhbXVsdGlwbGF5ZXIuY29tJA==',
-    issuer: 'https://clerk.miamultiplayer.com',
+    publishableKey: 'pk_live_Y2xlcmsubWlhLWxhYnMuY29tJA',
+    issuer: 'https://clerk.mia-labs.com',
     jwtKey: [
       '-----BEGIN PUBLIC KEY-----',
       'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv6cEb3FXZDmeK2vWPUh3',
@@ -127,6 +128,17 @@ function clerkClaimsProfile(claims, expectedIssuer) {
   };
 }
 
+function clerkInstallationLink(previous, issuer, subject) {
+  const relink = Boolean(previous && previous.issuer !== issuer);
+  // This is the same production Clerk instance on its new domain. Keep its
+  // account boundary; a different subject must open a separate local profile.
+  const sameProductionInstance = relink
+    && previous.issuer === PREVIOUS_PRODUCTION_ISSUER
+    && issuer === CLERK_INSTANCES.production.issuer;
+  const linked = relink && !sameProductionInstance ? null : previous;
+  return { relink, linked, conflict: Boolean(linked && linked.subject !== subject) };
+}
+
 function unverifiedJwtPayload(token) {
   const pieces = String(token || '').split('.');
   if (pieces.length !== 3) return null;
@@ -157,9 +169,11 @@ function clerkVerifyOptions(token, { jwtKey, requestOrigin, trustedOrigins }) {
 
 module.exports = {
   CLERK_INSTANCES,
+  PREVIOUS_PRODUCTION_ISSUER,
   builtInClerkInstance,
   exactHttpsOrigin,
   resolveClerkConfig,
   clerkClaimsProfile,
+  clerkInstallationLink,
   clerkVerifyOptions,
 };

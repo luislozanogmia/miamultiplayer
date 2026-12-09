@@ -32,7 +32,7 @@ function removeUnusedWorkspace(folder) {
   if (names.every(name => name === "AGENTS.md")) fs.rmSync(folder, { recursive: true, force: true });
 }
 
-function createAccountProfiles({ rootDir, issuer }) {
+function createAccountProfiles({ rootDir, issuer, legacyIssuer = "" }) {
   const file = path.join(rootDir, "accounts.json");
   function read() {
     try {
@@ -84,7 +84,9 @@ function createAccountProfiles({ rootDir, issuer }) {
     },
     findBySubject(subject) {
       const { profiles } = read();
-      const match = Object.entries(profiles).find(([, value]) => value.subject === subject && (value.issuer || issuer) === issuer);
+      const entries = Object.entries(profiles).filter(([, value]) => value.subject === subject);
+      const match = entries.find(([, value]) => (value.issuer || issuer) === issuer)
+        || entries.find(([, value]) => legacyIssuer && value.issuer === legacyIssuer);
       return match ? match[0] : "";
     },
     setOwner(id, fields) {

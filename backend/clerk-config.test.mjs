@@ -22,6 +22,20 @@ test('built-in Clerk instance defaults to production; the test switch selects de
   assert.throws(() => config.resolveClerkConfig({ MIAOS_CLERK_INSTANCE: 'staging' }), /must be "production" or "test"/);
 });
 
+test('production Clerk domain move keeps only the same verified account in an existing profile', () => {
+  const previous = { issuer: 'https://clerk.miamultiplayer.com', subject: 'user_owner' };
+  const current = config.CLERK_INSTANCES.production.issuer;
+  assert.deepEqual(config.clerkInstallationLink(previous, current, 'user_owner'), {
+    relink: true, linked: previous, conflict: false,
+  });
+  assert.deepEqual(config.clerkInstallationLink(previous, current, 'user_other'), {
+    relink: true, linked: previous, conflict: true,
+  });
+  assert.deepEqual(config.clerkInstallationLink({ issuer: config.CLERK_INSTANCES.test.issuer, subject: 'user_test' }, current, 'user_owner'), {
+    relink: true, linked: null, conflict: false,
+  });
+});
+
 test('packaged desktop configuration cannot disable sign-in', () => {
   for (const overrides of [
     { MIAOS_NO_AUTH: '1' },
