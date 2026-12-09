@@ -9,6 +9,11 @@ automatically through the in-app updater.
 
 ## [Unreleased]
 
+## [0.3.16] — 2026-12-08
+
+### Fixed
+- Sign-in uses Mia's current Clerk domain, `clerk.mia-labs.com`. Existing accounts keep their local profile when the verified account matches; a different account opens a separate profile.
+
 ## [0.3.15] — 2026-12-08
 
 ### Added
