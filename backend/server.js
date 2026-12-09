@@ -176,6 +176,7 @@ const { createConversationDispatchService, dispatchOwnerAccountIsActive } = requ
 const { resolveMentionedBots } = require('./conversation-routing');
 const { createConversationRealtime } = require('./conversation-realtime');
 const { extractToolActivity, toolActivityLine } = require('./agent-activity');
+const preReasoning = require('./pre-reasoning');
 const { createConversationAttachmentStore } = require('./conversation-attachments');
 const turnFiles = require('./turn-files');
 const { createConversationRouter } = require('./conversation-router');
@@ -9754,6 +9755,8 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     postHermesProgressText(kind === 'Thinking' ? 'thinking.delta' : 'reasoning.delta', `${kind}\n${text}`);
   });
   const trackBudget = budgetTracker ? budgetTrackingOnEvent(budgetTracker) : null;
+  // Whether a pre-reasoning check finished during this turn: the reply's label.
+  const reasoningBoost = preReasoning.tracker();
   // Some providers report the final answer again as a completed reasoning
   // block (whole, or as a cut-off preview), which showed the reply twice. Hold
   // the reasoning summary until the next event and drop it when it only
@@ -9836,6 +9839,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     if (onProgress) onProgress(type, payload);
     if (aiModeRun) postAiModeSignal(type, payload);
     if (trackBudget) trackBudget(type, payload);
+    reasoningBoost.onEvent(type, payload);
     if (type !== 'session.info') {
       const activeGateway = nativeActiveGatewaySessions.get(nativeDispatchChainKey(dispatch));
       if (activeGateway && activeGateway.dispatchId === dispatch.id && !activeGateway.turnStarted) {
@@ -10317,6 +10321,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
           artifact: true,
           artifactSource: 'interactive',
           ...replyModelMetadata(inferenceOptions),
+          ...(index === validatedArtifacts.length - 1 ? reasoningBoost.metadata() : {}),
           ...(index === validatedArtifacts.length - 1 ? nextStepMetadata : {}),
           ...(index === validatedArtifacts.length - 1 ? tidyPlan.metadata || {} : {}),
         },
@@ -10346,6 +10351,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       dispatchId: dispatch.id,
       agentName: agent.name,
       ...replyModelMetadata(inferenceOptions),
+      ...reasoningBoost.metadata(),
       ...(instructionUpdate.metadata || {}),
       ...(mcpRequest.metadata || {}),
       ...(automationAction.metadata || {}),

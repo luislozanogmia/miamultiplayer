@@ -21,7 +21,7 @@ const LABELS = {
   browse: 'Browsing the web', browser: 'Browsing the web', navigate: 'Browsing the web',
   delegate_task: 'Delegating a task', fork_task: 'Working with copies', fork_wait: 'Waiting for copies',
   copies_read: 'Reading a copy\'s summary', todo: 'Planning', memory: 'Updating memory',
-  skill_view: 'Using a skill', vision_analyze: 'Looking at an image', image_generate: 'Creating an image',
+  pre_reasoning: 'Checking the structure', skill_view: 'Using a skill', vision_analyze: 'Looking at an image', image_generate: 'Creating an image',
 };
 const COMMAND_TOOLS = new Set([
   'terminal', 'exec', 'execute', 'bash', 'shell', 'python', 'code',

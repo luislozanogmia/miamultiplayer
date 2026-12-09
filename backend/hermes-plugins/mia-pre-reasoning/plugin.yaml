@@ -1,0 +1,7 @@
+name: mia-pre-reasoning
+version: "0.1.0"
+description: "Mia: before answering a request with steps, limits or trade-offs, the agent checks its structure with the pre-reasoning engine bundled with Mia. Runs on this computer only; does nothing when the engine is not installed."
+author: "Mia"
+license: MIT
+hooks:
+  - pre_llm_call
