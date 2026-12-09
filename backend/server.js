@@ -891,6 +891,7 @@ const nativeConversationService = createConversationService({
   dispatch: nativeConversationDispatch,
   resolveParticipants: resolveNativeConversationParticipants,
   ensureMembers: ensureNativeConversationMembers,
+  activeGatewayContinuation: isActiveGatewayContinuation,
 });
 // Inside the attachment folder so a clean slate removes these copies too.
 const TURN_FILES_DIR = path.join(NATIVE_ATTACHMENT_DIR, 'for-bots');
@@ -8284,6 +8285,16 @@ function nativeBotSessionKey(profile, systemPrompt) {
 // /goal keeps working after a turn ends; those turns arrive with no dispatch
 // waiting, and this map is how they find their chat.
 const nativeGatewaySessionConversations = new Map();
+function isActiveGatewayContinuation({ dispatch, sessionId }) {
+  const target = nativeGatewaySessionConversations.get(String(sessionId || ''));
+  return !!target && target.browserContinuationActive === true
+    && target.browserActiveUntil > Date.now()
+    && target.dispatchId === dispatch.id
+    && target.companyId === dispatch.companyId
+    && target.conversationId === dispatch.conversationId
+    && target.miaUserTurnOwner === String(dispatch.metadata?.requestedBy || '').trim().toLowerCase()
+    && !target.botId;
+}
 const BROWSER_RUN_LEASE_MS = 15 * 60 * 1000;
 function activateBrowserRun(target, source) {
   if (source === 'dispatch') target.browserDispatchActive = true;
@@ -9971,6 +9982,9 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
           const browserTarget = {
             companyId: conversation.companyId,
             conversationId: conversation.id,
+            // Server-owned claimed dispatch for cards Mia posts outside her own chat.
+            dispatchId: dispatch.id,
+            sessionId: session.sessionId,
             ownsConversation: ownsGatewayConversation,
             miaUserTurnOwner: personTurn ? senderLabel : null,
             // The model this turn runs on (the chat's picker), the one a bot
@@ -11433,11 +11447,19 @@ const miaAppAnswers = miaAppRoutes.registerMiaAppRoutes(miaAppRouter, {
     } catch (_) { return null; }
   },
   postCard(target, proposal) {
-    const created = nativeConversationService.createEvent({
-      companyId: target.companyId, conversationId: target.conversationId,
-      principal: { companyId: target.companyId, principalId: 'gateway', principalType: 'agent' },
-      type: 'agent_message', content: { text: proposal.summary }, metadata: { miaAppProposal: proposal },
-    });
+    const card = { type: 'agent_message', content: { text: proposal.summary }, metadata: { miaAppProposal: proposal } };
+    // In another chat Mia is invoked by a person, not added as a member. Bind
+    // her card to that live, claimed dispatch; the service rechecks its owner
+    // and the requester's current membership before persisting the event.
+    const created = target.ownsConversation
+      ? nativeConversationService.createEvent({
+        ...card, companyId: target.companyId, conversationId: target.conversationId,
+        principal: { companyId: target.companyId, principalId: 'gateway', principalType: 'agent' },
+      })
+      : nativeConversationService.createInvokedAgentEvent({
+        ...card, companyId: target.companyId, conversationId: target.conversationId,
+        dispatchId: target.dispatchId, continuationSessionId: target.sessionId,
+      });
     bumpVersion();
     return created.event.id;
   },

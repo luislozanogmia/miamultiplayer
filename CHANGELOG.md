@@ -17,6 +17,7 @@ automatically through the in-app updater.
 
 ### Fixed
 - Linux packages install with files readable by each local user.
+- Mia's automation and other review cards appear when you tag her in another chat, with the same requester and chat authorization as her reply.
 - Folder approvals in shared chats belong to the person who approved them. Shared agent session IDs stay in private app storage and cannot be supplied through chat metadata.
 - A stopped or expired company goal or loop promptly stops its local work, including browser access. A second goal must wait until the current one stops.
 

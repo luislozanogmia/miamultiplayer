@@ -205,6 +205,34 @@ test('browser authorization ends with its run, while an overlapping goal continu
   assert.equal(target.browserActiveUntil, 0);
 });
 
+test('a later Mia goal card requires this live owner, session, company and conversation', () => {
+  const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const start = source.indexOf('function isActiveGatewayContinuation(');
+  const end = source.indexOf('const BROWSER_RUN_LEASE_MS =', start);
+  const sessions = new Map();
+  const check = vm.runInNewContext(source.slice(start, end) + '\nisActiveGatewayContinuation', {
+    Date, String, nativeGatewaySessionConversations: sessions,
+  });
+  const dispatch = { id: 'dispatch-1', companyId: 'company-a', conversationId: 'chat-a',
+    metadata: { requestedBy: 'owner@example.test' } };
+  const target = { dispatchId: dispatch.id, companyId: dispatch.companyId,
+    conversationId: dispatch.conversationId, miaUserTurnOwner: 'owner@example.test',
+    browserContinuationActive: true, browserActiveUntil: Date.now() + 60_000 };
+  sessions.set('goal-session', target);
+  assert.equal(check({ dispatch, sessionId: 'goal-session' }), true);
+  assert.equal(check({ dispatch, sessionId: 'foreign-session' }), false);
+  for (const field of ['dispatchId', 'companyId', 'conversationId', 'miaUserTurnOwner']) {
+    const prior = target[field]; target[field] = 'foreign';
+    assert.equal(check({ dispatch, sessionId: 'goal-session' }), false, field);
+    target[field] = prior;
+  }
+  target.botId = 'bot'; assert.equal(check({ dispatch, sessionId: 'goal-session' }), false);
+  delete target.botId;
+  target.browserContinuationActive = false; assert.equal(check({ dispatch, sessionId: 'goal-session' }), false);
+  target.browserContinuationActive = true;
+  target.browserActiveUntil = 0; assert.equal(check({ dispatch, sessionId: 'goal-session' }), false);
+});
+
 test('Mia app actions also reject a completed or expired Hermes session', () => {
   const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
   const start = source.indexOf('  resolveTurn(session, owner) {');
