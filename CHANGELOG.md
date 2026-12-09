@@ -9,6 +9,9 @@ automatically through the in-app updater.
 
 ## [Unreleased]
 
+### Added
+- Mia and every bot can check the structure of a request (what depends on what, what conflicts, which limits apply) with a pre-reasoning engine that runs on your computer, before they answer. A reply that used it shows a small "Reasoning boosted" label; the check itself is never shown. The check stays off until the installers ship the engine.
+
 ## [0.3.15] — 2026-12-08
 
 ### Added

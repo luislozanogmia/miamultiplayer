@@ -46,6 +46,11 @@ const ASK_BEFORE_DO_TOOLSET = 'mia_ask_before_do';
 // Mia's backend refuses them for a bot that has not been given copies.
 const COPIES_PLUGIN = 'mia-copies';
 const COPIES_TOOLSET = 'mia_copies';
+// The pre-reasoning check (hermes-plugins/mia-pre-reasoning): every bot and
+// Mia herself, with no setting. When the engine is not installed in Hermes'
+// Python the plugin hides its tool and stays silent, so enabling it is safe.
+const PRE_REASONING_PLUGIN = 'mia-pre-reasoning';
+const PRE_REASONING_TOOLSET = 'mia_pre_reasoning';
 // These top-level lists describe profile intent; the pinned gateway uses its
 // full CLI defaults because Mia does not set platform_toolsets.cli. Google
 // MCP tools are additive, not a confinement boundary for other runtime tools.
@@ -338,6 +343,7 @@ function runtimeProfileConfig({
     'toolsets:',
     ...toolsets.map((name) => `  - ${name}`),
     `  - ${ASK_BEFORE_DO_TOOLSET}`,
+    `  - ${PRE_REASONING_TOOLSET}`,
     ...(copies ? [`  - ${COPIES_TOOLSET}`] : []),
     'agent:',
     `  max_turns: ${maxTurns}`,
@@ -407,6 +413,7 @@ function runtimeProfileConfig({
     '  enabled:',
     `    - ${ASK_BEFORE_DO_PLUGIN}`,
     `    - ${PROVIDER_LIMITS_PLUGIN}`,
+    `    - ${PRE_REASONING_PLUGIN}`,
     ...(terminal && terminal.cwd ? [`    - ${GHOST_FIRST_PLUGIN}`] : []),
     ...(copies ? [`    - ${COPIES_PLUGIN}`] : []),
   );
@@ -491,6 +498,7 @@ function provisionRuntimeProfile({
   provisionBundledPlugin(profileDir, CLAUDE_SUBSCRIPTION_PLUGIN);
   provisionBundledPlugin(profileDir, ASK_BEFORE_DO_PLUGIN);
   provisionBundledPlugin(profileDir, PROVIDER_LIMITS_PLUGIN);
+  provisionBundledPlugin(profileDir, PRE_REASONING_PLUGIN);
   if (terminal && terminal.cwd) provisionBundledPlugin(profileDir, GHOST_FIRST_PLUGIN);
   if (copies) provisionBundledPlugin(profileDir, COPIES_PLUGIN);
   for (const name of ['sessions', 'memories', 'skills', 'cron']) {
@@ -706,6 +714,8 @@ module.exports = {
   ASK_BEFORE_DO_TOOLSET,
   COPIES_PLUGIN,
   COPIES_TOOLSET,
+  PRE_REASONING_PLUGIN,
+  PRE_REASONING_TOOLSET,
   PROVIDER_LIMITS_PLUGIN,
   provisionBundledPlugin,
   provisionHermesAgentProfile,

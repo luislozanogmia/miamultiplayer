@@ -23,6 +23,8 @@ const {
   ASK_BEFORE_DO_PLUGIN,
   COPIES_PLUGIN,
   COPIES_TOOLSET,
+  PRE_REASONING_PLUGIN,
+  PRE_REASONING_TOOLSET,
   PROVIDER_LIMITS_PLUGIN,
   GOOGLE_WORKSPACE_MCP_SERVER,
   GOOGLE_WORKSPACE_MCP_TOOLS,
@@ -586,10 +588,32 @@ test('full workspace profiles all receive the Ghost-first plugin; search-only pr
         const config = YAML.parse(fs.readFileSync(path.join(profilesRoot, profile, 'config.yaml'), 'utf8'));
         assert.equal(config.terminal, undefined, profile);
         const bot = profile === MIAOS_BOT_HERMES_PROFILE || profile === MIAOS_BOT_GOOGLE_HERMES_PROFILE;
-        assert.deepEqual(config.plugins.enabled, [ASK_BEFORE_DO_PLUGIN, PROVIDER_LIMITS_PLUGIN, ...(bot ? [COPIES_PLUGIN] : [])], profile);
+        assert.deepEqual(config.plugins.enabled, [ASK_BEFORE_DO_PLUGIN, PROVIDER_LIMITS_PLUGIN, PRE_REASONING_PLUGIN, ...(bot ? [COPIES_PLUGIN] : [])], profile);
         assert.equal(fs.existsSync(path.join(profilesRoot, profile, 'plugins', PROVIDER_LIMITS_PLUGIN, '__init__.py')), true, profile);
         assert.equal(fs.existsSync(path.join(profilesRoot, profile, 'plugins', ASK_BEFORE_DO_PLUGIN, '__init__.py')), true, profile);
         assert.equal(fs.existsSync(path.join(profilesRoot, profile, 'plugins', GHOST_FIRST_PLUGIN)), false, profile);
+      }
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('every chat profile, Mia\'s and the bots\', gets the pre-reasoning plugin and its tool', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'miaos-hermes-pre-reasoning-'));
+  try {
+    for (const [label, options] of [['full', { workspaceDir: path.join(root, 'Documents', 'mia') }],
+      ['search-only', { searchOnly: true, workspaceDir: path.join(root, 'search-workspace') }]]) {
+      const profilesRoot = path.join(root, label, 'profiles');
+      provisionHermesRuntimeProfiles({ profilesRoot, ...options });
+      const profiles = fs.readdirSync(profilesRoot).filter((name) => fs.existsSync(path.join(profilesRoot, name, 'config.yaml')));
+      for (const expected of [MIAOS_AGENT_HERMES_PROFILE, MIAOS_AGENT_GOOGLE_HERMES_PROFILE, MIAOS_BOT_HERMES_PROFILE,
+        MIAOS_BOT_GOOGLE_HERMES_PROFILE, MIAOS_BOT_APPS_HERMES_PROFILE, MIAOS_BOT_GOOGLE_APPS_HERMES_PROFILE]) {
+        assert.ok(profiles.includes(expected), `${label} ${expected}`);
+      }
+      for (const profile of profiles) {
+        const config = YAML.parse(fs.readFileSync(path.join(profilesRoot, profile, 'config.yaml'), 'utf8'));
+        assert.ok(config.plugins.enabled.includes(PRE_REASONING_PLUGIN), `${label} ${profile}`);
+        assert.ok(config.toolsets.includes(PRE_REASONING_TOOLSET), `${label} ${profile}`);
+        assert.ok(fs.existsSync(path.join(profilesRoot, profile, 'plugins', PRE_REASONING_PLUGIN, '__init__.py')), `${label} ${profile}`);
       }
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
