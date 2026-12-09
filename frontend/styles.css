@@ -4722,3 +4722,86 @@ details.site-notice-group{display:block}
 .chat-stopped-notice{display:flex;gap:8px;align-items:flex-start;color:var(--ink-soft)}
 .chat-stopped-icon{flex:0 0 auto;display:grid;place-items:center;width:18px;height:18px;margin-top:1px;border-radius:5px;border:1px solid color-mix(in srgb,var(--ink) 18%,transparent);color:var(--ink-soft)}
 .chat-stopped-icon i{display:block;width:7px;height:7px;border-radius:1px;background:currentColor}
+/* Touch screens: iOS Safari zooms the page when a field under 16px is focused,
+   so fields are 16px. Small icon buttons keep their look and get a 44px touch
+   area through an invisible ::after. Mouse and trackpad layouts are untouched. */
+@media (pointer:coarse){
+  input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]):not([type=color]):not([type=button]):not([type=submit]),textarea,select{font-size:16px !important}
+  .cc-inline-suggestion{font-size:16px}
+  .workspace-rail-tile::after,.sidebar-view-btn::after,.sidebar-new-chat::after,.chat-section-toggle::after,.chat-section-icon-btn::after,.chat-dm-add-btn::after,.cc-plus-btn::after,.cc-icon-btn::after,.cc-send::after,.cc-model-btn::after,.drawer-close::after,.conversation-history-agent-button::after{content:"";position:absolute;inset:-8px -3px}
+  .workspace-rail-tile::after{inset:-2px}
+  .styled-settings-nav-item,.styled-settings-pill-btn,.styled-onboarding-disconnect-action,.styled-onboarding-continue{min-height:44px}
+  .styled-sheet-close{padding:12px 16px;margin:-12px -16px}
+  /* Shown on hover with a mouse; a finger has no hover. */
+  .artifacts-row-share,.artifacts-row-remove,.chat-recents-head > .chat-section-toggle{opacity:1}
+  .chat-section-toggle,.chat-section-icon-btn,.chat-dm-add-btn,.cc-plus-btn,.cc-icon-btn,.cc-send,.cc-model-btn,.drawer-close,.conversation-history-agent-button,.sidebar-view-btn,.sidebar-new-chat{position:relative}
+}
+/* A phone: the list screen is full width. The workspace rail lies along its
+   bottom edge as a bar that scrolls sideways when there are many teams, and
+   the view icons in the top bar are 44px. The chat screen is unchanged: it
+   already replaces the list, bar included. */
+@media (max-width:760px){
+  body.styled-skin{--workspace-rail-width:0px;--mia-phone-bar:calc(56px + env(safe-area-inset-bottom,0px));}
+  body.styled-skin .chat-sidebar{padding-bottom:var(--mia-phone-bar);}
+  body.styled-skin .chat-sidebar::before,body.styled-skin .chat-sidebar::after{display:none;}
+  body.styled-skin .workspace-rail{top:auto;right:0;width:auto;height:var(--mia-phone-bar);flex-direction:row;gap:2px;padding:0 6px env(safe-area-inset-bottom,0px);border-top:1px solid var(--sand-border-subtle);overflow-x:auto;overflow-y:hidden;scrollbar-width:none;}
+  body.styled-skin .workspace-rail::-webkit-scrollbar{display:none;}
+  .workspace-rail-tile{flex:0 0 44px;width:44px;height:44px;}
+  .workspace-rail-note,.workspace-rail-name{display:none;}
+  .workspace-rail-tile.active::before{left:12px;top:-6px;width:20px;height:4px;border-radius:0 0 4px 4px;}
+  .workspace-rail-account{position:sticky;right:0;background:var(--mia-canvas);}
+  .workspace-rail-sep{align-self:center;width:0;height:24px;border-top:0;border-left:1px solid var(--sand-border-subtle);}
+  .workspace-rail-spacer{min-width:4px;}
+  .workspace-rail .chat-acct-menu,.rail-notifications{position:fixed;left:8px;right:8px;bottom:calc(var(--mia-phone-bar) + 8px);width:auto;max-height:calc(100dvh - var(--mia-phone-bar) - 24px);overflow-y:auto;}
+  .workspace-demo-view{bottom:var(--mia-phone-bar);}
+  /* A view (Automations, Artifacts, Browser, Apps) with Mia beside it has no
+     room for three columns: the view takes the top of the screen and Mia's
+     conversation the rest. The list comes back when the view is closed. */
+  body.browser-collab-mode{--mia-phone-chat:38dvh;}
+  body.browser-collab-mode.browser-mia-collapsed{--mia-phone-chat:0px;}
+  body.browser-collab-mode .local-browser-overlay.open,
+  body.browser-collab-mode .automations-overlay.open{left:0!important;right:0;bottom:auto;height:calc(var(--mia-mobile-viewport-height,100dvh) - var(--mia-phone-chat));border-left:0!important;border-right:0;}
+  body.browser-collab-mode .chat-app{inset:calc(var(--mia-mobile-viewport-height,100dvh) - var(--mia-phone-chat)) 0 auto 0;width:auto;height:var(--mia-phone-chat);border-left:0;border-top:1px solid var(--sand-border-default);}
+  body.browser-collab-mode .chat-sidebar,
+  body.browser-collab-mode #localBrowserSidebarBtn,
+  body.browser-collab-mode #automationsSidebarBtn,
+  body.browser-collab-mode #chatMobileBack{display:none!important;}
+  body.browser-collab-mode .chat-thread-panel:not([hidden]),
+  body.browser-collab-mode .chat-info-pane.bot-store-open,
+  body.browser-collab-mode .chat-info-pane.agent-edit-open,
+  body.browser-collab-mode .chat-info-pane.automation-detail-open{inset:0!important;width:100%!important;max-width:100%;border-left:0;}
+  body.browser-collab-mode .automations-bar,body.browser-collab-mode .local-browser-toolbar{height:auto;min-height:52px;}
+  .automations-bar .local-browser-btn,.automations-tabs-row #automationsCloseBtn,.artifacts-overlay #artifactsCloseBtn,.apps-overlay #appsCloseBtn,.automations-group-toggle button,.local-browser-toolbar .local-browser-btn,.native-browser-tabs-row .local-browser-close-btn{width:44px;height:44px;}
+  .artifacts-filter-row{flex-wrap:wrap;gap:8px;padding:10px 12px 0;}
+  .artifacts-add-form{padding:10px 12px;}
+  .artifacts-add-form input,.artifacts-add-form #artifactsAddUrl{flex:1 1 100%;width:auto;height:44px;}
+  .artifacts-filter-row .artifacts-chips{flex:1 1 100%;margin-right:0;overflow-x:auto;scrollbar-width:none;}
+  .artifacts-filter-row .artifacts-search{flex:1 1 120px;width:auto;min-width:0;height:36px;border-radius:18px;}
+  .artifacts-chip{height:36px;border-radius:18px;}
+  .artifacts-bar-text-btn{height:36px;border-radius:10px;}
+  .artifacts-row-share,.artifacts-row-remove{width:44px;height:44px;}
+  /* Small controls keep their size and get a 44px touch area; where two sat
+     side by side they move apart so the areas do not overlap. */
+  body.styled-skin .cc-bottom-row,body.styled-skin .cc-right-cluster{gap:16px;}
+  .chat-recents-head > .chat-section-icon-btn + .chat-dm-add-btn{margin-left:20px;}
+  .chat-starter-bot{min-height:44px;}
+  .chat-acct-menu-item,.dm-compose-row,.drawer .btn{min-height:44px;}
+  .ch-mobile-back,.ch-title-btn,.chat-starter-bot-dismiss,.local-browser-search-engine-btn,.artifacts-chip,.artifacts-bar-text-btn,.artifacts-empty-add,.mia-tips-skip,.mia-tips-next,body.styled-skin .cip-pane-btn,body.styled-skin .manage-agent-section-add,body.styled-skin .manage-agent-more,.chat-msg-copy,.cc-plus-btn,.cc-icon-btn,.cc-send,.chat-section-icon-btn,.chat-dm-add-btn{position:relative;}
+  .ch-mobile-back::after,.ch-title-btn::after,.chat-starter-bot-dismiss::after,.local-browser-search-engine-btn::after,.artifacts-chip::after,.artifacts-bar-text-btn::after,.artifacts-empty-add::after,.mia-tips-skip::after,.mia-tips-next::after,.cip-pane-btn::after,.manage-agent-section-add::after,.manage-agent-more::after,.chat-msg-copy::after,.cc-plus-btn::after,.cc-icon-btn::after,.cc-send::after,.chat-section-icon-btn::after,.chat-dm-add-btn::after{content:"";position:absolute;inset:-8px;}
+  .ch-mobile-back::after{inset:-6px;}
+  .ch-title-btn::after,.mia-tips-skip::after,.mia-tips-next::after{inset:-10px 0;}
+  .chat-starter-bot-dismiss::after{inset:-10px;}
+  .cc-model-btn::after{inset:-9px 0;}
+  .artifacts-empty-add::after{inset:-7px 0;}
+  .sidebar-new-chat::after{inset:-8px;}
+  .local-browser-search-engine-btn::after{inset:-9px;}
+  .artifacts-chip::after,.artifacts-bar-text-btn::after{inset:-4px 0;}
+  .manage-agent-section-add::after,.chat-msg-copy::after{inset:-11px;}
+  .drawer-close::after{inset:-8px;}
+  .chat-section-toggle::after,.chat-section-icon-btn::after,.chat-dm-add-btn::after{inset:-13px;}
+  .sidebar-view-btn::after,.workspace-rail-tile::after{inset:0;}
+  body.styled-skin .chat-new-btn-wrap{height:52px;padding:4px 4px 4px 14px;}
+  body.styled-skin .chat-new-btn-wrap .sidebar-views{gap:0;}
+  body.styled-skin .chat-new-btn-wrap .sidebar-view-btn{width:44px;height:44px;}
+  body.styled-skin .chat-new-btn-wrap .sidebar-view-btn svg{width:20px;height:20px;}
+}
