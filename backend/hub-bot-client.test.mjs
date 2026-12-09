@@ -13,7 +13,7 @@ function fixture(t,localOwner=owner,bundleSkills=()=>[]) {
   writeFileSync(join(dataDirectory,'hub-connection.json'),JSON.stringify({url:'https://hub.example.test'}));
   const requests=[];
   let memberEmail=owner, active=true, fail=false;
-  let identity={email:owner,subject:'user_owner',issuer:'https://clerk.miamultiplayer.com'};
+  let identity={email:owner,subject:'user_owner',issuer:'https://clerk.mia-labs.com'};
   const bot={id:'local-private-id',name:'Helper',instructions:'Private instructions stay local',owner};
   let versionAnswer=null, shareAnswer=null, definition=null, placed=false;
   const client=createHubBotClient({db,dataDirectory,isOwnerActive:()=>active,bundleSkills,
@@ -159,7 +159,7 @@ test('Clerk local-profile alias uses linked external identity while preserving l
   const binding=f.client.journal.bindings({origin:'https://hub.example.test',owner:localOwner,subject:'user_owner',teamId,channelId})[0];
   assert.equal(binding.local_bot_id,'local-private-id');
   assert.equal(binding.owner,localOwner);
-  for(const identity of [null,{email:owner,subject:'replacement_user',issuer:'https://clerk.miamultiplayer.com'},{email:owner,subject:'user_owner',issuer:'https://test.example.test'}]) {
+  for(const identity of [null,{email:owner,subject:'replacement_user',issuer:'https://clerk.mia-labs.com'},{email:owner,subject:'user_owner',issuer:'https://test.example.test'}]) {
     f.setIdentity(identity);
     await assert.rejects(f.client.share(localOwner,f.input,'fixture.token'));
   }
@@ -199,7 +199,7 @@ function asking(t,{runBot,messages}={}) {
   const botId='b'.repeat(32),replyId='d'.repeat(32),calls=[],runs=[];
   const rows=messages||[{sequence:1,author_type:'user',author_id:'user_other',body:'Earlier'},{sequence:2,author_type:'user',author_id:'user_owner',body:'@Helper sum it up'}];
   const client=createHubBotClient({db,dataDirectory,isOwnerActive:()=>true,
-    getAccountIdentity:()=>({email:owner,subject:'user_owner',issuer:'https://clerk.miamultiplayer.com'}),
+    getAccountIdentity:()=>({email:owner,subject:'user_owner',issuer:'https://clerk.mia-labs.com'}),
     getBot:()=>null,listBots:()=>[],
     runBot:runBot||(async args=>{runs.push(args);return {text:'Here is the summary.',provider:'codex'};}),
     fetcher:async(url,options)=>{

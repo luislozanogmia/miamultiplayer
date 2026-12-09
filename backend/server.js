@@ -73,7 +73,7 @@ const { execFile, spawn } = require('child_process');
 const express = require('express');
 const cookieParser = require('cookie-parser');
 const { verifyToken: verifyClerkToken } = require('@clerk/backend');
-const { CLERK_INSTANCES, resolveClerkConfig, clerkClaimsProfile, clerkVerifyOptions } = require('./clerk-config');
+const { CLERK_INSTANCES, resolveClerkConfig, clerkClaimsProfile, clerkInstallationLink, clerkVerifyOptions } = require('./clerk-config');
 const { buildPageCsp, replacePageCsp } = require('../frontend/csp-policy.cjs');
 
 const db = require('./db');
@@ -1787,12 +1787,11 @@ app.post('/api/clerk/session', async (req, res) => {
   const { primaryEmail, displayName } = profile;
 
   const previous = clerkAccountProfile();
-  // Clerk instances are separate user stores, so a link made on another
-  // instance (e.g. test before production became the default) cannot match
-  // this subject. The operator chose the instance; relink on first sign-in.
-  const relink = Boolean(previous && previous.issuer !== CLERK_ISSUER);
-  const linked = relink ? null : previous;
-  if (linked && linked.subject !== claims.sub) {
+  // Separate Clerk instances have separate user stores. The production
+  // domain move is the same instance, so its existing subject must still
+  // match before this local profile can be opened.
+  const { relink, linked, conflict } = clerkInstallationLink(previous, CLERK_ISSUER, claims.sub);
+  if (conflict) {
     // The desktop app opens this person's own Mia folder with these details.
     return res.status(409).json({ error: 'clerk_installation_already_linked', email: primaryEmail, name: displayName || '',
       linked: { subject: linked.subject, email: linked.email || '', name: linked.displayName || '' } });

@@ -155,7 +155,7 @@ const BACKEND_START_TIMEOUT_MS = 180000;
 const RENDERER_START_TIMEOUT_MS = 120000;
 const PORT_RELEASE_WAIT_MS = 15000;
 const { PROCESS_SECRETS_MARKER, sendProcessSecrets } = require(path.join(BACKEND_ROOT, "process-secrets.js"));
-const { resolveClerkConfig } = require(path.join(BACKEND_ROOT, "clerk-config.js"));
+const { CLERK_INSTANCES, PREVIOUS_PRODUCTION_ISSUER, resolveClerkConfig } = require(path.join(BACKEND_ROOT, "clerk-config.js"));
 const requireBackendDependency = createRequire(BACKEND_ENTRYPOINT);
 const dotenv = requireBackendDependency("dotenv");
 const RENDERER_ENTRYPOINT = path.join(__dirname, "renderer", "index.html");
@@ -235,7 +235,11 @@ if (!hasSingleInstanceLock) app.quit();
 
 // The lock above stays on the shared data folder, so only one account runs at a
 // time. Everything from here on uses the folder of the account that is open.
-const accountProfiles = createAccountProfiles({ rootDir: app.getPath("userData"), issuer: CLERK_ISSUER_ORIGIN });
+const accountProfiles = createAccountProfiles({
+  rootDir: app.getPath("userData"),
+  issuer: CLERK_ISSUER_ORIGIN,
+  legacyIssuer: CLERK_ISSUER_ORIGIN === CLERK_INSTANCES.production.issuer ? PREVIOUS_PRODUCTION_ISSUER : "",
+});
 if (hasSingleInstanceLock) {
   accountProfiles.prune({ documentsDir: app.getPath("documents") });
   const openAccount = accountProfiles.active();
@@ -2618,7 +2622,7 @@ ipcMain.handle(ACCOUNTS_CHANNEL, async (event, action, value = {}) => {
     return openAccountAndRelaunch(owner);
   }
   if (action === "confirmed") {
-    if (subject) accountProfiles.setOwner(current, { subject, email: value.email, name: value.name });
+    if (subject) accountProfiles.setOwner(current, { subject, issuer: CLERK_ISSUER_ORIGIN, email: value.email, name: value.name });
     return { ok: true };
   }
   if (action === "other") {

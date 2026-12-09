@@ -15,5 +15,7 @@ regexes = [
   '''pk_test_[A-Za-z0-9]+''',
   # Mia's production publishable key, human-approved; every other live
   # publishable key stays blocked.
+  '''pk_live_Y2xlcmsubWlhLWxhYnMuY29tJA''',
+  # The key it replaced on 2026-12-08; still in history and in this diff.
   '''pk_live_Y2xlcmsubWlhbXVsdGlwbGF5ZXIuY29tJA==''',
 ]

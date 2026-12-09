@@ -9,7 +9,7 @@ const require=createRequire(import.meta.url),Database=require('better-sqlite3');
 const {createHubWorkflowClient,readOutcome,oneLine,stepPrompt,acceptKey,stepModel}=require('./hub-workflow-client');
 // Every Hub answer here is a stub. Nothing in this file talks to a real Hub or to S3.
 const owner='local-user@localhost',teamId='a'.repeat(32),runId='b'.repeat(32),channelId='c'.repeat(32),botId='d'.repeat(32),spaceId='e'.repeat(32),fileId='f'.repeat(32);
-const ident={subject:'user_owner',email:'owner@example.test',issuer:'https://clerk.miamultiplayer.com'};
+const ident={subject:'user_owner',email:'owner@example.test',issuer:'https://clerk.mia-labs.com'};
 const json=(body,status=200)=>new Response(JSON.stringify(body),{status});
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const storageOrigin=`https://test-storage-${teamId}.s3.us-east-1.amazonaws.com`;
