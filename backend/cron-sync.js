@@ -532,8 +532,9 @@ function setScheduledMcpAppsPolicy(policy) {
     && typeof policy.approvalStatus === 'function' && typeof policy.approvalStatusForJob === 'function'
     && typeof policy.serverPrefix === 'string' && policy.serverPrefix ? policy : null;
 }
-const hasScheduledAppApproval = (bot, automation) => scheduledMcpAppsPolicy
-  && scheduledMcpAppsPolicy.approvalStatus(bot, automation) === 'valid';
+// The owner's app choice only adds apps. Without one an automation still runs,
+// with no connected apps (scheduledJobToolsets lists no_mcp), so one that needs
+// none never waits for a review nobody can make.
 // After an app is added, removed or signed in to: rewrite the home config's
 // apps. Hermes reads them when its gateway next starts (Mia restarts it then).
 function refreshScheduledMcpApps() {
@@ -914,7 +915,6 @@ async function runBotAutomationNow(bot, automationId) {
   const automation = botAutomations(bot).find((item) => item.id === automationId);
   if (!automation) return { status: 'missing' };
   if (automation.enabled !== true) return { status: 'off' };
-  if (!hasScheduledAppApproval(bot, automation)) return { status: 'off', reason: 'app_review_required' };
   // The lookup stamps job ids onto the bot it is given; keep the caller's copy unchanged.
   const lookup = migrateBotAutomations(JSON.parse(JSON.stringify(bot)));
   const job = resolveOwnedAutomationJob(lookup, automation, readHermesJobs(), null, false);
@@ -996,7 +996,7 @@ async function syncOneBotAutomation(bot, automation, registry, allowLegacy, exis
   const targetProfile = cronProfileFor(bot, automation);
   const prompt = jobPromptFor(bot, automation, options);
   const schedulerOffset = prompt && automation.enabled && Number.isInteger(automation.utcOffsetMinutes) ? await schedulerUtcOffsetMinutes() : 0;
-  const expr = prompt && hasScheduledAppApproval(bot, automation) ? automationToCronExpr(automation, schedulerOffset) : null;
+  const expr = prompt ? automationToCronExpr(automation, schedulerOffset) : null;
   const name = jobNameFor(bot, automation);
   // Mia owns the conversation event store; external delivery targets are
   // intentionally not selected here. The native event sink will consume
@@ -1453,8 +1453,7 @@ function listActiveBotCronRuns(conn, options = {}) {
         if (!jobId) continue;
         const job = registry.byId.get(jobId) || null;
         if (!jobOwnedByAutomation(job, bot, automation, true)) continue;
-        const paused = !automationToCronExpr(automation) || !jobPromptFor(bot, automation)
-          || !hasScheduledAppApproval(bot, automation) || jobIsPaused(job);
+        const paused = !automationToCronExpr(automation) || !jobPromptFor(bot, automation) || jobIsPaused(job);
         if (paused && !options.includePaused) continue;
         const latest = statementFor(profileForJobId(registry, jobId));
         const row = latest ? latest.get(jobId) : null;

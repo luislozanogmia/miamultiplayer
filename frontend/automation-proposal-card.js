@@ -18,7 +18,12 @@
   function scheduleText(schedule){
     var value = schedule || {};
     var zone = value.timezone ? ' · ' + value.timezone : '';
-    if(value.frequency === 'interval') return 'Every ' + value.intervalMinutes + ' minutes';
+    if(value.frequency === 'interval'){
+      var minutes = Number(value.intervalMinutes);
+      if(minutes === 60) return 'Every hour';
+      if(minutes > 60 && minutes % 60 === 0) return 'Every ' + (minutes / 60) + ' hours';
+      return 'Every ' + minutes + (minutes === 1 ? ' minute' : ' minutes');
+    }
     if(value.frequency === 'daily') return (value.weekdaysOnly ? 'Weekdays' : 'Every day') + ' at ' + value.time + zone;
     if(value.frequency === 'weekly') return 'Every ' + value.day + ' at ' + value.time + zone;
     if(value.frequency === 'monthly') return 'Day ' + value.day + ' of every month at ' + value.time + zone;
@@ -121,8 +126,8 @@
       return '<div class="automation-proposal-answered">Not set up: ' + esc(automation.name || 'automation') + '</div>';
     }
     // proposal.schedule: 'scheduled', 'draft' (the bot isn't set up, so
-    // nothing runs), 'review' (its connected apps wait for the owner's review)
-    // or 'pending' (the job sync failed and retries at boot).
+    // nothing runs) or 'pending' (the job sync failed and retries at boot).
+    // 'review' came from versions where an unreviewed automation did not run.
     // A bot's own save (ask-before-do off) says what it did, not what you did.
     var verb = proposal.appliedByBot ? (proposal.action === 'update' ? 'Automation updated' : 'A new automation was created')
       : proposal.schedule === 'draft' || proposal.schedule === 'pending' || proposal.schedule === 'review' ? 'Saved'

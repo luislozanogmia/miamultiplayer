@@ -12,9 +12,9 @@
     card.setAttribute('aria-labelledby', 'automationAppReviewTitle');
     card.innerHTML = '<div class="tidy-title" id="automationAppReviewTitle">Review app access for scheduled automations</div>'
       + '<p class="tidy-copy">We changed how scheduled runs use your connected apps. '
-      + (count === 1 ? 'One automation is paused' : count + ' automations are paused')
-      + ' until you choose which apps each may use.</p>'
-      + '<p class="tidy-safe">Mia can review them and suggest choices. You approve each choice before a run resumes.</p>'
+      + (count === 1 ? 'One automation runs' : count + ' automations run')
+      + ' without your connected apps until you choose which apps each may use.</p>'
+      + '<p class="tidy-safe">Mia can review them and suggest choices. An app is used only after you approve it.</p>'
       + '<div class="app-confirm-actions"><button type="button" class="btn" data-app-review="later">Later</button>'
       + '<button type="button" class="btn primary" data-app-review="mia">Have Mia review</button></div>';
     overlay.appendChild(card);

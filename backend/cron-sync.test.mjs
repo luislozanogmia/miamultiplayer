@@ -1414,6 +1414,31 @@ test('Stop asks the running run to end, finds it after a pause, and never shows 
   appDb.close();
 });
 
+test('an automation with no app choice still runs, with no connected apps', async () => {
+  const bot = stepBot(['Check the weather', 'Post it to the webhook']);
+  bot.owner = 'owner@example.com';
+  const automation = bot.automations[0];
+  const before = fs.readFileSync(jobsFile, 'utf8');
+  resetCommands();
+  setJobs([]);
+  try {
+    // The owner has an app connected, but never chose apps for this automation.
+    cronSync.setScheduledMcpAppsPolicy({ ...baseAppPolicy, approvalStatus: () => 'missing', approvalStatusForJob: () => 'missing',
+      servers: () => ({ u_asana: { url: 'https://mcp.example.test/asana' } }) });
+    await cronSync.syncBotAutomation(bot);
+    const create = readCommands().find((args) => args.includes('create'));
+    assert.ok(create, 'it is scheduled instead of waiting for an app review');
+    const jobId = bot.hermesCronJobIds[automation.id];
+    assert.deepEqual(JSON.parse(readPythonCommands().find((args) => args[2] === jobId)[3]),
+      [...cronSync.scheduledBotToolsets(), 'no_mcp'], 'and it gets no connected app');
+    setJobs([{ id: jobId, name: cronSync.jobNameFor(bot, automation), enabled: true, state: 'scheduled' }]);
+    assert.deepEqual(await cronSync.runBotAutomationNow(bot, automation.id), { status: 'started', jobId });
+  } finally {
+    cronSync.setScheduledMcpAppsPolicy(baseAppPolicy);
+    fs.writeFileSync(jobsFile, before);
+  }
+});
+
 test('Run now starts a long run and answers at once instead of waiting for it to finish', async () => {
   const bot = { id: 'bot-run', name: 'Disk Bot', automations: [
     { id: 'slow', name: 'Daily disk check', enabled: true, frequency: 'daily', time: '09:00', prompt: 'Check the disk' },
