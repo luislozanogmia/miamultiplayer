@@ -2009,13 +2009,44 @@
       renderHarnessAuth(null);
       return Promise.resolve();
     }
-    return api('/api/settings/harness/auth/cancel', {method:'POST', body:{provider:activeProvider}}).then(function(){
+    var generation = harnessAuthGeneration;
+    return api('/api/settings/harness/auth/cancel', {method:'POST', body:{provider:activeProvider}}).then(function(res){
+      if(!harnessAuthFlowIsCurrent(generation, activeProvider)) return false;
+      if(res.status !== 200) throw new Error('Could not cancel sign-in. Try again.');
       renderHarnessAuth(null);
       renderHarnessConnectionActions();
       renderHarnessOnboarding();
+      return true;
     }).catch(function(){
+      if(!harnessAuthFlowIsCurrent(generation, activeProvider)) return false;
       var error = el('#harnessOnboardingError');
       if(error) error.textContent = 'Could not cancel sign-in. Try again.';
+      return false;
+    });
+  }
+
+  function restartClaudeHarnessAuth(){
+    var provider = harnessOnboardingState.provider;
+    var restart = el('#harnessAuthRestart');
+    if(provider !== 'claude-subscription-directsdk-experimental' || !restart || restart.disabled || restart.hidden) return;
+    restart.disabled = true;
+    // Invalidate all pending polls/completions before clearing their visible state.
+    var cancellation = cancelHarnessAuthFlow(provider);
+    var generation = harnessAuthGeneration;
+    renderHarnessAuth(null);
+    var error = el('#harnessOnboardingError');
+    if(error) error.textContent = '';
+    return cancellation.then(function(cancelled){
+      if(!harnessAuthFlowIsCurrent(generation, provider)) return;
+      restart.disabled = false;
+      if(!cancelled){
+        renderHarnessAuth({provider:provider, state:'error', error:'Could not cancel sign-in. Try again.'});
+        return;
+      }
+      // Reuse the normal connect path and its provider-auth redirect;
+      // an old connected status must not skip this explicitly requested login.
+      harnessAuthAwaitingSave = true;
+      connectHarnessAuth();
     });
   }
 
@@ -2047,6 +2078,7 @@
     var completionInput = el('#harnessAuthCompletionCode');
     var completionSubmit = el('#harnessAuthCompletionSubmit');
     var cancel = el('#harnessAuthCancel');
+    var restart = el('#harnessAuthRestart');
     if(!panel) return;
     var auth = value && typeof value === 'object' ? value : {};
     if(auth.state === 'connected' && auth.provider){
@@ -2059,7 +2091,13 @@
       ['claude-subscription-directsdk-experimental', 'openai-codex', 'xai-oauth'].indexOf(harnessOnboardingState.provider) !== -1 &&
       (!auth.provider || auth.provider === harnessOnboardingState.provider);
     panel.hidden = !active;
+    if(restart){
+      restart.hidden = !active || auth.provider !== 'claude-subscription-directsdk-experimental' || ['waiting', 'error'].indexOf(auth.state) === -1;
+      if(active) restart.disabled = false;
+    }
     if(!active){
+      harnessAuthLinks = {url:'', code:''};
+      if(link){ link.hidden = true; link.removeAttribute('href'); }
       if(completion) completion.hidden = true;
       if(completionInput){ completionInput.value = ''; completionInput.disabled = false; }
       if(cancel) cancel.hidden = true;
@@ -2083,7 +2121,7 @@
     }
     // A sign-in page must not cover the code: when Mia is the default browser,
     // the plain link would open right over this panel.
-    harnessAuthLinks = {url: auth.verificationUrl || '', code: auth.userCode || ''};
+    harnessAuthLinks = {url: auth.verificationUrl || '', code: auth.userCode || '', attemptId: auth.attemptId || null};
     var copyLink = el('#harnessAuthCopyLink'), openInMia = el('#harnessAuthOpenInMia');
     if(copyLink) copyLink.hidden = !auth.verificationUrl;
     if(openInMia) openInMia.hidden = !(auth.verificationUrl && harnessAuthMiaIsDefault && window.miaNativeBrowser);
@@ -2614,6 +2652,9 @@
     });
   }
   el('#harnessOnboardingContinue').addEventListener('click', function(){
+    connectHarnessAuth();
+  });
+  function connectHarnessAuth(){
     var button = el('#harnessOnboardingContinue');
     var error = el('#harnessOnboardingError');
     var authProvider = harnessOnboardingState.provider;
@@ -2724,7 +2765,7 @@
       renderHarnessConnectionActions();
       renderHarnessOnboarding();
     });
-  });
+  }
   el('#harnessAuthCompletion').addEventListener('submit', function(event){
     event.preventDefault();
     var input = el('#harnessAuthCompletionCode');
@@ -2736,11 +2777,11 @@
     var completionGeneration = harnessAuthGeneration;
     var completionProvider = harnessOnboardingState.provider;
     api('/api/settings/harness/auth/complete', {method:'POST', body:{
-      provider:'claude-subscription-directsdk-experimental', code:code
+      provider:'claude-subscription-directsdk-experimental', code:code, attemptId:harnessAuthLinks.attemptId
     }}).then(function(res){
       if(!harnessAuthFlowIsCurrent(completionGeneration, completionProvider)) return;
-      if(input) input.value = '';
       if(res.status !== 202) throw new Error((res.data && res.data.error) || 'Could not submit Claude sign-in');
+      if(input) input.value = '';
       renderHarnessAuth(res.data && res.data.auth);
       pollHarnessAuth();
     }).catch(function(err){
@@ -2761,6 +2802,9 @@
   });
   el('#harnessAuthCancel').addEventListener('click', function(){
     void cancelHarnessAuthFlow(harnessOnboardingState.provider);
+  });
+  el('#harnessAuthRestart').addEventListener('click', function(){
+    void restartClaudeHarnessAuth();
   });
   el('#harnessOnboardingClose').addEventListener('click', function(){
     closeHarnessOnboarding();
@@ -11435,7 +11479,8 @@
     [sidebar, el('#automationsSidebarBtn')].filter(Boolean).forEach(function(toggle){
       toggle.addEventListener('click', function(){
         var collab = document.body.classList.contains('browser-collab-mode');
-        var open = collab ? !document.body.classList.contains('browser-sidebar-open') : !browserSidebarWanted();
+        // A click during a hover preview pins that same pane open.
+        var open = sidebarHoverOpen || (collab ? !document.body.classList.contains('browser-sidebar-open') : !browserSidebarWanted());
         try { localStorage.setItem(BROWSER_SIDEBAR_CLOSED_KEY, open ? '0' : '1'); } catch(_sidebarStorageError) {}
         if(collab) setBrowserSidebarOpen(open);
         applyLeftPane();
@@ -11969,6 +12014,13 @@
         openAutomationDetail(row.getAttribute('data-bot-id'), row.getAttribute('data-automation-id'));
       });
     });
+  }
+
+  var nativeCopyStatusUi = null;
+  function syncNativeCopyStatus(){
+    if(!window.MiaCopyStatus) return;
+    if(!nativeCopyStatusUi) nativeCopyStatusUi = window.MiaCopyStatus.create({api:api});
+    nativeCopyStatusUi.watch(inHubRoom() ? '' : chatWs.activeRoomId || '');
   }
 
   // ---------- Bot copies ----------
@@ -14226,7 +14278,7 @@
     var markCol = visuallyGrouped
       // The group header already shows the time; follow-ups only show a send status.
       ? '<span class="chat-msg-mark-time">' + (m.pending || m.sendFailed ? timeText : '') + '</span>'
-      : '<span class="chat-msg-mark' + (isHuman ? '' : ' agent') + (!isHuman && isMiaOrchestrator(name, name === 'Mia' ? 'gateway' : null) ? ' mia-mark-host' : '') + '">' + (isHuman ? mark : agentAvatarHtml(name, name === 'Mia' ? 'gateway' : bot.id, 28, null, bot.color, true)) + '</span>';
+      : '<span class="chat-msg-mark' + (isHuman ? '' : ' agent') + (!isHuman && isMiaOrchestrator(name, name === 'Mia' ? 'gateway' : null) ? ' mia-mark-host' : '') + '">' + (isHuman ? mark : agentAvatarHtml(name, name === 'Mia' ? 'gateway' : bot.id, 28, null, bot.color, true)) + (!isHuman && !m.hubMessage ? '<span data-native-copy-slot data-bot-id="' + esc(bot.id || '') + '" data-bot-name="' + esc(name) + '"></span>' : '') + '</span>';
     // Message actions use the shared context menu, which reads the row's
     // existing permission attributes instead of recomputing them on click.
     var showThreadAction = !opts.inThread && !m.pending && !m.sendFailed && !(m.hubMessage && (m.hubLocal || m.deleted));
@@ -15035,6 +15087,7 @@
 
   function renderChatThread(options){
     syncDetailsFiles();
+    if(typeof syncNativeCopyStatus === 'function') syncNativeCopyStatus();
     var thread = el('#chatThread');
     if(!thread) return;
     renderGoalChip();
@@ -15152,7 +15205,7 @@
       var thinkingName = canonicalAgentDisplayName(state.thinkingAgentName || lastAddressedAgentInRoom(roomId) || chatWs.activeLabel || 'agent');
       var thinkingTag = agentTagFor(thinkingName);
       var thinkingIsMia = isMiaOrchestrator(thinkingName, thinkingName === 'Mia' ? 'gateway' : null);
-      html += '<div class="chat-msg-row' + (isDirectChatRoom() ? ' is-direct' : '') + '"><span class="chat-msg-mark agent' + (thinkingIsMia ? ' mia-mark-host' : '') + '">' + agentAvatarHtml(thinkingName, thinkingIsMia ? 'gateway' : null, 28, thinkingIsMia ? 'activity' : null, null, true) + '</span>' +
+      html += '<div class="chat-msg-row' + (isDirectChatRoom() ? ' is-direct' : '') + '"><span class="chat-msg-mark agent' + (thinkingIsMia ? ' mia-mark-host' : '') + '">' + agentAvatarHtml(thinkingName, thinkingIsMia ? 'gateway' : null, 28, thinkingIsMia ? 'activity' : null, null, true) + '<span data-native-copy-slot data-bot-name="' + esc(thinkingName) + '"></span></span>' +
         '<div class="chat-msg-body"><div class="chat-msg-head"><span class="chat-msg-name">' + esc(thinkingName) + '</span>' +
         (thinkingTag ? '<span class="chat-msg-tag">' + esc(thinkingTag) + '</span>' : '') + '</div>' +
         '<div class="chat-msg-text chat-msg-thinking chat-msg-thinking-local" aria-live="polite"><span class="chat-thinking-shimmer">' + esc(chatThinkingText(state)) + '</span></div></div></div>';
@@ -15186,6 +15239,7 @@
     wireChatSteps(thread);
     wireChatArtifactPreviews(thread);
     wireChatHistoryControl(thread, roomId);
+    if(typeof syncNativeCopyStatus === 'function') syncNativeCopyStatus();
     syncChatThreadPanel();
   }
 
@@ -20193,7 +20247,9 @@
     if(document.body.classList.contains('mia-session-mode') && document.body.classList.contains('browser-collab-mode')) return false;
     try { return localStorage.getItem('mia.browserSidebarClosed') !== '1'; } catch(_sidebarStorageError) { return true; }
   }
-  function setBrowserSidebarOpen(open){
+  var sidebarHoverOpen = false;
+  function setBrowserSidebarOpen(open, transient){
+    if(!transient) sidebarHoverOpen = false;
     document.body.classList.toggle('browser-sidebar-open', open);
     els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(toggle){
       toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
@@ -20203,8 +20259,9 @@
   }
   // Outside the browser and Automations, the sidebar is a column of the
   // chat layout; closing it there leaves the conversation the whole width.
-  function applyLeftPane(){
-    var closed = !browserSidebarWanted();
+  function applyLeftPane(transient){
+    if(!transient) sidebarHoverOpen = false;
+    var closed = !(sidebarHoverOpen || browserSidebarWanted());
     document.body.classList.toggle('left-pane-closed', closed);
     if(document.body.classList.contains('browser-collab-mode')) return;
     els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(toggle){
@@ -20229,6 +20286,43 @@
   };
   if(window.miaSyncRightToggle) window.miaSyncRightToggle();
   applyLeftPane();
+  // Hover previews never change the saved pinned/collapsed preference.
+  (function installSidebarHoverDrawer(){
+    var sidebar = el('.chat-sidebar');
+    var timer;
+    if(!sidebar) return;
+    function cancel(){ clearTimeout(timer); }
+    function close(){
+      if(!sidebarHoverOpen) return;
+      sidebarHoverOpen = false;
+      if(document.body.classList.contains('browser-collab-mode')) setBrowserSidebarOpen(browserSidebarWanted(), true);
+      applyLeftPane(true);
+    }
+    function enter(event){
+      if(event.pointerType && event.pointerType !== 'mouse') return;
+      cancel();
+      var collab = document.body.classList.contains('browser-collab-mode');
+      if(collab ? document.body.classList.contains('browser-sidebar-open') : !document.body.classList.contains('left-pane-closed')) return;
+      sidebarHoverOpen = true;
+      // Use exactly the click-open layout, including the rail at x=0 and
+      // the narrowed browser surface (native webviews cannot be overlaid).
+      if(collab) setBrowserSidebarOpen(true, true);
+      applyLeftPane(true);
+    }
+    function leave(){ cancel(); timer = setTimeout(close, 220); }
+    els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(toggle){
+      toggle.addEventListener('pointerenter', enter);
+      toggle.addEventListener('pointerleave', leave);
+    });
+    sidebar.addEventListener('pointerenter', cancel);
+    sidebar.addEventListener('pointerleave', leave);
+    sidebar.addEventListener('focusin', cancel);
+    document.addEventListener('keydown', function(event){ if(event.key === 'Escape'){ cancel(); close(); } });
+    document.addEventListener('pointerdown', function(event){
+      if(sidebar.contains(event.target) || event.target.closest('#localBrowserSidebarBtn, #automationsSidebarBtn')) return;
+      cancel(); close();
+    });
+  })();
   (function watchSidebarUnread(){
     var scroll = el('.chat-sidebar-scroll');
     if(!scroll || typeof MutationObserver !== 'function') return;
@@ -20241,11 +20335,7 @@
   })();
   function closeBrowserSidebarDrawer(){
     if(!document.body.classList.contains('browser-sidebar-open')) return;
-    document.body.classList.remove('browser-sidebar-open');
-    els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(sidebar){
-      sidebar.setAttribute('aria-expanded', 'false');
-      sidebar.setAttribute('aria-label', 'Open your bots');
-    });
+    setBrowserSidebarOpen(false);
   }
   function runToolsAction(action){
     // Views (Automations, Artifacts, Browser) are the same in Solo and a

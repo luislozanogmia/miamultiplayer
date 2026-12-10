@@ -32,6 +32,7 @@ const db = require('./db');
 const { createBotPackageStore } = require('./bot-packages');
 const { configuredHermesLaunch, requiredConfiguredExecutable, requiredConfiguredPath } = require('./runtime-paths');
 const { buildScheduledBotPrompt, hermesProcessEnv } = require('./inference');
+const { scriptsForRun } = require('./automation-script-steps');
 const { isPlaceholderModel } = require('./chat-model-selection');
 const {
   SAFE_DERIVATIVE_PREVIEW_MIME_TYPES,
@@ -406,13 +407,16 @@ function botPackageDirectoryFor(bot) {
 
 // The step-reporting context Mia stores on the Hermes job. The model never
 // sees or supplies it: the report_step tool reads it from the job record, so
-// a bot can only report into its own automation and its own folder.
+// a bot can only report into its own automation and its own folder. `scripts`
+// names the steps the tool runs itself and the file each one is pinned to.
 function runReportContextFor(automation) {
   const id = cleanAutomationId(automation && automation.id);
   const steps = Array.isArray(automation && automation.steps)
     ? automation.steps.map((step) => String(step || '').trim()).filter(Boolean).length
     : 0;
-  return id && steps ? { automationId: id, steps: Math.min(steps, MAX_AUTOMATION_STEPS) } : null;
+  if (!id || !steps) return null;
+  const scripts = scriptsForRun(automation);
+  return { automationId: id, steps: Math.min(steps, MAX_AUTOMATION_STEPS), ...(Object.keys(scripts).length ? { scripts } : {}) };
 }
 
 const cronPluginsReady = new Map();
@@ -1709,6 +1713,7 @@ module.exports = {
   automationRunChecklistSince,
   automationChecklist,
   readRunReports,
+  runReportContextFor,
   artifactWorkspaceForBot,
   teamBotWorkspace,
   teamBotWorkFolder,

@@ -10,6 +10,7 @@
 
 const crypto = require('crypto');
 const { MAX_BOT_AUTOMATIONS, MAX_AUTOMATION_STEPS, isValidAutomationTime } = require('./cron-sync');
+const { scriptStepError } = require('./automation-script-steps');
 
 const SCHEMA_VERSION = 1;
 const ACTIONS = ['create', 'update', 'run_now', 'stop', 'pause', 'resume'];
@@ -136,6 +137,8 @@ function normalizeSteps(input) {
   }
   const steps = input.map((step) => cleanLine(step, 500));
   if (steps.some((step) => !step)) return { error: 'steps cannot be empty' };
+  const scriptError = steps.map(scriptStepError).find(Boolean);
+  if (scriptError) return { error: scriptError };
   return { steps };
 }
 
@@ -286,6 +289,7 @@ function automationActionInstruction(bot, { timezone = '', askBeforeDo = true } 
     'To act, end your reply with exactly one block, and say in one short sentence what you did:',
     '<MIA_AUTOMATION>{"schemaVersion":1,"action":"create","automation":{"name":"Morning news digest","goal":"Five top AI stories from the last 24 hours, each with a source link","schedule":{"frequency":"daily","time":"08:00","timezone":"America/Mexico_City"},"steps":["Search today\'s AI news","Pick the five that matter most","Write two sentences each","Post the list here"],"output":"A short list in this chat"}}</MIA_AUTOMATION>',
     '- create: name, schedule and 1-20 steps are required; goal and output are optional. schedule.frequency is interval (with intervalMinutes), daily (time, optional weekdaysOnly), weekly (day as a weekday name, time) or monthly (day 1-31, time). Use 24-hour HH:MM and an IANA timezone.',
+    '- A step that must happen the same way every time can be a script: write the file in your working folder first (.sh, .py, .js or .mjs), then make the step exactly "run: <file>", for example "run: scripts/check.sh". Mia runs that file herself during the run and records the step from its exit code. She runs only the file as it was when the automation was saved, so after you change a script, send an update with the steps again.',
     '- update: {"schemaVersion":1,"action":"update","automationId":"<id>","automation":{...only the fields that change}}.',
     '- run_now: {"schemaVersion":1,"action":"run_now","automationId":"<id>"} runs a saved automation once now. When the user asks to run an automation, use run_now and do not do its work yourself in this reply.',
     '- stop: {"schemaVersion":1,"action":"stop","automationId":"<id>"} ends the run going now; the automation stays on.',

@@ -1862,10 +1862,25 @@ exit 8
       method: 'POST', headers, body: JSON.stringify({ provider, code: 'fixture-completion-code' }),
     });
     assert.equal(incompletePaste.status, 409);
+    const incompleteBody = await incompletePaste.json();
+    assert.equal(incompleteBody.code, 'incomplete_code');
+    assert.match(incompleteBody.error, /complete code.*#/);
+    assert.doesNotMatch(incompleteBody.error, /expired/);
+    for (const code of ['fixture-completion-code#', 'fixture#extra#state']) {
+      const malformed = await fetch(`${server.origin}/api/settings/harness/auth/complete`, {
+        method: 'POST', headers, body: JSON.stringify({ provider, code }),
+      });
+      assert.equal(malformed.status, 409);
+      assert.equal((await malformed.json()).code, 'incomplete_code');
+    }
     const staleManualPaste = await fetch(`${server.origin}/api/settings/harness/auth/complete`, {
       method: 'POST', headers, body: JSON.stringify({ provider, code: 'fixture-completion-code#old-state' }),
     });
     assert.equal(staleManualPaste.status, 409);
+    const staleBody = await staleManualPaste.json();
+    assert.equal(staleBody.code, 'state_mismatch');
+    assert.match(staleBody.error, /Start again/);
+    assert.doesNotMatch(staleBody.error, /expired|fixture-completion-code|old-state/);
     const staleCompletion = await fetch(`${server.origin}/api/settings/harness/auth/complete`, {
       method: 'POST', headers, body: JSON.stringify({ provider, code: 'fixture-completion-code#old-state', state: 'old-state' }),
     });
@@ -1907,7 +1922,7 @@ test('Claude subscription login can be cancelled and retried without duplicate c
 printf '%s\\n' "$*" >> "${invocationLog}"
 if [ "$1 $2" = "auth status" ]; then printf '%s\\n' '{"loggedIn":false}'; exit 0; fi
 if [ "$1 $2 $3" = "auth login --claudeai" ]; then
-  printf '%s\\n' 'https://claude.com/cai/oauth/authorize?state=cancel-fixture'
+  printf '%s\\n' "https://claude.com/cai/oauth/authorize?state=cancel-fixture-$$"
   IFS= read -r code
   exit 9
 fi
@@ -1929,7 +1944,9 @@ exit 8
     const start = () => fetch(`${server.origin}/api/settings/harness/auth/start`, {
       method: 'POST', headers, body: JSON.stringify({ provider }),
     });
-    assert.equal((await start()).status, 200);
+    const first = await start();
+    assert.equal(first.status, 200);
+    const firstState = new URL((await first.json()).auth.verificationUrl).searchParams.get('state');
     assert.equal((await start()).status, 200);
     assert.equal((fs.readFileSync(invocationLog, 'utf8').match(/auth login --claudeai/g) || []).length, 1);
 
@@ -1939,15 +1956,28 @@ exit 8
     assert.equal(cancel.status, 200, await cancel.text());
     const cancelledState = await fetch(`${server.origin}/api/settings/harness/auth`, { headers: { cookie } });
     assert.equal((await cancelledState.json()).auth.state, 'idle');
+    const afterCancel = await fetch(`${server.origin}/api/settings/harness/auth/complete`, {
+      method: 'POST', headers, body: JSON.stringify({ provider, code: `fixture#${firstState}` }),
+    });
+    assert.equal(afterCancel.status, 409);
+    assert.equal((await afterCancel.json()).code, 'no_active_flow');
 
-    assert.equal((await start()).status, 200);
+    const second = await start();
+    assert.equal(second.status, 200);
+    const secondState = new URL((await second.json()).auth.verificationUrl).searchParams.get('state');
+    assert.notEqual(secondState, firstState, 'restart creates a fresh CLI OAuth attempt');
+    const oldCode = await fetch(`${server.origin}/api/settings/harness/auth/complete`, {
+      method: 'POST', headers, body: JSON.stringify({ provider, code: `fixture#${firstState}` }),
+    });
+    assert.equal(oldCode.status, 409);
+    assert.equal((await oldCode.json()).code, 'state_mismatch');
     assert.equal((fs.readFileSync(invocationLog, 'utf8').match(/auth login --claudeai/g) || []).length, 2);
     const invalid = await fetch(`${server.origin}/api/settings/harness/auth/complete`, {
       method: 'POST', headers, body: JSON.stringify({ provider, code: 'line-one\nline-two' }),
     });
     assert.equal(invalid.status, 400);
     const rejected = await fetch(`${server.origin}/api/settings/harness/auth/complete`, {
-      method: 'POST', headers, body: JSON.stringify({ provider, code: 'rejected-fixture-code#cancel-fixture' }),
+      method: 'POST', headers, body: JSON.stringify({ provider, code: `rejected-fixture-code#${secondState}` }),
     });
     assert.equal(rejected.status, 202);
     let failed = null;
@@ -1963,6 +1993,76 @@ exit 8
   } finally {
     await stopServer(server);
   }
+});
+
+test('Claude short authorization links bind completion to the live attempt and leave OAuth validation to the CLI', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'miaos-claude-short-link-'));
+  const claude = path.join(root, 'claude');
+  const loggedIn = path.join(root, 'logged-in');
+  fs.writeFileSync(claude, `#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  if [ -f "${loggedIn}" ]; then printf '%s\\n' '{"loggedIn":true}'; else printf '%s\\n' '{"loggedIn":false}'; fi
+  exit 0
+fi
+if [ "$1 $2 $3" = "auth login --claudeai" ]; then
+  printf '%s\\n' 'https://claude.ai/oauth/authorize?public-fixture-opaque-authorization-request'
+  IFS= read -r code
+  if [ "$code" = "public-fixture-code#public-fixture-state" ]; then : > "${loggedIn}"; exit 0; fi
+  exit 9
+fi
+exit 8
+`, { mode: 0o700 });
+  seedUsers(path.join(root, 'mia.db'), [{ ...BOOT_ADMIN, role: 'member' }]);
+  const server = await startServer({ existingRoot: root, extraEnv: {
+    HERMES_PYTHON: 'python3', CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND: claude,
+    CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR: path.join(root, 'config'),
+  } });
+  try {
+    const cookie = await loginAsBootAdmin(server);
+    const headers = { cookie, 'content-type': 'application/json' };
+    const provider = 'claude-subscription-directsdk-experimental';
+    const post = (route, body) => fetch(`${server.origin}/api/settings/harness/auth/${route}`, {
+      method: 'POST', headers, body: JSON.stringify({ provider, ...body }),
+    });
+    const begin = async () => {
+      const response = await post('start', { reauthenticate: true });
+      assert.equal(response.status, 200);
+      const auth = (await response.json()).auth;
+      assert.equal(auth.state, 'waiting');
+      assert.ok(auth.attemptId);
+      assert.equal(new URL(auth.verificationUrl).searchParams.has('state'), false);
+      return auth;
+    };
+    const stateAfter = async (target) => {
+      let auth;
+      for (let i = 0; i < 100; i += 1) {
+        auth = (await (await fetch(`${server.origin}/api/settings/harness/auth`, { headers: { cookie } })).json()).auth;
+        if (auth.state === target) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.equal(auth.state, target);
+    };
+    const first = await begin();
+    const code = 'public-fixture-code#public-fixture-state';
+    for (const attemptId of [undefined, 'unrelated-attempt']) {
+      const response = await post('complete', { code, attemptId });
+      assert.equal(response.status, 409);
+      assert.equal((await response.json()).code, 'state_mismatch');
+    }
+    assert.equal((await post('cancel', {})).status, 200);
+    const second = await begin();
+    assert.notEqual(second.attemptId, first.attemptId);
+    assert.equal((await post('complete', { code, attemptId: first.attemptId })).status, 409);
+    const rejected = await post('complete', { code: 'public-fixture-code#wrong-state', attemptId: second.attemptId });
+    assert.equal(rejected.status, 202, 'only the matching live CLI receives the code');
+    await stateAfter('error');
+    assert.equal(fs.existsSync(loggedIn), false, 'CLI rejection cannot become connected');
+    const third = await begin();
+    const accepted = await post('complete', { code, attemptId: third.attemptId });
+    assert.equal(accepted.status, 202);
+    await stateAfter('connected');
+    assert.doesNotMatch(server.logs.join(''), /public-fixture-code|public-fixture-state/);
+  } finally { await stopServer(server); }
 });
 
 test('backend shutdown terminates an in-progress Claude login child', async () => {

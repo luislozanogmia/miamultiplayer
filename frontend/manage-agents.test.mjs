@@ -873,7 +873,7 @@ test('creating a bot from the tools menu does not close browser mode, but every 
   const source = await readFile(appUrl, 'utf8');
   // Bot store joins new-bot in this exception: it renders into the same
   // side chat pane too, so opening it shouldn't kill browser mode either.
-  assert.match(source, /function closeBrowserSidebarDrawer\(\)[\s\S]*classList\.remove\('browser-sidebar-open'\)/);
+  assert.match(source, /function closeBrowserSidebarDrawer\(\)[\s\S]*?setBrowserSidebarOpen\(false\);/);
   assert.match(source, /function runToolsAction\(action\)[\s\S]*if\(localBrowserState\.open && action !== 'web-browser' && action !== 'new-bot' && action !== 'bot-store' && action !== 'skills'\) closeLocalBrowser\(\);/);
 });
 

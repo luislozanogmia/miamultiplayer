@@ -305,7 +305,7 @@ function createMiaAppTools({ browserWork, botRuns, botAutomationActions, automat
         const bot = created.bot || created;
         return { bot_id: bot.id, name: bot.name };
       } },
-    automation_propose: { group: 'C', trust: 'automations', description: "Ask to add or change a bot's automation. automation has name, schedule and steps (a list of instructions). schedule has frequency (interval, daily, weekly, monthly) and time (09:00); add weekdaysOnly: true on daily for Monday to Friday, day on weekly (a full weekday name) or monthly (a day of the month), intervalMinutes on interval.", args: { bot_id: 'string', automation_id: 'string, to change one', automation: 'object' },
+    automation_propose: { group: 'C', trust: 'automations', description: "Ask to add or change a bot's automation. automation has name, schedule and steps (a list of instructions; a step written \"run: <file>\" runs that script from the bot's folder). schedule has frequency (interval, daily, weekly, monthly) and time (09:00); add weekdaysOnly: true on daily for Monday to Friday, day on weekly (a full weekday name) or monthly (a day of the month), intervalMinutes on interval.", args: { bot_id: 'string', automation_id: 'string, to change one', automation: 'object' },
       async prepare({ call, args }) {
         const { bot, fields } = await saveAutomation(call, args);
         const schedule = fields.schedule ? Object.values(fields.schedule).join(' ') : '';

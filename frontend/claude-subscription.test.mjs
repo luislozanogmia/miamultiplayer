@@ -103,6 +103,159 @@ test('Claude polling ignores stale responses after cancellation or switching', a
   assert.match(source, /\['starting', 'waiting', 'completing'\]\.indexOf\(auth\.state\)/);
 });
 
+function authInteractionHarness(){
+  const provider = 'claude-subscription-directsdk-experimental';
+  const nodes = new Map();
+  const pending = [], calls = [];
+  const node = selector => {
+    if(!nodes.has(selector)) nodes.set(selector, {
+      hidden:false, disabled:false, value:'', textContent:'', handlers:{},
+      classList:{remove(){}}, removeAttribute(name){ delete this[name]; },
+      addEventListener(name, handler){ this.handlers[name] = handler; },
+      click(){ if(!this.disabled) this.handlers.click?.({preventDefault(){}}); }, focus(){},
+    });
+    return nodes.get(selector);
+  };
+  const context = {
+    harnessAuthGeneration:0, harnessAuthPollTimer:null, harnessAuthAwaitingSave:true,
+    harnessConnectionPending:provider, harnessConnectionState:{},
+    harnessOnboardingState:{provider}, harnessAuthLinks:{url:'old-link', code:''},
+    harnessAuthCopiedCode:'', harnessAuthMiaIsDefault:false,
+    HERMES_AUTH_NAMES:{[provider]:'Claude'}, window:{open:url => calls.push(['open', url])},
+    el:node, api:(url, options) => {
+      calls.push([url, options]);
+      return new Promise((resolve, reject) => pending.push({url, resolve, reject}));
+    },
+    clearTimeout(){}, setTimeout(){ return 1; },
+    renderHarnessConnectionActions(){}, renderHarnessOnboarding(){},
+    refreshHarnessAuthDefaultBrowser(){}, setHarnessActionLabel(){},
+    saveHarnessSelection(){ calls.push(['save']); }, pollHarnessAuth(){ calls.push(['poll']); },
+    Promise,
+  };
+  vm.createContext(context);
+  const helpers = source.slice(source.indexOf('  function stopHarnessAuthPolling('), source.indexOf('\n  var harnessAuthLinks ='));
+  const render = source.slice(source.indexOf('  function renderHarnessAuth('), source.indexOf('  function pollHarnessAuth('));
+  const handlers = source.slice(source.indexOf("  el('#harnessOnboardingContinue').addEventListener"), source.indexOf("  el('#harnessAuthCopyCode').addEventListener"));
+  vm.runInContext(helpers + render + handlers, context);
+  context.renderHarnessAuth({provider, state:'waiting', verificationUrl:'old-link', attemptId:'public-fixture-attempt'});
+  node('#harnessAuthCompletionCode').value = 'test-code#test-state';
+  node('#harnessOnboardingError').textContent = 'Old error';
+  return {context, node, pending, calls, provider};
+}
+const flushAuth = () => new Promise(resolve => setImmediate(resolve));
+
+test('Start again clears stale UI and cancels before the existing connect path starts', async () => {
+  const h = authInteractionHarness();
+  h.context.harnessConnectionState[h.provider] = true;
+  const restarting = h.context.restartClaudeHarnessAuth();
+  assert.equal(h.pending.length, 1);
+  assert.equal(h.pending[0].url, '/api/settings/harness/auth/cancel');
+  assert.equal(h.node('#harnessAuthCompletionCode').value, '');
+  assert.equal(h.node('#harnessOnboardingError').textContent, '');
+  assert.equal(h.context.harnessAuthLinks.url, '');
+  assert.equal(h.node('#harnessAuthLink').hidden, true);
+  assert.equal(h.context.restartClaudeHarnessAuth(), undefined, 'double click cannot cancel twice');
+  h.pending.shift().resolve({status:200});
+  await restarting;
+  assert.equal(h.pending[0].url, '/api/settings/harness/auth/start');
+  assert.equal(h.pending[0].url.includes('cancel'), false);
+  assert.equal(h.calls.some(([name]) => name === 'save'), false);
+  assert.equal(h.calls.filter(([name]) => name === 'open').length, 1);
+  assert.match(h.calls.find(([name]) => name === 'open')[1], /reauthenticate=true/);
+});
+
+test('Start again starts a fresh flow even if status validation keeps Continue disabled', async () => {
+  const h = authInteractionHarness();
+  h.context.harnessConnectionValidationPending = true;
+  h.context.renderHarnessOnboarding = () => {
+    h.node('#harnessOnboardingContinue').disabled = h.context.harnessConnectionValidationPending || h.context.harnessAuthAwaitingSave;
+  };
+  h.context.renderHarnessOnboarding();
+  assert.equal(h.node('#harnessOnboardingContinue').disabled, true);
+  const restarting = h.context.restartClaudeHarnessAuth();
+  h.pending.shift().resolve({status:200});
+  await restarting;
+  assert.equal(h.pending[0].url, '/api/settings/harness/auth/start');
+  assert.equal(h.context.harnessAuthAwaitingSave, true);
+});
+
+test('Start again is available only in Claude waiting/error, not completing or other providers', () => {
+  const h = authInteractionHarness();
+  for(const state of ['waiting', 'error']){
+    h.context.renderHarnessAuth({provider:h.provider, state});
+    assert.equal(h.node('#harnessAuthRestart').hidden, false);
+  }
+  for(const state of ['starting', 'completing', 'connected']){
+    h.context.renderHarnessAuth({provider:h.provider, state});
+    assert.equal(h.node('#harnessAuthRestart').hidden, true);
+  }
+  h.context.harnessOnboardingState.provider = 'openai-codex';
+  h.context.renderHarnessAuth({provider:'openai-codex', state:'waiting'});
+  assert.equal(h.node('#harnessAuthRestart').hidden, true);
+});
+
+test('restart ignores stale cancel success/failure after switching provider', async () => {
+  for(const reject of [false, true]){
+    const h = authInteractionHarness();
+    const restarting = h.context.restartClaudeHarnessAuth();
+    h.context.stopHarnessAuthPolling();
+    h.context.harnessOnboardingState.provider = 'openai-codex';
+    h.node('#harnessOnboardingError').textContent = 'New provider state';
+    const pending = h.pending.shift();
+    if(reject) pending.reject(new Error('offline')); else pending.resolve({status:200});
+    await restarting;
+    assert.equal(h.pending.length, 0);
+    assert.equal(h.node('#harnessOnboardingError').textContent, 'New provider state');
+  }
+});
+
+test('restart does not start a new flow when cancellation fails', async () => {
+  const h = authInteractionHarness();
+  const restarting = h.context.restartClaudeHarnessAuth();
+  h.pending.shift().resolve({status:503});
+  await restarting;
+  assert.equal(h.pending.length, 0);
+  assert.equal(h.node('#harnessAuthRestart').hidden, false);
+  assert.equal(h.node('#harnessAuthRestart').disabled, false);
+  assert.match(h.node('#harnessOnboardingError').textContent, /Could not cancel/);
+});
+
+test('failed completion keeps code for correction; accepted completion clears it', async () => {
+  const h = authInteractionHarness();
+  const submit = () => h.node('#harnessAuthCompletion').handlers.submit({preventDefault(){}});
+  submit();
+  assert.equal(h.calls.at(-1)[1].body.attemptId, 'public-fixture-attempt');
+  h.pending.shift().resolve({status:400, data:{error:'Use the code from this attempt'}});
+  await flushAuth();
+  assert.equal(h.node('#harnessAuthCompletionCode').value, 'test-code#test-state');
+  assert.equal(h.node('#harnessAuthCompletionCode').disabled, false);
+  submit();
+  h.pending.shift().resolve({status:202, data:{auth:{provider:h.provider, state:'completing'}}});
+  await flushAuth();
+  assert.equal(h.node('#harnessAuthCompletionCode').value, '');
+  assert.equal(h.node('#harnessAuthRestart').hidden, true);
+});
+
+test('old completion and start responses cannot overwrite a restarted flow', async () => {
+  const h = authInteractionHarness();
+  h.node('#harnessAuthCompletion').handlers.submit({preventDefault(){}});
+  const oldCompletion = h.pending.shift();
+  const restarting = h.context.restartClaudeHarnessAuth();
+  h.pending.shift().resolve({status:200});
+  await restarting;
+  const oldStart = h.pending.shift();
+  h.context.renderHarnessAuth({provider:h.provider, state:'waiting'});
+  const nextRestart = h.context.restartClaudeHarnessAuth();
+  h.pending.shift().resolve({status:200});
+  await nextRestart;
+  h.node('#harnessAuthCompletionCode').value = 'new-test-code';
+  oldCompletion.resolve({status:202, data:{auth:{provider:h.provider, state:'connected'}}});
+  oldStart.resolve({status:200, data:{auth:{provider:h.provider, state:'connected'}}});
+  await flushAuth();
+  assert.equal(h.node('#harnessAuthCompletionCode').value, 'new-test-code');
+  assert.equal(h.calls.some(([name]) => name === 'save' || name === 'poll'), false);
+});
+
 test('Claude sign-in finishes in the browser and asks for the code, with the paste box open', () => {
   assert.match(source, /Finish signing in to Claude in your browser, then paste the code it shows here\./);
   assert.doesNotMatch(source, /Mia will connect automatically/);

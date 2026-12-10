@@ -9,7 +9,12 @@ loadProcessSecretsFromStdin([
   'MIA_GOOGLE_BROKER_RUN_TOKEN',
   'MIA_GOOGLE_BROKER_ADMIN_TOKEN',
   'MIA_GOOGLE_AUTH_OPEN_SECRET',
+  'MIA_BROWSER_VIEWER_TOKEN',
 ]);
+// Lets a web page show the desktop browser (browser-viewer.js). Kept out of
+// process.env so no child process ever inherits it.
+const browserViewerToken = String(process.env.MIA_BROWSER_VIEWER_TOKEN || '');
+delete process.env.MIA_BROWSER_VIEWER_TOKEN;
 
 const path = require('path');
 const http = require('http');
@@ -164,6 +169,7 @@ const { parseSlashCommandText } = require('./slash-command-text');
 const miaBotSetupActions = require('./mia-bot-setup-actions');
 const { INSTANCE_NAME, INSTANCE_TEAM_DESCRIPTION, INSTANCE_DOMAINS, INSTANCE_PASSWORD } = require('./instance');
 const cronSync = require('./cron-sync');
+const automationScriptSteps = require('./automation-script-steps');
 const {
   createConversationRepository,
   USER_CANCELLED_DISPATCH_ERROR,
@@ -237,6 +243,14 @@ const CLERK_JWT_KEY = CLERK_CONFIG.jwtKey;
 const CLERK_ISSUER = CLERK_CONFIG.issuer;
 const MIAOS_CLERK_AUTH = CLERK_CONFIG.enabled;
 const MIAOS_PAGE_CSP = buildPageCsp(CLERK_CONFIG.issuerOrigin);
+// Only Mia's own player script runs; the site's images, styles and fonts load
+// from anywhere; nothing may call out (connect-src) or submit forms.
+const MIRROR_PAGE_CSP = [
+  "default-src 'none'", "script-src 'self'", "style-src 'self' 'unsafe-inline' https: http:",
+  "img-src https: http: data: blob:", "font-src https: http: data:", "media-src https: http: blob:",
+  "frame-src 'self' about: blob: data:", "child-src 'self' about: blob: data:", "connect-src 'none'",
+  "form-action 'none'", "base-uri 'none'", "object-src 'none'", "frame-ancestors 'self'",
+].join('; ');
 const CLERK_SUBJECT_META_KEY = 'clerk.installation.subject';
 const CLERK_EMAIL_META_KEY = 'clerk.installation.email';
 const CLERK_NAME_META_KEY = 'clerk.installation.name';
@@ -1039,6 +1053,17 @@ app.use((req, res, next) => {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Content-Security-Policy', DEMO_LIBRARY_CSP);
   }
+  // The mirrored web page (frontend/mirror.html) draws a site's own images,
+  // styles and fonts, so it gets its own policy: only Mia's player scripts
+  // run, nothing may call out, and the copied site sits in rrweb's inner
+  // frame with scripts disabled.
+  if (req.path === '/mirror.html') {
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    // A sandboxed (opaque-origin) page does not match 'self', so name this
+    // server's own address for the player scripts.
+    res.setHeader('Content-Security-Policy', MIRROR_PAGE_CSP.replace("script-src 'self'", `script-src 'self' ${req.protocol}://${req.get('host')}`)
+      .replace("style-src 'self'", `style-src 'self' ${req.protocol}://${req.get('host')}`));
+  }
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
   if (req.path === '/api' || req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
@@ -1389,6 +1414,9 @@ interruptedWorkModule.registerInterruptedWorkRoutes(app, {
   write: [requireAuth, requireInteractiveAuth],
   ownerFromRequest: req => req.userEmail,
 });
+// Mia in a web page shows the desktop browser running beside this backend.
+const browserViewer = require('./browser-viewer').createBrowserViewer({ viewerToken: browserViewerToken });
+app.use('/api/browser-view', browserViewer.router(express, { requireAuth, requireInteractiveAuth }));
 app.use('/api/hub-bots', requireSessionAuth, require('./hub-bot-client').createHubBotRouter({
   isHeld: (jobId) => interruptedWork.isOpen('team-bot', jobId),
   isClosing: () => backendShutdownStarted,
@@ -1947,6 +1975,7 @@ function authorizeTeamWorkspace(req, workspace) {
 
 app.use('/api', requireAuthForApiPrefix('/conversations'), createConversationRouter({
   service: nativeConversationService,
+  listCopies: (scope) => botCopies.list(scope),
   attachmentStore: nativeConversationAttachmentStore,
   resolvePrincipal: (req) => nativeConversationPrincipal(req.userEmail, workspaceIdFromRequest(req)),
   authorizeTeamWorkspace,
@@ -3805,6 +3834,22 @@ function linkBotSkills(bot) {
     console.error('skills: could not link skills for', bot && bot.id, error.message);
   }
 }
+// Pins every script step of the bot's automations to the file in the bot's
+// folder (see automation-script-steps.js). An automation whose steps did not
+// change keeps its pins, except the one named in `accepted`, which was just
+// reviewed.
+function pinBotScriptSteps(bot, existing, accepted) {
+  const automations = bot && Array.isArray(bot.automations) ? bot.automations : [];
+  if (!automations.some((automation) => automation && (automation.scriptPins
+    || (automation.steps || []).some(automationScriptSteps.scriptOfStep)))) return;
+  let directory = null;
+  try { directory = cronSync.botPackageDirectoryFor(bot); } catch (_) { /* no folder: nothing is pinned, so nothing runs */ }
+  for (const automation of automations) {
+    const previous = automation.id === accepted ? null
+      : ((existing && existing.automations) || []).find((item) => item && item.id === automation.id) || {};
+    automationScriptSteps.pinScriptSteps(automation, directory, previous);
+  }
+}
 async function syncBotAutomationWithInstructions(bot, existingJob, existingRegistry) {
   const owner = ownerOf(bot);
   const globalInstructions = promptInstructions(owner).bot;
@@ -4368,6 +4413,7 @@ function publicHermesAuthState(entry) {
     verificationUrl: entry.verificationUrl || null,
     userCode: entry.userCode || null,
     startedAt: entry.startedAt || null,
+    attemptId: entry.provider === CLAUDE_SUBSCRIPTION_PROVIDER ? entry.attemptId || null : null,
     error: entry.state === 'error'
       ? `Could not complete ${HERMES_AUTH_PROVIDER_LABELS[entry.provider] || 'provider'} sign-in. Try again.`
       : null,
@@ -4560,6 +4606,9 @@ function startClaudeSubscriptionAuth(email) {
     timeout: null,
   };
   harnessAuthByUser.set(owner, entry);
+  // Short authorization links in newer Claude CLIs do not expose OAuth state.
+  // Bind UI submissions to this exact live CLI; that CLI owns PKCE/state checks.
+  entry.attemptId = crypto.randomUUID();
 
   const finish = (state, { terminate = false } = {}) => {
     if (entry.settled) return;
@@ -5477,7 +5526,7 @@ app.post('/api/settings/harness/auth/complete', requireGlobalSettingsAdmin, (req
   const auth = harnessAuthByUser.get(owner);
   if (!auth || auth.provider !== provider || auth.state !== 'waiting' || auth.settled
     || !auth.child || !auth.child.stdin || !auth.child.stdin.writable) {
-    return res.status(409).json({ error: 'No Claude sign-in is waiting for a code.' });
+    return res.status(409).json({ code: 'no_active_flow', error: 'No Claude sign-in is waiting for a code. Choose Start again to begin a new sign-in.' });
   }
   if (auth.completionSubmitted) {
     return res.status(409).json({ error: 'That Claude sign-in is already completing.' });
@@ -5485,13 +5534,33 @@ app.post('/api/settings/harness/auth/complete', requireGlobalSettingsAdmin, (req
   // Claude Code's pasted value is code#state. Bind both the manual paste and
   // desktop callback to this still-running CLI flow before writing to stdin.
   let expectedState = '';
-  try { expectedState = new URL(auth.verificationUrl).searchParams.get('state') || ''; } catch (_) {}
+  let opaqueAuthorization = false;
+  try {
+    const verification = new URL(auth.verificationUrl);
+    expectedState = verification.searchParams.get('state') || '';
+    opaqueAuthorization = verification.protocol === 'https:'
+      && ['claude.ai', 'claude.com'].includes(verification.hostname)
+      && ['/oauth/authorize', '/cai/oauth/authorize'].includes(verification.pathname)
+      && /^\?[A-Za-z0-9_-]{20,512}$/.test(verification.search);
+  } catch (_) {}
+  const attemptId = (req.body || {}).attemptId;
+  if ((attemptId !== undefined && attemptId !== auth.attemptId)
+    || (!expectedState && (!opaqueAuthorization || !auth.attemptId || attemptId !== auth.attemptId))) {
+    return res.status(409).json({ code: 'state_mismatch', error: 'This code form belongs to a different Claude sign-in attempt. Choose Start again to get a current sign-in link.' });
+  }
   const separator = code.indexOf('#');
-  if (!expectedState || separator < 1 || separator !== code.lastIndexOf('#')
-    || code.slice(separator + 1) !== expectedState
-    || (Object.prototype.hasOwnProperty.call(req.body || {}, 'state')
+  if (separator < 1 || separator !== code.lastIndexOf('#') || separator === code.length - 1) {
+    return res.status(409).json({ code: 'incomplete_code', error: 'Paste the complete code from Claude, including the # and the text after it.' });
+  }
+  if (!expectedState && !opaqueAuthorization) {
+    return res.status(409).json({ code: 'no_active_flow', error: 'This Claude sign-in cannot accept a code. Choose Start again to get a new sign-in link.' });
+  }
+  // Older URLs expose state, so check it here too. Short links intentionally
+  // hide it: only the bound CLI can validate their completion and PKCE verifier.
+  if ((expectedState && code.slice(separator + 1) !== expectedState)
+    || (expectedState && Object.prototype.hasOwnProperty.call(req.body || {}, 'state')
       && req.body.state !== expectedState)) {
-    return res.status(409).json({ error: 'This Claude sign-in has expired. Copy the complete code and try again.' });
+    return res.status(409).json({ code: 'state_mismatch', error: 'This code belongs to a different Claude sign-in attempt. Use the code from the current link, or choose Start again.' });
   }
   auth.completionSubmitted = true;
   auth.state = 'completing';
@@ -6881,7 +6950,10 @@ registerResource({
     }
     return record;
   },
-  beforePersistUpdate: pauseBotIfAppGrantChanged,
+  beforePersistUpdate: async (existing, record) => {
+    pinBotScriptSteps(record, existing);
+    await pauseBotIfAppGrantChanged(existing, record);
+  },
   afterPersistUpdate: async (record, existing) => {
     linkBotSkills(record);
     await ensureNativeBotConversation(record);
@@ -6916,7 +6988,7 @@ registerResource({
       return 'replyAlways must be a boolean';
     }
     if (!validCopies(body.copies)) {
-      return 'copies must be a whole number from 0 to 5';
+      return 'copies must be unlimited or a non-negative safe whole number (0 disables copies)';
     }
     if (body.avatarColor !== undefined && !isValidAgentAvatarColor(body.avatarColor)) {
       return 'avatarColor must be a six-digit hex color or null';
@@ -6965,6 +7037,8 @@ registerResource({
         || automation.steps.some((step) => typeof step !== 'string' || !step.trim() || step.length > 500))) {
         return `automation.steps must be up to ${cronSync.MAX_AUTOMATION_STEPS} non-empty steps of up to 500 characters`;
       }
+      const scriptError = (automation.steps || []).map(automationScriptSteps.scriptStepError).find(Boolean);
+      if (scriptError) return scriptError;
       if (automation.time !== undefined && automation.time !== '' && !cronSync.isValidAutomationTime(automation.time)) {
         return 'automation.time must use HH:MM in 24-hour time';
       }
@@ -7039,6 +7113,8 @@ async function saveBotAutomationFromProposal(bot, proposal, { conversationId, co
     ],
   };
   cronSync.migrateBotAutomations(updatedBot);
+  // A reviewed save accepts the bot's scripts as they are now.
+  pinBotScriptSteps(updatedBot, bot, record.id);
   await pauseBotIfAppGrantChanged(bot, updatedBot);
   db.saveOne(conn, 'bots', updatedBot.id, updatedBot);
   if (updatedBot.status !== 'draft') {
@@ -10132,6 +10208,9 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
           copiesSession = session;
           botCopies.registerTurn(session, {
             bot: { id: agent.id, name: agent.name },
+            companyId: dispatch.companyId,
+            conversationId: dispatch.conversationId,
+            dispatchId: dispatch.id,
             max: maxCopies,
             instructions: systemPrompt,
             lines: [...transcript, nativePromptLine(trigger) || message],
@@ -11062,6 +11141,9 @@ const nativeConversationWebSocket = attachConversationWebSocketServer({
     limit: 100,
   }),
 });
+
+// The web browser view's live connection, beside the conversation socket.
+browserViewer.attachSocket(nativeConversationHttpServer, { authenticate: (request) => authenticateNativeConversationWebSocket(request) });
 
 let backendShutdownStarted = false;
 function shutdownBackend() {
