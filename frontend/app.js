@@ -9480,8 +9480,7 @@
       };
       api('/api/bots/' + encodeURIComponent(found.bot.id) + '/automations/' + encodeURIComponent(found.automation.id) + '/run-now', {method:'POST', body:{}}).then(function(res){
         if(res.status !== 200 || !res.data || res.data.status !== 'started'){
-          var reason = res.data && res.data.reason === 'app_review_required' ? 'Review this automation\u2019s connected apps and save, then run it.'
-            : res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
+          var reason = res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
             : res.data && res.data.status === 'missing' ? 'Mia could not find its scheduled run. Save the automation again.'
               : res.data && (res.data.message || res.data.error) || 'Could not start this automation.';
           startFailed(reason);
@@ -13418,8 +13417,8 @@
       Promise.resolve(openTeamMiaChat()).then(function(){
         var roomId = chatWs.activeRoomId;
         if(!roomId || chatWs.activeKind !== 'agent') return showBenchToast('Open your chat with Mia to review scheduled automations.');
-        sendNativeConversationEvent('Review connected-app access for my ' + count + ' paused scheduled '
-          + (count === 1 ? 'automation' : 'automations') + ' in this workspace and suggest which apps each needs. '
+        sendNativeConversationEvent('Review connected-app access for my ' + count + ' scheduled '
+          + (count === 1 ? 'automation' : 'automations') + ' that run without apps in this workspace and suggest which apps each needs. '
           + 'I will choose and approve them.', null, null, roomId, {automationAppReview: true});
       });
       return;
@@ -13431,8 +13430,8 @@
     Promise.resolve(selectAgentRoom(mia)).then(function(){
       var roomId = chatWs.activeRoomId;
       if(!roomId || chatWs.activeKind !== 'agent') return showBenchToast('Open your chat with Mia to review scheduled automations.');
-      sendNativeConversationEvent('Review connected-app access for my ' + count + ' paused scheduled '
-        + (count === 1 ? 'automation' : 'automations') + ' and suggest which apps each needs. '
+      sendNativeConversationEvent('Review connected-app access for my ' + count + ' scheduled '
+        + (count === 1 ? 'automation' : 'automations') + ' that run without apps and suggest which apps each needs. '
         + 'I will choose and approve them.', null, null, roomId, {automationAppReview: true});
     });
   }

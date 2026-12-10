@@ -16,6 +16,8 @@ function trustFor(settings, owner) {
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const seg = value => encodeURIComponent(String(value ?? ''));
+// The same words the automation card and the Automations page use.
+const { scheduleText } = require('../frontend/automation-proposal-card.js');
 function text(value, field, max = 20000) {
   const found = typeof value === 'string' ? value.trim() : '';
   if (!found) throw fail(400, `${field} is required`);
@@ -308,7 +310,7 @@ function createMiaAppTools({ browserWork, botRuns, botAutomationActions, automat
     automation_propose: { group: 'C', trust: 'automations', description: "Ask to add or change a bot's automation. automation has name, schedule and steps (a list of instructions). schedule has frequency (interval, daily, weekly, monthly) and time (09:00); add weekdaysOnly: true on daily for Monday to Friday, day on weekly (a full weekday name) or monthly (a day of the month), intervalMinutes on interval.", args: { bot_id: 'string', automation_id: 'string, to change one', automation: 'object' },
       async prepare({ call, args }) {
         const { bot, fields } = await saveAutomation(call, args);
-        const schedule = fields.schedule ? Object.values(fields.schedule).join(' ') : '';
+        const schedule = fields.schedule ? scheduleText(fields.schedule) : '';
         return { summary: `${args.automation_id ? 'Change' : 'Add'} ${bot.name}'s automation ${fields.name}`, details: [`Schedule: ${schedule}`, ...(fields.steps || [])], input: { bot_id: bot.id, ...(args.automation_id ? { automation_id: args.automation_id } : {}), automation: fields } };
       },
       async apply({ call }, input) {
@@ -332,6 +334,24 @@ function createMiaAppTools({ browserWork, botRuns, botAutomationActions, automat
         const bot = await botOf(call, input.bot_id);
         await call('PUT', `/api/bots/${seg(bot.id)}`, { automations: (bot.automations || []).map(item => (item.id === input.automation_id ? { ...item, enabled: !input.paused } : item)) });
         return { bot_id: bot.id, automation_id: input.automation_id, paused: input.paused };
+      } },
+    // Runs it once now, as the Automations page's Run now does. A run can send
+    // email or post to a webhook, so the person approves it on a card.
+    automation_run_propose: { group: 'C', trust: 'automations', description: 'Ask to run a saved automation once now, to test it. It must be on. The result shows in automations_list.', args: { bot_id: 'string', automation_id: 'string' },
+      async prepare({ call, args }) {
+        const bot = await botOf(call, args.bot_id);
+        const found = (bot.automations || []).find(item => item.id === args.automation_id);
+        if (!found) throw fail(404, 'That bot has no such automation.');
+        if (found.enabled === false) throw fail(409, `${found.name} is off. Ask to resume it first.`);
+        return { summary: `Run ${bot.name}'s automation ${found.name} once now`, details: (found.steps || []).map(step => (typeof step === 'string' ? step : String(step && (step.prompt || step.name) || ''))).filter(Boolean).slice(0, 20), input: { bot_id: bot.id, automation_id: found.id } };
+      },
+      async apply({ call }, input) {
+        try {
+          const result = await call('POST', `/api/bots/${seg(input.bot_id)}/automations/${seg(input.automation_id)}/run-now`, {});
+          return { bot_id: input.bot_id, automation_id: input.automation_id, started: result.status === 'started' };
+        } catch (error) {
+          throw fail(error.status || 409, 'The automation did not start. It may be off, or its schedule needs saving again in Automations.');
+        }
       } },
     browser_work_start: { group: 'C', trust: 'browserWork', description: 'Ask to start the suggestion from ghost_work_propose. The person confirms in a dialog.', args: { proposal_id: 'string' },
       prepare() { throw fail(409, 'Browser work starts from the desktop app.'); } },

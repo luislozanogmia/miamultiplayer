@@ -28,15 +28,17 @@ function hermes(code, args = [], extraEnv = {}) {
   return run.stdout;
 }
 
-test('a scheduled run works like the bot\'s chat: commands allowed, hardline floor kept, shell guard on', { skip: !fs.existsSync(hermesPython) }, () => {
-  // Someone switched approvals off in the Hermes home; that must not reach scheduled runs.
-  fs.writeFileSync(path.join(home, 'config.yaml'), 'approvals:\n  mode: "off"\n');
+// The chat's approvals setting is the chat's: a bot profile keeps "off" (Mia
+// cannot answer Hermes' prompts) and the main home keeps what it has. Either
+// way a scheduled run is decided by cron_mode and the hardline floor.
+for (const [mode, target] of [['off', 'bot'], ['manual', ''], ['off', '']]) test(`a scheduled run works like the bot\'s chat with chat approvals ${mode}${target ? ' in a bot profile' : ''}: commands allowed, hardline floor kept, shell guard on`, { skip: !fs.existsSync(hermesPython) }, () => {
+  fs.writeFileSync(path.join(home, 'config.yaml'), `approvals:\n  mode: "${mode}"\n`);
   const guard = cronShellGuard(home, { searchOnly: false });
-  hermes(CRON_GUARD_SCRIPT, [guard, String(COMPRESSION_THRESHOLD_TOKENS)]);
+  hermes(CRON_GUARD_SCRIPT, [guard, String(COMPRESSION_THRESHOLD_TOKENS), '', '', '', target]);
   const config = JSON.parse(hermes('import json\nfrom hermes_cli.config import load_config\nprint(json.dumps(load_config()))'));
   assert.equal(config.compression.threshold_tokens, COMPRESSION_THRESHOLD_TOKENS, 'long runs compress at the same point as chat');
   assert.equal(config.compression.enabled, true);
-  assert.equal(config.approvals.mode, 'manual');
+  assert.equal(config.approvals.mode, mode, 'the guard never turns a chat\'s approvals on');
   assert.equal(config.approvals.cron_mode, 'approve', 'only ask-before-do asks, as in chat');
   assert.equal(config.desktop.auto_continue.enabled, false, 'work cut off by a close is not resumed by Hermes itself');
   assert.equal(config.security.protected_instruction_files, true, 'the instruction-file guard stays on for bots');

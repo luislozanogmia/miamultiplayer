@@ -9,6 +9,14 @@ automatically through the in-app updater.
 
 ## [Unreleased]
 
+### Added
+- Mia can run a saved automation once to test it, after you accept her card.
+
+### Fixed
+- An automation that needs no connected app runs on its schedule and with Run now, even when you have apps connected. Until you choose apps for it, it runs without any, instead of waiting paused for an app review while showing Active.
+- Repeating schedules read "Every hour" or "Every 2 hours" instead of "interval 60".
+- A bot with apps no longer stops on commands like `printf x | python3` in its chat with "approval was withdrawn". Setting up scheduled runs had turned that bot profile's chat approvals from off to manual since 0.3.13; Mia now keeps them off and puts back any profile left on manual.
+
 ## [0.3.16] — 2026-12-08
 
 ### Fixed
