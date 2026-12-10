@@ -9,6 +9,9 @@ automatically through the in-app updater.
 
 ## [Unreleased]
 
+### Fixed
+- A bot with apps no longer stops on commands like `printf x | python3` in its chat with "approval was withdrawn". Setting up scheduled runs had turned that bot profile's chat approvals from off to manual since 0.3.13; Mia now keeps them off and puts back any profile left on manual.
+
 ## [0.3.16] — 2026-12-08
 
 ### Fixed

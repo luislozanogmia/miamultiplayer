@@ -456,6 +456,10 @@ function ensureCronPlugin(plugin, profile = 'default') {
 // floor still blocks catastrophic ones), so the one gate is ask-before-do:
 // when it is on, a blocked action asks in the bot's chat or becomes a "needs
 // you" step (ask-before-do.js decide); when it is off, the run just does it.
+// A bot's apps profile is also the one its chats run in, so there the chat's
+// own approvals stay off as hermes-bot-profile.js writes them: Mia cannot
+// answer a Hermes approval prompt, so "manual" withdrew every flagged command.
+// In a scheduled run cron_mode decides, the same with either chat setting.
 // Google's server is the one in the bot's chat (hermes-bot-profile.js); it
 // carries no credential, which the gateway sends over the MCP pipe.
 const cronGuardsReady = new Map();
@@ -466,7 +470,7 @@ const CRON_GUARD_SCRIPT = [
   'cfg=load_config() or {}',
   'a=cfg.setdefault("approvals",{})',
   'a["cron_mode"]="approve"',
-  'a["mode"]="manual" if str(a.get("mode") or "").lower()=="off" else (a.get("mode") or "manual")',
+  'len(sys.argv)>6 and sys.argv[6]=="bot" and a.update({"mode":"off"})',
   'cfg.setdefault("security",{})["protected_instruction_files"]=True',
   'g=sys.argv[1] if len(sys.argv)>1 else ""',
   't=cfg.setdefault("terminal",{})',
@@ -502,7 +506,8 @@ function ensureCronGuards(profile = 'default') {
       const google = googleWorkspaceMcpServer();
       await new Promise((resolve, reject) => {
         execFile(requiredConfiguredExecutable('HERMES_PYTHON', HERMES_PYTHON), ['-c', CRON_GUARD_SCRIPT, guardPath, String(COMPRESSION_THRESHOLD_TOKENS), google ? JSON.stringify(google) : '',
-          '', profile === 'default' ? require('./mcp-apps').SERVER_PREFIX : ''], {
+          '', profile === 'default' ? require('./mcp-apps').SERVER_PREFIX : '',
+          require('./hermes-bot-profile').BOT_HERMES_PROFILES.includes(profile) ? 'bot' : ''], {
           timeout: 30000,
           maxBuffer: 1024 * 1024,
           cwd: requiredConfiguredPath('HERMES_AGENT_ROOT', HERMES_AGENT_ROOT, { mustExist: true, directory: true }),
