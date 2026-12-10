@@ -186,6 +186,24 @@ function writeExecutable(file, content) {
   fs.writeFileSync(file, content, { mode: 0o755 });
 }
 
+// dpkg keeps each staged mode, and staging passes through mkdtemp folders
+// (0700). Everything under /opt is installed by root for every user to run,
+// so folders and executables become 0755 and other files 0644. Links keep
+// their own targets; postinst sets chrome-sandbox's setuid bit after install.
+function normalizeLinuxPackageModes(root) {
+  const visit = (target) => {
+    const stat = fs.lstatSync(target);
+    if (stat.isSymbolicLink()) return;
+    if (stat.isDirectory()) {
+      fs.chmodSync(target, 0o755);
+      for (const name of fs.readdirSync(target)) visit(path.join(target, name));
+      return;
+    }
+    fs.chmodSync(target, stat.mode & 0o111 ? 0o755 : 0o644);
+  };
+  visit(root);
+}
+
 function linuxDesktopEntry() {
   return "[Desktop Entry]\nType=Application\nName=Mia\nExec=mia %u\nIcon=miaos\nTerminal=false\nCategories=Office;Utility;\nStartupWMClass=miaos\nMimeType=x-scheme-handler/miamultiplayer;\n";
 }
@@ -339,6 +357,7 @@ exec "\${runtime_home}/hermes/hermes-agent/venv/bin/python" /opt/miaos/app/resou
     fs.mkdirSync(path.join(packageRoot, "DEBIAN"), { recursive: true });
     fs.writeFileSync(path.join(packageRoot, "DEBIAN", "control"), linuxPackageControl());
     writeExecutable(path.join(packageRoot, "DEBIAN", "postinst"), linuxPostInstallScript());
+    normalizeLinuxPackageModes(packageRoot);
     assertNoRuntimeState(installRoot);
     assertNoPrivateBuildPaths(packageRoot, [
       os.homedir(), REPOSITORY_ROOT, temporaryRoot, hermesBundle, ghostBundle, pythonRuntime, process.env.GWS_BUNDLE_DIR, process.env.WHISPER_BUNDLE_DIR,
@@ -373,6 +392,7 @@ module.exports = {
   linuxDesktopEntry,
   linuxPostInstallScript,
   linuxPackageControl,
+  normalizeLinuxPackageModes,
   removeLinuxDependencyBuildState,
   stageLinuxGoogleWorkspaceRuntime,
   stageLinuxGoogleOAuthClient,

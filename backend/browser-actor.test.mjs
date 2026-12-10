@@ -116,7 +116,7 @@ test('an automation keeps posting to the chat it was made in while that chat is 
 
 test('browser actor route distinguishes authorized Mia and bot sessions from unresolved or denied sessions', () => {
   const h = route();
-  h.sessions.set('mia-session', { companyId: 'company', conversationId: 'mia-private', browserActiveUntil: Date.now() + 60_000 });
+  h.sessions.set('mia-session', { companyId: 'company', conversationId: 'mia-private', ownsConversation: true, browserActiveUntil: Date.now() + 60_000 });
   h.sessions.set('bot-session', { companyId: 'company', conversationId: 'bot-private', botId: 'bot-a', agentName: 'A', browserActiveUntil: Date.now() + 60_000 });
   assert.deepEqual(h.invoke('mia-session'), { actor: { kind: 'mia', workspace: 'multiplayer_test' } });
   assert.deepEqual(h.invoke('bot-session'), { actor: { kind: 'bot', botId: 'bot-a', name: 'A', workspace: 'multiplayer_test', folders: [] } });
@@ -142,7 +142,9 @@ test('a team bot running on this computer may use the browser for the person run
   const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
   const turn = source.slice(source.indexOf('async function runSharedBotTurn('), source.indexOf('function nativeConversationPrincipal('));
   assert.match(turn, /sharedBotRunSessions\.set\(id, \{ owner: String\(owner \|\| ''\)\.trim\(\)\.toLowerCase\(\)[^}]*workspace: `hub_\$\{String\(channel\.teamId \|\| ''\)\.toLowerCase\(\)\}`,[^}]*folders: \[teamFolder, teamWorkFolder\]\.filter\(Boolean\) \}\);/, 'a company run is that company\'s');
-  assert.match(turn, /onSession,\n\s*\},\n\s*signal,\n\s*\}\)\.finally\(\(\) => \{ runSessions\.forEach\(\(id\) => sharedBotRunSessions\.delete\(id\)\); if \(approvals\) approvals\.end\(\); \}\);/);
+  assert.match(turn, /runSessions\.forEach\(\(id\) => sharedBotRunSessions\.delete\(id\)\);/);
+  assert.match(turn, /if \(!command \|\| !runSessions\.some\(\(id\) => hubCommandSessions\.has\(id\)\)\) cleanupRun\(\);/,
+    'a live company goal keeps its browser actor until its monitor stops it');
   const inference = readFileSync(new URL('./inference.js', import.meta.url), 'utf8');
   assert.match(inference, /onSession: typeof options\.onSession === 'function' \? options\.onSession : null,/);
 });
@@ -166,7 +168,7 @@ test('a bot asked in a channel works in the same tab group as in its own chat wi
 
 test('a bot identity carries only the absolute folders its run works in; Mia carries none', () => {
   const h = route();
-  h.sessions.set('mia-run', { companyId: 'company', conversationId: 'mia-private', folders: ['/data/mia'], browserActiveUntil: Date.now() + 60_000 });
+  h.sessions.set('mia-run', { companyId: 'company', conversationId: 'mia-private', ownsConversation: true, folders: ['/data/mia'], browserActiveUntil: Date.now() + 60_000 });
   h.sessions.set('bot-run', { companyId: 'company', conversationId: 'bot-private', botId: 'bot-a', agentName: 'A',
     folders: ['/data/mia/bots/A', '/data/work/../work/A', 'relative/folder', 42], browserActiveUntil: Date.now() + 60_000 });
   h.shared.set('team-run', { owner: 'owner@example.test', botId: 'shared-1', name: 'T', workspace: 'hub_' + 'c'.repeat(32), folders: ['/data/mia/companies/c/T'] });
@@ -180,7 +182,7 @@ test('a bot identity carries only the absolute folders its run works in; Mia car
 test('every browser identity says which workspace its run belongs to', () => {
   const h = route();
   h.sessions.set('solo-bot', { companyId: 'solo:owner@example.test', conversationId: 'linkedin-chat', botId: 'linkedin', agentName: 'LinkedIn', browserActiveUntil: Date.now() + 60_000 });
-  h.sessions.set('solo-mia', { companyId: 'solo:owner@example.test', conversationId: 'mia-chat', browserActiveUntil: Date.now() + 60_000 });
+  h.sessions.set('solo-mia', { companyId: 'solo:owner@example.test', conversationId: 'mia-chat', ownsConversation: true, browserActiveUntil: Date.now() + 60_000 });
   h.sessions.set('team-bot-chat', { companyId: 'solo:owner@example.test', conversationId: 'team-chat', botId: 'linkedin', agentName: 'LinkedIn', browserActiveUntil: Date.now() + 60_000 });
   assert.equal(h.invoke('solo-bot').actor.workspace, 'solo', 'a Solo chat works only in Solo\'s browser');
   assert.equal(h.invoke('solo-mia').actor.workspace, 'solo');
@@ -201,6 +203,34 @@ test('browser authorization ends with its run, while an overlapping goal continu
   assert.ok(target.browserActiveUntil > Date.now(), 'continuation survives its initial dispatch ending');
   context.expireBrowserRun(target, 'continuation');
   assert.equal(target.browserActiveUntil, 0);
+});
+
+test('a later Mia goal card requires this live owner, session, company and conversation', () => {
+  const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const start = source.indexOf('function isActiveGatewayContinuation(');
+  const end = source.indexOf('const BROWSER_RUN_LEASE_MS =', start);
+  const sessions = new Map();
+  const check = vm.runInNewContext(source.slice(start, end) + '\nisActiveGatewayContinuation', {
+    Date, String, nativeGatewaySessionConversations: sessions,
+  });
+  const dispatch = { id: 'dispatch-1', companyId: 'company-a', conversationId: 'chat-a',
+    metadata: { requestedBy: 'owner@example.test' } };
+  const target = { dispatchId: dispatch.id, companyId: dispatch.companyId,
+    conversationId: dispatch.conversationId, miaUserTurnOwner: 'owner@example.test',
+    browserContinuationActive: true, browserActiveUntil: Date.now() + 60_000 };
+  sessions.set('goal-session', target);
+  assert.equal(check({ dispatch, sessionId: 'goal-session' }), true);
+  assert.equal(check({ dispatch, sessionId: 'foreign-session' }), false);
+  for (const field of ['dispatchId', 'companyId', 'conversationId', 'miaUserTurnOwner']) {
+    const prior = target[field]; target[field] = 'foreign';
+    assert.equal(check({ dispatch, sessionId: 'goal-session' }), false, field);
+    target[field] = prior;
+  }
+  target.botId = 'bot'; assert.equal(check({ dispatch, sessionId: 'goal-session' }), false);
+  delete target.botId;
+  target.browserContinuationActive = false; assert.equal(check({ dispatch, sessionId: 'goal-session' }), false);
+  target.browserContinuationActive = true;
+  target.browserActiveUntil = 0; assert.equal(check({ dispatch, sessionId: 'goal-session' }), false);
 });
 
 test('Mia app actions also reject a completed or expired Hermes session', () => {
@@ -270,4 +300,68 @@ test('only a run the person at this computer asked for gets their open page and 
   assert.match(turn, /const ownBrowser = !!\(asker && asker\.own\) && !EFFECTIVE_RELEASE_PROFILE\.agentSearchOnly;/);
   assert.match(turn, /const approvals = ownBrowser \? await sharedRunAskBeforeDo\(/);
   assert.match(turn, /\.\.\.\(ownBrowser \? \[nativeBrowserContextNote\(\{ senderType: 'user', metadata: \{ browserContext: asker\.browserContext \} \}\), botBrowserTabsNote\(\)\] : \[\]\),/);
+});
+
+test('in a chat that is not her own, Mia uses the browser only for a turn the person at this computer wrote', () => {
+  const h = route();
+  h.sessions.set('yours', { companyId: 'company', conversationId: 'group-chat', ownsConversation: false,
+    miaUserTurnOwner: 'owner@example.test', browserActiveUntil: Date.now() + 60_000 });
+  h.sessions.set('teammates', { companyId: 'company', conversationId: 'group-chat', ownsConversation: false,
+    miaUserTurnOwner: 'teammate@example.test', browserActiveUntil: Date.now() + 60_000 });
+  h.sessions.set('no-person', { companyId: 'company', conversationId: 'group-chat', ownsConversation: false,
+    miaUserTurnOwner: null, browserActiveUntil: Date.now() + 60_000 });
+  assert.deepEqual(h.invoke('yours'), { actor: { kind: 'mia', workspace: 'multiplayer_test' } });
+  assert.deepEqual(h.invoke('teammates'), { actor: null }, 'a teammate\'s message never drives this person\'s browser');
+  assert.deepEqual(h.invoke('no-person'), { actor: null }, 'a turn no person wrote gets nothing outside her own chat');
+});
+
+test('Mia app tools work in any chat the person can read, for a turn they wrote', () => {
+  const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const start = source.indexOf('  resolveTurn(session, owner) {');
+  const end = source.indexOf('  postCard(target, proposal)', start);
+  const sessions = new Map();
+  const context = { Date, String, nativeGatewaySessionConversations: sessions,
+    nativeCompanyId: (kind, owner) => `local:${kind}:${owner}`, DEFAULT_WORKSPACE_ID: 'default',
+    nativeConversationService: { getConversation: ({ principal }) => {
+      if (principal.principalId === 'stranger') throw new Error('denied');
+      return { id: 'group', type: 'group', createdBy: 'someone-else', metadata: {} };
+    } } };
+  const { resolveTurn } = vm.runInNewContext('({' + source.slice(start, end) + '})', context);
+  const live = (extra) => ({ companyId: 'local:solo:owner', conversationId: 'group', browserActiveUntil: Date.now() + 60_000,
+    browserDispatchActive: true, ...extra });
+  sessions.set('yours', live({ miaUserTurnOwner: 'owner' }));
+  sessions.set('teammates', live({ miaUserTurnOwner: 'teammate' }));
+  sessions.set('bot', live({ miaUserTurnOwner: 'owner', botId: 'helper' }));
+  const turn = resolveTurn('yours', 'owner');
+  assert.equal(turn.conversationId, 'group');
+  assert.equal(turn.miaUserTurn, true);
+  assert.equal(resolveTurn('teammates', 'owner'), null, 'a teammate\'s turn is not this person\'s');
+  assert.equal(resolveTurn('bot', 'owner'), null, 'bots never get Mia\'s app tools');
+  assert.equal(resolveTurn('yours', 'stranger'), null, 'someone who cannot read the chat gets nothing');
+});
+
+test('Mia registers her session in any chat when a person wrote the turn; her own chat keeps one session, others one per person', () => {
+  const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  assert.match(source, /const personTurn = trigger\.senderType === 'user' && Boolean\(String\(trigger\.senderId \|\| ''\)\.trim\(\)\);/);
+  assert.match(source, /activeGatewayRecord\);\n\s*if \(ownsGatewayConversation \|\| personTurn\) \{/);
+  assert.match(source, /ownsConversation: ownsGatewayConversation,\n\s*miaUserTurnOwner: personTurn \? senderLabel : null,/);
+  assert.match(source, /if \(keepsGatewaySession\) persistNativeHermesGatewaySession\(conversation, trigger\.id, session\.storedSessionId, gatewaySessionKey, miaSlot\);/);
+  // Another chat keeps her session per person, never in the chat's own slot.
+  assert.match(source, /const miaSlot = !ownsGatewayConversation && personTurn \? sharedSessionSlot\('gateway', senderLabel\) : null;/);
+});
+
+test('a card Mia posts in another chat can be approved only by the person who asked, while they can read that chat', () => {
+  const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const start = source.indexOf('  findCard(req, eventId, owner) {');
+  const end = source.indexOf('  updateCard(', start);
+  const event = { id: 'e1', conversationId: 'group', metadata: { miaAppProposal: { requestedBy: 'owner' } } };
+  let readable = true;
+  const context = { String, workspaceIdFromRequest: () => 'solo', nativeCompanyId: () => 'local:solo',
+    nativeConversationRepository: { getEvent: () => event, getConversation: () => ({ id: 'group', type: 'group', createdBy: 'someone-else' }) },
+    nativeConversationService: { getConversation: () => { if (!readable) throw new Error('denied'); return { id: 'group' }; } } };
+  const { findCard } = vm.runInNewContext('({' + source.slice(start, end) + '})', context);
+  assert.equal(findCard({}, 'e1', 'owner').conversationId, 'group');
+  assert.equal(findCard({}, 'e1', 'teammate'), null, 'only the person who asked approves');
+  readable = false;
+  assert.equal(findCard({}, 'e1', 'owner'), null, 'someone who left the chat cannot approve from it');
 });

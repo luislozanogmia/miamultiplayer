@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const Database = require('better-sqlite3');
@@ -10,12 +12,12 @@ const { createConversationDispatchService } = require('./conversation-dispatch')
 const { createConversationRealtime } = require('./conversation-realtime');
 const { createConversationService, canonicalBotConversationCandidates } = require('./conversation-service');
 
-function fixture() {
+function fixture({ activeGatewayContinuation = null } = {}) {
   const db = new Database(':memory:');
   const repository = createConversationRepository(db);
   const authorization = createConversationAuthorization(repository);
   const realtime = createConversationRealtime(authorization);
-  const service = createConversationService({ repository, authorization, realtime });
+  const service = createConversationService({ repository, authorization, realtime, activeGatewayContinuation });
   return { db, repository, authorization, realtime, service };
 }
 
@@ -103,6 +105,23 @@ test('channel creation records explicit public/private visibility', (t) => {
     companyId: 'company-a', principal: owner(), type: 'channel', name: 'Invalid work',
     metadata: { visibility: 'secret' },
   }), /channel visibility must be public or private/);
+});
+
+test('clients cannot seed another person\'s private shared agent session', (t) => {
+  const { db, repository, service } = fixture();
+  t.after(() => db.close());
+  assert.throws(() => service.createConversation({
+    companyId: 'company-a', principal: owner(), type: 'group', name: 'Forged session',
+    metadata: { agentSessions: { 'gateway|attacker@example.com': { sessionId: 'other-session', profile: 'p' } } },
+  }), /agentSessions is private runtime state/);
+  const shared = service.createConversation({ companyId: 'company-a', principal: owner(), type: 'group', name: 'Shared' });
+  const trigger = repository.createEvent({ companyId: 'company-a', conversationId: shared.id,
+    senderId: 'owner@example.com', senderType: 'user', content: { text: '@Mia hello' } }).event;
+  repository.persistGatewaySessionIfEventLive({ companyId: 'company-a', conversationId: shared.id,
+    eventId: trigger.id, sessionId: 'private-session', profile: 'p', slot: 'gateway|owner@example.com' });
+  assert.equal(service.getConversation({ companyId: 'company-a', conversationId: shared.id, principal: owner() }).metadata.agentSessions,
+    undefined, 'a member read does not reveal the private session ID');
+  assert.equal(service.listConversations({ companyId: 'company-a', principal: owner() })[0].metadata.agentSessions, undefined);
 });
 
 test('service retains an event when realtime publication fails', (t) => {
@@ -514,6 +533,51 @@ test('a claimed owner-scoped dispatch can persist a private Mia reply in a share
   assert.equal(reply.event.conversationId, channel.id);
   assert.equal(repository.listMembers({ companyId: 'company-a', conversationId: channel.id, includeRemoved: false })
     .some((member) => member.principalType === 'agent'), false);
+});
+
+test('a Mia automation card posts in another chat only through its live owner dispatch', (t) => {
+  let continuationActive = false;
+  const { db, repository, service } = fixture({
+    activeGatewayContinuation: ({ dispatch, sessionId }) => continuationActive
+      && dispatch.status === 'completed' && sessionId === 'mia-goal-session',
+  });
+  t.after(() => db.close());
+  service.createConversation({ companyId: 'company-a', principal: owner(), type: 'agent', name: 'Mia' });
+  const chat = service.createConversation({ companyId: 'company-a', principal: owner(), type: 'group', name: 'Release QA' });
+  const trigger = service.createEvent({ companyId: 'company-a', conversationId: chat.id,
+    principal: owner(), content: { text: '@Mia create an automation' } }).event;
+  const queued = repository.enqueueDispatch({ companyId: 'company-a', conversationId: chat.id,
+    eventId: trigger.id, targetType: 'gateway', targetId: 'gateway',
+    metadata: { requestedBy: 'owner@example.com' } }).dispatch;
+  repository.claimDispatch({ companyId: 'company-a', id: queued.id, claimToken: 'card-test' });
+
+  const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const cardCode = source.slice(source.indexOf('  postCard(target, proposal) {'), source.indexOf('  findCard(req, eventId, owner) {'));
+  let bumps = 0;
+  const { postCard } = vm.runInNewContext('({' + cardCode + '})', {
+    nativeConversationService: service, bumpVersion: () => { bumps++; },
+  });
+  const target = { companyId: 'company-a', conversationId: chat.id,
+    dispatchId: queued.id, sessionId: 'mia-goal-session', ownsConversation: false };
+  const cardId = postCard(target, { tool: 'automation_propose', summary: 'Review this automation', requestedBy: 'owner@example.com' });
+  const card = repository.getEvent({ companyId: 'company-a', id: cardId });
+  assert.equal(card.conversationId, chat.id);
+  assert.equal(card.senderId, 'gateway');
+  assert.equal(card.metadata.miaAppProposal.tool, 'automation_propose');
+  assert.equal(bumps, 1);
+  assert.equal(repository.listMembers({ companyId: 'company-a', conversationId: chat.id, includeRemoved: false })
+    .some(member => member.principalId === 'gateway'), false);
+
+  assert.throws(() => postCard({ ...target, conversationId: 'other-chat' }, { summary: 'blocked' }), /conversation does not match/);
+  assert.throws(() => postCard({ ...target, dispatchId: 'missing' }, { summary: 'blocked' }), /claimed dispatch/);
+  repository.completeDispatch({ companyId: 'company-a', id: queued.id, claimToken: 'card-test' });
+  assert.throws(() => postCard(target, { summary: 'blocked' }), /claimed dispatch/);
+  continuationActive = true;
+  assert.throws(() => postCard({ ...target, sessionId: 'wrong-session' }, { summary: 'blocked' }), /claimed dispatch/);
+  const continuedId = postCard(target, { tool: 'automation_propose', summary: 'Review a later goal action', requestedBy: 'owner@example.com' });
+  assert.equal(repository.getEvent({ companyId: 'company-a', id: continuedId }).conversationId, chat.id);
+  continuationActive = false;
+  assert.throws(() => postCard(target, { summary: 'blocked' }), /claimed dispatch/);
 });
 
 test('private Mia shared-room replies fail closed for forged or unowned dispatches', (t) => {

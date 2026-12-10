@@ -12,6 +12,23 @@ automatically through the in-app updater.
 ### Added
 - An automation step can be a script. A step written `run: <file>` names a script in the bot's folder (`.sh`, `.py`, `.js` or `.mjs`). During a run Mia runs that file herself and marks the step done or failed from its exit code, so the step happens the same way every time. Mia runs only the script as it was when the automation was saved; a script changed since then waits for the person.
 
+## [0.3.16] — 2026-12-08
+
+### Fixed
+- Sign-in uses Mia's current Clerk domain, `clerk.mia-labs.com`. Existing accounts keep their local profile when the verified account matches; a different account opens a separate profile.
+
+## [0.3.15] — 2026-12-08
+
+### Added
+- Mia can use her app and browser tools, and suggest bot setup, when you tag her in a chat you wrote to outside her own chat. Tagged slash commands reach only the named agents, with a separate continuing session for each person in shared chats.
+- Company channel goals and loops post later updates in that channel with the matching Hub release. Flow canvas animation respects reduced motion settings.
+
+### Fixed
+- Linux packages install with files readable by each local user.
+- Mia's automation and other review cards appear when you tag her in another chat, with the same requester and chat authorization as her reply.
+- Folder approvals in shared chats belong to the person who approved them. Shared agent session IDs stay in private app storage and cannot be supplied through chat metadata.
+- A stopped or expired company goal or loop promptly stops its local work, including browser access. A second goal must wait until the current one stops.
+
 ## [0.3.14] — 2026-12-03
 
 ### Added

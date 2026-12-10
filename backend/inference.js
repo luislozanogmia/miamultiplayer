@@ -1142,6 +1142,11 @@ async function cancelHermesGatewayTurn(signal, client = null) {
   return client.cancelTurn(signal);
 }
 
+async function interruptHermesGatewaySession(sessionId, client = null) {
+  client = client || await getHermesGatewayClient();
+  return client.interrupt(sessionId);
+}
+
 async function readHermesGatewaySessionControl(sessionId, client = null) {
   client = client || await getHermesGatewayClient();
   return client.readSessionControl(sessionId);
@@ -1207,6 +1212,7 @@ module.exports = {
   persistentSessionOptions,
   readHermesGatewaySessionControl,
   cancelHermesGatewayTurn,
+  interruptHermesGatewaySession,
   setHermesGatewaySessionEventHandler,
   steerHermesGatewaySession,
   getHermesGatewayModelOptions,

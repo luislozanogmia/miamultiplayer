@@ -164,6 +164,6 @@ test('a bot prompt lists each skill by name, two lines about it and where it is'
 test('a bot chat keeps its session when a skill is added and announces it in the next message', () => {
   const source = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
   assert.match(source, /const skillFreePrompt = buildHermesTaskPrompt\(\{ \.\.\.botPromptAgent, bundledSkills: \[\] \}/);
-  assert.match(source, /storedSessionId: sameSession\s*\? conversation\.metadata\.hermesGatewaySessionId/);
+  assert.match(source, /storedSessionId: !sameSession \? null\s*: privateBotChat \? conversation\.metadata\.hermesGatewaySessionId : botShared\.sessionId \|\| null,/);
   assert.match(source, /sameSession \? newSkillsNotice\(botPromptAgent, knownSkills\) : ''/);
 });

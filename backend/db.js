@@ -789,6 +789,7 @@ function tombstonePrivateAgentConversations(db, ownerEmail, deletedAt) {
     }
     delete metadata.hermesGatewaySessionId;
     delete metadata.hermesGatewayProfile;
+    delete metadata.agentSessions;
     metadata.accountDeletedAt = deletedAt;
     metadata.accountDeletionTombstone = true;
     updateConversation.run(

@@ -46,6 +46,25 @@ test('the server has no keyword rule that creates bots', () => {
   const server = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
   assert.doesNotMatch(server, /function nativeBotCreationRequest/);
   assert.doesNotMatch(server, /createNativeBotFromMiaRequest/);
-  assert.match(server, /ownsMiaChat\s*\n?\s*\? nativeMiaBotSetupRequest\(/);
+  assert.match(server, /miaSetsUpBots\s*\n?\s*\? nativeMiaBotSetupRequest\(/);
   assert.match(server, /app\.post\('\/api\/mia\/bot-setup-requests\/:eventId'/);
+});
+
+test('Mia offers the bot setup card in any chat the person wrote to her in', () => {
+  const server = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  // A turn a person wrote, in her own chat or any other; never a bot's or
+  // teammate-less turn, and never a slash command.
+  assert.match(server, /const personTurn = trigger\.senderType === 'user' && Boolean\(String\(trigger\.senderId \|\| ''\)\.trim\(\)\);/);
+  assert.match(server, /const miaActsForPerson = \(ownsGatewayConversation \|\| personTurn\) && !slashCommand;/);
+  assert.match(server, /miaActsForPerson \? miaBotSetupActions\.botSetupInstruction\(\) : ''/);
+  assert.match(server, /miaSetsUpBots = miaActsForPerson;/);
+  assert.doesNotMatch(server, /ownsMiaChat\s*\n?\s*\? nativeMiaBotSetupRequest\(/);
+});
+
+test('only the person who asked answers the bot setup card, while they can read the chat', () => {
+  const server = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const start = server.indexOf("app.post('/api/mia/bot-setup-requests/:eventId'");
+  const route = server.slice(start, server.indexOf('\n});', start));
+  assert.match(route, /String\(request\.requestedBy \|\| ''\)\.toLowerCase\(\) !== owner\) \{\s*return res\.status\(404\)/);
+  assert.match(route, /conversation\.type !== 'agent' \|\| String\(conversation\.createdBy \|\| ''\)\.toLowerCase\(\) !== owner\) \{\s*try \{\s*nativeConversationService\.getConversation\(\{ companyId, conversationId: conversation\.id, principal: \{ principalId: owner, principalType: 'user' \} \}\);\s*\} catch \(_\) \{ return res\.status\(404\)/);
 });

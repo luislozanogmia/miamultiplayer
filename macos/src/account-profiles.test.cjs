@@ -34,6 +34,22 @@ test("the same subject on another Clerk instance is another account", () => {
   assert.equal(two.findBySubject("user_a"), "");
 });
 
+test("production domain move finds the same account folder and records the new issuer after verification", () => {
+  const dir = root();
+  const oldIssuer = "https://clerk.miamultiplayer.com";
+  const newIssuer = "https://clerk.mia-labs.com";
+  const old = createAccountProfiles({ rootDir: dir, issuer: oldIssuer });
+  old.setOwner("default", { subject: "user_a", email: "a@example.test" });
+  const second = old.profileFor({ subject: "user_b", email: "b@example.test" });
+  const next = createAccountProfiles({ rootDir: dir, issuer: newIssuer, legacyIssuer: oldIssuer });
+  assert.equal(next.findBySubject("user_a"), "default");
+  assert.equal(next.findBySubject("user_b"), second);
+  assert.equal(next.findBySubject("user_other"), "");
+  assert.equal(next.profileFor({ subject: "user_b" }), second);
+  next.setOwner(second, { subject: "user_b", issuer: newIssuer });
+  assert.equal(createAccountProfiles({ rootDir: dir, issuer: newIssuer }).findBySubject("user_b"), second);
+});
+
 test("switching is remembered and each folder has separate files", () => {
   const { dir, profiles } = make();
   const id = profiles.profileFor({ subject: "user_b" });

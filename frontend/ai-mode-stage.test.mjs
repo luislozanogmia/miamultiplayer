@@ -463,3 +463,8 @@ test('a pulled chat turns the bar into its message box, a bot can be put on the 
   assert.equal(chatter({ running: true })('look at the second one instead'), 0);
   assert.equal(chatter(null)('okay so'), 0);
 });
+
+test('the canvas settles animations at once for people who ask for reduced motion', () => {
+  const base = js.match(/var CANVAS_BASE=[\s\S]*?<\/style>';/)[0];
+  assert.match(base, /@media\(prefers-reduced-motion:reduce\)\{\*,\*::before,\*::after\{animation-duration:\.01ms!important;[^}]*animation-iteration-count:1!important;transition-duration:\.01ms!important/);
+});
