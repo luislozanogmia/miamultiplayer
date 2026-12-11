@@ -131,19 +131,29 @@ test('a run card gets the first run claimed after it asked, not a later one', (t
   if (!file.startsWith(temp)) return t.skip('executions database is set outside this test');
   const Database = require('better-sqlite3');
   const executions = new Database(file);
-  executions.exec('CREATE TABLE executions (id TEXT PRIMARY KEY, job_id TEXT, status TEXT, claimed_at TEXT, started_at TEXT, finished_at TEXT)');
-  const add = executions.prepare('INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?)');
-  add.run('before', 'job-1', 'completed', String(STARTED - 3600), String(STARTED - 3600), String(STARTED - 3500));
-  add.run('mine', 'job-1', 'failed', String(STARTED + 30), String(STARTED + 31), String(STARTED + 71));
-  add.run('after', 'job-1', 'running', String(STARTED + 900), String(STARTED + 900), null);
-  add.run('other', 'job-2', 'running', String(STARTED + 10), String(STARTED + 10), null);
+  executions.exec('CREATE TABLE executions (id TEXT PRIMARY KEY, job_id TEXT, status TEXT, claimed_at TEXT, started_at TEXT, finished_at TEXT, error TEXT)');
+  const add = executions.prepare('INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, ?)');
+  add.run('before', 'job-1', 'completed', String(STARTED - 3600), String(STARTED - 3600), String(STARTED - 3500), null);
+  add.run('mine', 'job-1', 'failed', String(STARTED + 30), String(STARTED + 31), String(STARTED + 71), 'RuntimeError: HTTP 401: User not found.');
+  add.run('after', 'job-1', 'running', String(STARTED + 900), String(STARTED + 900), null, null);
+  add.run('other', 'job-2', 'running', String(STARTED + 10), String(STARTED + 10), null, null);
   executions.close();
   const bot = { id: 'bot-1', automations: [{ id: 'auto-1', name: 'Roundup', steps: STEPS }], hermesCronJobIds: { 'auto-1': 'job-1' } };
   const list = cronSync.automationRunChecklistSince(bot, 'auto-1', STARTED * 1000);
   assert.equal(list.runId, 'mine');
   assert.equal(list.runStatus, 'failed');
+  assert.match(list.failure, /^Roundup could not complete because its .* model connection is missing, expired, or was rejected\./, 'a failed run says why, in plain words');
+  assert.doesNotMatch(list.failure, /401|User not found/, 'never the raw provider error');
   assert.equal(list.finishedMs - list.startedMs, 40000);
   assert.equal(list.total, 4);
   assert.equal(cronSync.automationRunChecklistSince(bot, 'auto-1', (STARTED + 5000) * 1000), null, 'no run yet');
   assert.equal(cronSync.automationRunChecklistSince(bot, 'missing', STARTED * 1000), null);
+});
+
+test('a passing run carries no failure, and the reason never leaks the raw error', () => {
+  const ok = cronSync.automationChecklist(STEPS, [], { ...RUNNING, status: 'completed', error: null });
+  assert.equal(ok.failure, null);
+  const failed = cronSync.automationChecklist(STEPS, [], { ...RUNNING, status: 'failed', error: 'RuntimeError: HTTP 401: User not found.' },
+    NaN, { bot: { name: 'Scout' }, automation: { name: 'Hourly check' } });
+  assert.match(failed.failure, /^Hourly check could not complete/);
 });

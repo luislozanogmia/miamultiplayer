@@ -1523,8 +1523,9 @@ function readRunReports(directory, automationId) {
 // state for the run, the step the bot is on now, and an open "needs you".
 // Steps run one at a time: the current step is the most recent `working`
 // report whose step has not been finished since. A finished run's unreported
-// steps read "unreported" so a silent skip is visible.
-function automationChecklist(steps, reports, run, untilMs) {
+// steps read "unreported" so a silent skip is visible. A failed run carries
+// the same plain reason its chat message gives, so the page says why.
+function automationChecklist(steps, reports, run, untilMs, context = {}) {
   const startedMs = hermesTimestampMs(run && run.startedAt);
   const finished = !!run && ['completed', 'failed', 'unknown'].includes(run.status);
   const latest = new Map();
@@ -1559,6 +1560,8 @@ function automationChecklist(steps, reports, run, untilMs) {
     runStatus: run ? run.status : null,
     startedAt: run ? run.startedAt : null,
     finishedAt: run ? run.finishedAt || null : null,
+    failure: run && run.status === 'failed'
+      ? cronFailureMessage(context.bot, run.error, context.automation, context.job || {}) : null,
     steps: items,
     current,
     done: items.filter((item) => item.state === 'done' || item.state === 'skipped').length,
@@ -1571,7 +1574,7 @@ function automationChecklist(steps, reports, run, untilMs) {
 function listAutomationChecklists(conn) {
   const registry = readHermesJobs();
   return withCronStatements(cronExecutionsDb, ['executions'],
-      `SELECT id AS executionId, status,
+      `SELECT id AS executionId, status, error,
               coalesce(started_at, claimed_at) AS startedAt, finished_at AS finishedAt
          FROM executions
         WHERE job_id = ?
@@ -1586,10 +1589,15 @@ function listAutomationChecklists(conn) {
         const latest = statementFor(profileForJobId(registry, jobId));
         const run = latest ? latest.get(jobId) : null;
         if (!run) continue;
+        const delivery = bot.hermesCronDeliveries && bot.hermesCronDeliveries[automation.id];
         results.push({
           bot,
           automationId: automation.id,
-          ...automationChecklist(steps, readRunReports(botRunReportsDirectory(bot), automation.id), run),
+          // Read fresh on every poll, so the page's "last result" follows each
+          // run instead of the bot record the page loaded earlier.
+          lastResultAt: (delivery && delivery.deliveredAt) || null,
+          ...automationChecklist(steps, readRunReports(botRunReportsDirectory(bot), automation.id), run, NaN,
+            { bot, automation, job: registry.byId.get(jobId) }),
         });
       }
     }
@@ -1616,7 +1624,7 @@ function automationRunChecklistSince(bot, automationId, sinceMs) {
   if (!jobId) return null;
   const registry = readHermesJobs();
   const runs = withCronStatements(cronExecutionsDb, ['executions'],
-      `SELECT id AS executionId, status, claimed_at AS claimedAt,
+      `SELECT id AS executionId, status, error, claimed_at AS claimedAt,
               coalesce(started_at, claimed_at) AS startedAt, finished_at AS finishedAt
          FROM executions
         WHERE job_id = ?
@@ -1633,7 +1641,7 @@ function automationRunChecklistSince(bot, automationId, sinceMs) {
     startedMs: hermesTimestampMs(runs[index].startedAt) || null,
     finishedMs: hermesTimestampMs(runs[index].finishedAt) || null,
     ...automationChecklist(steps, readRunReports(botRunReportsDirectory(bot), automation.id), runs[index],
-      next ? hermesTimestampMs(next.claimedAt) : NaN),
+      next ? hermesTimestampMs(next.claimedAt) : NaN, { bot, automation, job: registry.byId.get(jobId) }),
   };
 }
 

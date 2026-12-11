@@ -16,7 +16,7 @@ function cronFailureMessage(bot, error, automation, job = {}) {
     anthropic: 'Claude', openai: 'OpenAI', deepseek: 'DeepSeek',
   };
   const match = detail.match(/provider\s+['"]([^'"]+)['"]/i);
-  const provider = providers[job.provider] || providers[match?.[1]?.toLowerCase()] || 'AI model';
+  const provider = providers[job.provider] || providers[match?.[1]?.toLowerCase()] || 'AI';
   const name = String(automation?.name || bot?.name || 'This automation').trim() || 'This automation';
   if (/billing_error|insufficient[_ ](?:credits?|funds)|credit balance|payment required/i.test(detail)) {
     return `${name} could not complete because its ${provider} provider rejected the model request for a billing or account-access reason. Check the model connection and account access in Mia before retrying. This error alone does not establish that a payment is due.`;

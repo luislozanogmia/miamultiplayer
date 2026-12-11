@@ -3145,6 +3145,7 @@
   .automations-step-note{margin-top:3px;font-size:12px;line-height:1.45;color:var(--sand-text-tertiary);}
   .automations-step[data-state="escalated"] .automations-step-note,.automations-step[data-state="needs_you"] .automations-step-note,.automations-step[data-state="failed"] .automations-step-note{color:#b06000;}
   .automations-note{margin:12px 0 0;font-size:13px;color:var(--sand-text-tertiary);line-height:1.5;}
+  .automations-note.automations-run-failed{color:var(--danger);}
   .automations-instructions{margin-top:8px;padding:12px 14px;border-radius:8px;background:#00000006;font-size:14px;line-height:1.5;white-space:pre-wrap;}
   .automations-actions{display:flex;gap:8px;margin-top:18px;}
   .automations-needs{display:flex;align-items:flex-start;gap:12px;margin:0 0 16px;padding:10px 12px;border-radius:10px;background:#fdf3e4;color:#8a4b00;font-size:13px;line-height:1.45;}

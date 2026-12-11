@@ -214,3 +214,25 @@ test('each workspace lists only its own automations', () => {
   assert.equal(bots[0].automations.length, 3, 'the bot record itself is not changed');
   assert.match(slice('automationsBoardRows'), /entries\(automationBotsInView\(chatWs\.botRecords/);
 });
+
+test('a failed run says it failed and why, and the last result time follows the newest poll', () => {
+  const ctx = { esc: (s) => String(s), window: { MiaAutomationsBoard: board }, automationRunTime: () => '12:09' };
+  vm.createContext(ctx);
+  vm.runInContext(slice('automationRunNoteHtml') + slice('automationsDetailHtml'), ctx);
+  const failed = { ...row, status: 'scheduled', detail: '', checklist: {
+    runStatus: 'failed', startedAt: '1', done: 0, total: 2, steps: [],
+    failure: 'Hourly check could not complete because its AI model connection is missing, expired, or was rejected. Reconnect the model in Mia before retrying.',
+  } };
+  const html = ctx.automationsDetailHtml(failed, { id: 'auto-1', enabled: true }, {});
+  assert.match(html, /Last run started 12:09 failed · 0 of 2 steps done/);
+  assert.match(html, /model connection is missing, expired, or was rejected/);
+  const ok = { ...row, status: 'scheduled', detail: '', checklist: {
+    runStatus: 'completed', startedAt: '1', done: 2, total: 2, steps: [], failure: null,
+    lastResultAt: '2026-12-10T18:11:40.000Z',
+  } };
+  const stale = { hermesCronDeliveries: { 'auto-1': { deliveredAt: '2026-12-10T18:09:20.000Z' } } };
+  const okHtml = ctx.automationsDetailHtml(ok, { id: 'auto-1', enabled: true }, stale);
+  assert.doesNotMatch(okHtml, /failed/);
+  const expected = new Date('2026-12-10T18:11:40.000Z').toLocaleString([], {dateStyle:'medium', timeStyle:'short'});
+  assert.ok(okHtml.includes('Last result posted ' + expected), 'the polled time wins over the stale bot record');
+});
