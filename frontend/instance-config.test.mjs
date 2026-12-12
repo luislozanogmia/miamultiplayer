@@ -18,3 +18,14 @@ test('Clerk sign-in clears Mia hash routing before mounting the embedded form', 
   assert.match(signInSource, /if\(location\.hash\) history\.replaceState\(null, '', location\.pathname \+ location\.search\);/);
   assert.ok(signInSource.indexOf('history.replaceState') < signInSource.indexOf('clerk.mountSignIn'));
 });
+
+test('a browser page with a session loads Clerk before it opens, so companies have a token', async () => {
+  const source = await readFile(new URL('./app.js', import.meta.url), 'utf8');
+  const start = source.indexOf('if(AUTH_CONFIG && desktopClerkAuth() && !workspaceHandoff) return showClerkSignIn();');
+  const end = source.indexOf('else hideApp();', start);
+
+  assert.ok(start >= 0 && end > start);
+  const startup = source.slice(start, end);
+  assert.match(startup, /var clerkReady = AUTH_CONFIG && !desktopClerkAuth\(\) \? ensureClerkLoaded\(\)\.catch\(function\(\)\{\}\) : Promise\.resolve\(\);/);
+  assert.match(startup, /return clerkReady\.then\(function\(\)\{ showApp\(res\.data\.email, res\.data\.accountEmail\); \}\);/);
+});
