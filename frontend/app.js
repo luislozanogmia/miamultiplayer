@@ -20265,7 +20265,10 @@
   // chat layout; closing it there leaves the conversation the whole width.
   function applyLeftPane(transient){
     if(!transient) sidebarHoverOpen = false;
-    var closed = !(sidebarHoverOpen || browserSidebarWanted());
+    // The button that folds the chat's sidebar is docked by the desktop app.
+    // A web page has none there, so in a browser the chat keeps its sidebar.
+    var canFold = !!(window.miaDesktop && window.miaDesktop.browser);
+    var closed = canFold && !(sidebarHoverOpen || browserSidebarWanted());
     document.body.classList.toggle('left-pane-closed', closed);
     if(document.body.classList.contains('browser-collab-mode')) return;
     els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(toggle){
