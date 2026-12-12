@@ -5008,6 +5008,8 @@ function chatModelStatusProviderId(id) {
   const normalized = String(id || '').trim().toLowerCase();
   if (normalized === 'openai') return 'openai-api';
   if (normalized === 'xai') return 'xai-oauth';
+  // MCP is Mia's name for the assistant behind the runtime's local model address.
+  if (normalized === 'mcp') return 'lmstudio';
   return normalized;
 }
 
@@ -5053,6 +5055,8 @@ function visibleChatModelProvidersForUser(providers, email) {
     }
   }
   for (const [id, provider] of Object.entries(visible)) {
+    // MCP keeps its own name: its status provider is only the plumbing under it.
+    if (id === 'mcp') continue;
     const label = HERMES_AUTH_PROVIDER_LABELS[chatModelStatusProviderId(id)] || HERMES_AUTH_PROVIDER_LABELS[id];
     if (label) provider.label = label;
   }

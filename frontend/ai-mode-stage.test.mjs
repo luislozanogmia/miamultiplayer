@@ -390,6 +390,9 @@ test('Flow offers four models by their short names, and the Model button is alwa
   const list = new Function('window', src + 'return modelList;')(win);
   assert.deepEqual(list().map((e) => e.name), ['Sonnet 5.5', 'Opus 5.5', 'Terra 6.1', 'Sol 6.1']);
   assert.equal(list()[0].provider + '|' + list()[0].model, 'a|claude-sonnet-5-5[1m]');
+  // With an assistant connected through the Flow connector, MCP is offered after them.
+  win.miaAiModeHost.models = () => [{ provider: 'mcp', providerLabel: 'MCP', model: 'assistant' }, { provider: 'a', providerLabel: 'Claude', model: 'claude-sonnet-5-5[1m]' }];
+  assert.deepEqual(list().map((e) => e.name + ' ' + e.provider + '|' + e.model), ['Sonnet 5.5 a|claude-sonnet-5-5[1m]', 'MCP mcp|assistant']);
   // Before the app has its list, or with nothing connected, there is nothing to offer and nothing breaks.
   assert.deepEqual(new Function('window', src + 'return modelList;')({})(), []);
   assert.match(js, /id="modelBtn" aria-expanded="false">Model<\/button>/);

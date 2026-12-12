@@ -969,7 +969,7 @@ class HermesGatewayClient {
       title: title || 'Mia conversation',
       close_on_disconnect: false,
       ...(profile ? { profile } : {}),
-      ...(options && options.provider ? { provider: options.provider } : {}),
+      ...(options && options.provider ? { provider: require('./mcp-model').runtimeProvider(options.provider) } : {}),
       ...(options && options.model ? { model: options.model } : {}),
       ...(options && options.fast !== undefined ? { fast: options.fast === true } : {}),
       ...(options && options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),

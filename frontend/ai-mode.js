@@ -1640,6 +1640,8 @@ function modelList(){
   var h=window.miaAiModeHost,all=[],out=[];
   try{all=h&&h.models?h.models()||[]:[];}catch(e){}
   MODELS.forEach(function(m){all.forEach(function(e){if(e&&m[0].test(e.model||''))out.push({provider:e.provider,providerLabel:e.providerLabel,model:e.model,name:m[1]});});});
+  // MCP: an assistant connected through the Flow connector does Mia's thinking. Offered only while one is connected.
+  all.forEach(function(e){if(e&&e.provider==='mcp')out.push({provider:e.provider,providerLabel:e.providerLabel,model:e.model,name:'MCP'});});
   return out;
 }
 function modelKept(){try{return localStorage.getItem('miaAiModeModel')||'';}catch(e){return '';}}

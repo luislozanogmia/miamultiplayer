@@ -15179,6 +15179,11 @@
     mainMessages = MiaChatSteps.groupSteps(mainMessages);
     // A site's notifications in a row fold into one line (site-notices.js).
     if(window.MiaSiteNotices) mainMessages = window.MiaSiteNotices.groupNotices(mainMessages);
+    // A bot saying the same thing several times in a row is shown once (chat-repeats.js).
+    if(window.MiaChatRepeats) mainMessages = window.MiaChatRepeats.groupRepeats(mainMessages, {canFold: function(m){
+      return !m.system && !m.steps && !m.siteNotices && !m.deleted && !m.pending && !isHumanSender(m.sender)
+        && !chatMessageHasAttachments(m) && !chatMessageHasThread(state, m) && !m.botMcpSuggestion;
+    }});
     var dateDivider = '';
     if(mainMessages.length){
       var dividerDate = new Date(mainMessages[0].ts || Date.now());
@@ -15204,6 +15209,7 @@
         footerHtml = '<div class="chat-msg-retry-row"><button type="button" class="chat-msg-retry" data-bot-mcp-suggestion="' + esc(m.id) + '">Ask Mia to review this app</button></div>' + footerHtml;
       }
       footerHtml = miaOnboardingChoicesHtml(m, state) + footerHtml;
+      if(m.repeats > 1) footerHtml = '<div class="chat-msg-repeats">' + esc(window.MiaChatRepeats.noteText(m, chatRepeatsSinceText(m.repeatsSince))) + '</div>' + footerHtml;
       return chatMsgHtml(m, grouped, {footerHtml: footerHtml});
     }).join('');
     // "<bot> is ready" belongs where the bot was made: once a newer message
@@ -15265,6 +15271,17 @@
   // A run's thinking and tool calls, folded into one line (see chat-steps.js).
   // The chat is redrawn on every event, so which runs the user opened is kept here.
   var chatStepsOpen = {};
+  function chatMessageHasThread(state, message){
+    return (state.messages || []).some(function(reply){ return reply.threadRoot === message.id; });
+  }
+  // When a repeated message was first said: the time today, the day before that.
+  function chatRepeatsSinceText(ts){
+    if(!ts) return '';
+    var date = new Date(Number(ts));
+    var now = new Date();
+    var today = date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
+    return today ? date.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'}) : date.toLocaleDateString([], {month:'short', day:'numeric'});
+  }
   function chatStepsHtml(group){
     var live = (chatWs.tasks || []).some(function(task){ return task.id === group.dispatchId && task.kind === 'native-dispatch'; });
     return MiaChatSteps.html(group, {esc: esc, live: live, open: chatStepsOpen[group.dispatchId] === true});
