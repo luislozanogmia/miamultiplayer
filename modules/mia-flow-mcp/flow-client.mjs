@@ -9,10 +9,10 @@ const short = (text, max) => { const t = String(text || '').trim(); return t.len
 
 export function settings(env = process.env) {
   return {
-    url: String(env.MIA_URL || 'http://127.0.0.1:4870').replace(/\/+$/, ''),
-    keyFile: env.MIA_KEY_FILE || '',
-    workspace: env.MIA_WORKSPACE || 'solo',
-    team: env.MIA_TEAM || '',
+    url: String(env.MIA_FLOW_URL || 'http://127.0.0.1:4870').replace(/\/+$/, ''),
+    keyFile: env.MIA_FLOW_KEY_FILE || '',
+    workspace: env.MIA_FLOW_WORKSPACE || 'solo',
+    team: env.MIA_FLOW_TEAM || '',
   };
 }
 

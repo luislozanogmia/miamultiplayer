@@ -20,15 +20,15 @@ approval: the person gives it in Mia.
 ## Running it
 
 ```bash
-MIA_URL=http://127.0.0.1:4870 MIA_KEY_FILE=/path/to/key node modules/mia-flow-mcp/server.mjs
+MIA_FLOW_URL=http://127.0.0.1:4870 MIA_FLOW_KEY_FILE=/path/to/key node modules/mia-flow-mcp/server.mjs
 ```
 
 | Setting | Meaning |
 | --- | --- |
-| `MIA_URL` | Where this person's Mia answers. |
-| `MIA_KEY_FILE` | A file, readable only by its owner, holding the person's Mia key (`mia_…`). It is read for each call and never logged or returned. |
-| `MIA_WORKSPACE` | `solo` (default) or a workspace Mia knows. |
-| `MIA_TEAM` | Optional `hub_<team id>`: work in that team's Flow chat. |
+| `MIA_FLOW_URL` | Where this person's Mia answers. |
+| `MIA_FLOW_KEY_FILE` | A file, readable only by its owner, holding the person's Mia key (`mia_…`). It is read for each call and never logged or returned. |
+| `MIA_FLOW_WORKSPACE` | `solo` (default) or a workspace Mia knows. |
+| `MIA_FLOW_TEAM` | Optional `hub_<team id>`: work in that team's Flow chat. |
 
 It speaks MCP over standard input and output. It needs Node 20 or newer and
 has no dependencies.

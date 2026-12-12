@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createFlow } from './flow-client.mjs';
+import { createFlow, settings } from './flow-client.mjs';
 import { createServer, TOOLS } from './server.mjs';
 
 // A stand-in for Mia's conversation API that answers like the real routes.
@@ -90,4 +90,9 @@ test('the server speaks MCP: initialize, list the tools, call one, report a fail
   const failed = await handle({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'flow_check', arguments: {} } });
   assert.equal(failed.result.isError, true);
   assert.equal(failed.result.content[0].text, "Mia can't be reached.");
+});
+
+test('its settings have their own names, so a machine that sets MIA_TEAM for something else does not change them', () => {
+  assert.deepEqual(settings({ MIA_TEAM: 'mialabs', MIA_URL: 'http://other' }), { url: 'http://127.0.0.1:4870', keyFile: '', workspace: 'solo', team: '' });
+  assert.equal(settings({ MIA_FLOW_URL: 'http://mia.test/' }).url, 'http://mia.test');
 });
