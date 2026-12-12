@@ -1024,7 +1024,11 @@
           currentUserLocalProfile = res.data.localProfile === true;
           mergeUserProfile(res.data.email, res.data);
           isAdmin = !!res.data.isAdmin;
-          showApp(res.data.email, res.data.accountEmail);
+          // In a browser the Hub takes the page's own Clerk session, and this
+          // path never showed the sign-in that loads it. A failed load still
+          // opens Mia, without companies.
+          var clerkReady = AUTH_CONFIG && !desktopClerkAuth() ? ensureClerkLoaded().catch(function(){}) : Promise.resolve();
+          return clerkReady.then(function(){ showApp(res.data.email, res.data.accountEmail); });
         }
         else if(AUTH_CONFIG && desktopClerkAuth()) showClerkSignIn();
         else hideApp();
