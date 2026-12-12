@@ -3099,8 +3099,10 @@
   .automations-stop{color:var(--danger);}
   .automations-run-now.automations-line-icon:disabled{opacity:.4;cursor:default;}
   .automations-state{appearance:none;border:0;font:inherit;cursor:pointer;display:inline-block;margin-left:6px;padding:1px 7px;border-radius:999px;font-size:11px;line-height:16px;color:var(--sand-text-tertiary);background:var(--sand-fill-ghost-hover);vertical-align:1px;}
-  .automations-state:hover{box-shadow:inset 0 0 0 1px currentColor;}
-  .automations-state:disabled{cursor:default;opacity:.6;}
+  .automations-detail-sub .automations-state{cursor:default;}
+  .automations-switch{margin-top:4px;}
+  .automations-switch input:disabled + .gt-track{opacity:.6;cursor:default;}
+  .automations-switch input:focus-visible + .gt-track{outline:2px solid var(--sand-fill-accent);outline-offset:2px;}
   .automations-state.is-on{color:var(--sand-text-success, #1a7f37);background:color-mix(in srgb, currentColor 12%, transparent);}
   .automations-run-now.automations-line-icon svg{fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;width:18px;height:18px;}
   .automations-run-now[aria-pressed="true"]{background:var(--sand-fill-ghost-hover);color:var(--sand-text-primary);}

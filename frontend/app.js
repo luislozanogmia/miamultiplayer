@@ -9450,10 +9450,12 @@
       ? icon('automationsStop', 'Stop this run', '<rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/>', {cls:'automations-line-icon automations-stop',
         title: row.starting ? 'Starting…' : 'Stop this run', disabled: !!row.starting})
       : icon('automationsRunNow', 'Run now', '<path d="M6.5 4.5v11l9-5.5z"/>', {cls:'automations-line-icon',
-        title: on ? 'Run now' : 'Inactive. Click Inactive to turn it on, then run it', disabled: !canRunNow});
-    // Active means it runs on its schedule. The label itself switches it on or off.
-    var state = '<button type="button" id="automationsToggle" class="automations-state' + (on ? ' is-on' : '') + '" title="' +
-      (on ? 'Runs on its schedule. Click to turn it off' : 'Off. Click to turn it on') + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + (on ? 'Active' : 'Inactive') + '</button>';
+        title: on ? 'Run now' : 'Off. Turn it on to run it', disabled: !canRunNow});
+    // Active means it runs on its schedule. The switch beside Play turns it
+    // on or off; the label only says which it is.
+    var state = '<span id="automationsState" class="automations-state' + (on ? ' is-on' : '') + '">' + (on ? 'Active' : 'Inactive') + '</span>';
+    var toggle = '<label class="styled-toggle automations-switch" title="' + (on ? 'On: runs on its schedule. Click to turn it off' : 'Off. Click to turn it on') +
+      '"><input type="checkbox" role="switch" id="automationsToggle" aria-label="Runs on its schedule"' + (on ? ' checked' : '') + '><span class="gt-track"></span></label>';
     var clock = icon('automationsSchedule', 'Edit schedule', '<circle cx="10" cy="10" r="7"/><path d="M10 6v4.2l2.8 1.7"/>', {cls:'automations-line-icon', pressed: editing === 'schedule'});
     var pencil = icon('automationsEdit', 'Edit steps', '<path d="M11 4H5.5A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16h9a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M14.2 3.3a1.5 1.5 0 0 1 2.1 2.1L10 11.7l-2.8.7.7-2.8z"/>', {cls:'automations-line-icon', pressed: editing === 'steps'});
     var schedule = String(row.schedule || '').replace(/^Paused · /, '');
@@ -9462,7 +9464,7 @@
     // The model it runs on, picked with the composer's picker; a pick saves.
     var model = '<div class="automations-model"><span class="automations-model-label">Model</span><div id="automationsModelPicker"></div></div>';
     return '<div class="automations-detail-head"' + (editing ? ' data-editing="' + esc(editing) + '"' : '') + '><div><div class="automations-detail-title">' + esc(row.name) + '</div>' + sub + '</div>' +
-      '<span class="automations-row-side">' + side + '</span>' + runNow + clock + pencil + '</div>' + model + needs + body + last;
+      '<span class="automations-row-side">' + side + '</span>' + toggle + runNow + clock + pencil + '</div>' + model + needs + body + last;
   }
 
   function renderAutomationsPage(){
@@ -9562,8 +9564,8 @@
       });
     });
     var toggleButton = el('#automationsToggle', body);
-    if(toggleButton && found) toggleButton.addEventListener('click', function(){
-      setAutomationEnabled(found.bot, found.automation, found.automation.enabled !== true, toggleButton);
+    if(toggleButton && found) toggleButton.addEventListener('change', function(){
+      setAutomationEnabled(found.bot, found.automation, toggleButton.checked, toggleButton);
     });
     if(found) wireAutomationsInlineEdit(body, found.bot, found.automation);
     if(found) mountAutomationModelPicker(el('#automationsModelPicker', body), null, found.bot, found.automation, function(choice){
@@ -9705,6 +9707,16 @@
     });
   }
 
+  function showAutomationEnabled(button, enabled){
+    if(!button || !document.body.contains(button)) return;
+    button.disabled = false;
+    button.checked = enabled;
+    if(button.parentNode) button.parentNode.title = enabled ? 'On: runs on its schedule. Click to turn it off' : 'Off. Click to turn it on';
+    var state = el('#automationsState');
+    if(state){ state.textContent = enabled ? 'Active' : 'Inactive'; state.classList.toggle('is-on', enabled); }
+    var play = el('#automationsRunNow');
+    if(play && !enabled){ play.disabled = true; play.title = 'Off. Turn it on to run it'; }
+  }
   function setAutomationEnabled(bot, automation, enabled, button){
     if(button) button.disabled = true;
     var automations = botAutomationList(bot).map(function(item){
@@ -9718,9 +9730,12 @@
       showToast(enabled ? 'Automation resumed' : 'Automation paused');
       renderChatSidebar();
       renderAutomationsPage();
+      // The page is not redrawn while its steps or schedule are being edited,
+      // so the switch and its label are set here.
+      showAutomationEnabled(button, enabled);
     }).catch(function(error){
       showToast(error && error.message || 'Could not change this automation.');
-      if(button && document.body.contains(button)) button.disabled = false;
+      showAutomationEnabled(button, !enabled);
     });
   }
 
