@@ -211,13 +211,47 @@ table.admin-table tr:hover td{background:var(--accent-soft);}
   .admin-nav{width:100%;flex-direction:row;flex-wrap:wrap;align-items:center;border-right:none;border-bottom:1px solid var(--rule-strong);padding:54px 14px 10px;}
   .admin-nav-list{flex-direction:row;flex-wrap:wrap;}
   .admin-nav-foot{display:none;}
+  .admin-brand{padding:4px 8px 10px;flex:1 1 100%;}
+  .admin-nav-list{flex:1 1 100%;}
+  .admin-nav-item{width:auto;min-height:44px;white-space:nowrap;}
+  .admin-close{top:6px;right:6px;padding:12px 16px;}
   .admin-main{padding:18px 16px 24px;}
   .admin-head{padding-right:0;}
   .admin-users-tools{align-items:stretch;flex-direction:column;}
   .admin-search{width:100%;}
+  .admin-search .input{height:44px;}
   .admin-users-summary{white-space:normal;}
   .admin-users-toolbar{align-items:stretch;flex-direction:column;}
   .admin-users-bulk-actions{justify-content:flex-start;}
+  .admin-blocked{margin:14vh 16px 0;}
+  .btn{min-height:44px;}
+  .input,.admin-department-input{font-size:16px;}
+  /* Tables: each row is a stacked card, the column name beside each value,
+     so nothing scrolls sideways. */
+  .admin-table-wrap{overflow-x:visible;}
+  table.admin-table,table.admin-table thead,table.admin-table tbody,table.admin-table tr{display:block;min-width:0;}
+  table.admin-table thead tr{display:flex;padding:0;}
+  table.admin-table th{display:none;}
+  table.admin-table th.admin-select-col{display:flex;align-items:center;gap:10px;min-height:44px;padding:0 14px;border-bottom:0;}
+  table.admin-table th.admin-select-col::after{content:"Select all";}
+  table.admin-table tr{padding:8px 0;border-bottom:1px solid var(--rule-strong);}
+  /* The row's checkbox shares the first line with the name, at its right end. */
+  table.admin-table tbody tr{display:flex;flex-wrap:wrap;}
+  table.admin-table tbody td{flex:0 0 100%;order:2;box-sizing:border-box;}
+  table.admin-table tbody td.admin-select-cell{flex:0 0 auto;order:1;}
+  table.admin-table tbody td.admin-select-cell + td{flex:1 1 0;order:0;}
+  table.admin-table tbody tr:last-child{border-bottom:0;}
+  table.admin-table td{display:flex;align-items:flex-start;gap:12px;min-width:0;padding:5px 14px;border-bottom:0;overflow-wrap:anywhere;}
+  table.admin-table td:empty{display:none;}
+  table.admin-table td[data-label]::before{content:attr(data-label);flex:0 0 92px;padding-top:2px;font-size:10px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);}
+  table.admin-table td.admin-empty{justify-content:center;}
+  table.admin-table tr:hover td{background:transparent;}
+  table.admin-table .admin-select-col,table.admin-table .admin-select-cell{width:auto;min-height:44px;align-items:center;padding-left:14px!important;padding-right:14px!important;}
+  .admin-select-col input,.admin-select-cell input{width:22px;height:22px;}
+  .admin-row-control{text-align:left;white-space:normal;}
+  .admin-agent-departments{max-width:none;}
+  .admin-row-actions{flex-wrap:wrap;}
+  .admin-department-input{max-width:none;}
 }
 
 /* A member's department, edited in place in the team member table. */
