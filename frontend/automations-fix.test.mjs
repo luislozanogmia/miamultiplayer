@@ -41,7 +41,7 @@ test('one header row: Play (Stop while running), the clock for the schedule and 
   assert.equal((head.match(/<svg/g) || []).length, 3, 'Play, clock and pencil');
   assert.doesNotMatch(head, /id="automationsStop"/, 'no Stop while nothing runs');
   assert.doesNotMatch(html, /title="(Pause|Resume)"/);
-  assert.match(head, /<span class="automations-row-side">Needs you<\/span><button type="button" class="automations-run-now automations-line-icon" id="automationsRunNow"[^>]* disabled>[\s\S]*?<\/button><button type="button" class="automations-run-now automations-line-icon" id="automationsSchedule" title="Edit schedule" aria-label="Edit schedule" aria-pressed="false">[\s\S]*?<\/button><button type="button" class="automations-run-now automations-line-icon" id="automationsEdit" title="Edit steps" aria-label="Edit steps" aria-pressed="false">/);
+  assert.match(head, /<span class="automations-row-side">Needs you<\/span><label class="styled-toggle automations-switch"[^>]*>[\s\S]*?<\/label><button type="button" class="automations-run-now automations-line-icon" id="automationsRunNow"[^>]* disabled>[\s\S]*?<\/button><button type="button" class="automations-run-now automations-line-icon" id="automationsSchedule" title="Edit schedule" aria-label="Edit schedule" aria-pressed="false">[\s\S]*?<\/button><button type="button" class="automations-run-now automations-line-icon" id="automationsEdit" title="Edit steps" aria-label="Edit steps" aria-pressed="false">/);
   assert.doesNotMatch(html, /automations-actions/, 'no bottom buttons outside editing');
   assert.equal((html.match(/id="automationsEdit"/g) || []).length, 1);
   // Without steps the pencil is still the way in; no second button.
@@ -50,7 +50,7 @@ test('one header row: Play (Stop while running), the clock for the schedule and 
   assert.doesNotMatch(empty, /Add steps<\/button>/);
   // Paused is said once, as Inactive; the schedule line drops its "Paused ·".
   const paused = ctx.automationsDetailHtml({ ...row, status: 'paused', schedule: 'Paused · Every 10 minutes' }, { id: 'auto-1', enabled: false }, {});
-  assert.match(paused, /<div class="automations-detail-sub">Every 10 minutes · Admin Bot <button type="button" id="automationsToggle" class="automations-state"[^>]*>Inactive<\/button><\/div>/);
+  assert.match(paused, /<div class="automations-detail-sub">Every 10 minutes · Admin Bot <span id="automationsState" class="automations-state">Inactive<\/span><\/div>/);
   assert.match(paused, /<span class="automations-row-side"><\/span>/);
 });
 
@@ -116,7 +116,7 @@ test('editing happens on the same page: steps turn into fields in place, the sch
   // Same checklist, same marks and notes: only each step's words become editable.
   assert.match(steps, /<ol class="automations-steps is-editing" id="automationsStepsEdit">/);
   assert.equal((steps.match(/<ol /g) || []).length, 1, 'the list is not shown twice');
-  assert.doesNotMatch(steps, /<input|cip-automation-steps/, 'no separate form of input boxes');
+  assert.doesNotMatch(steps, /<input(?! type="checkbox" role="switch" id="automationsToggle")|cip-automation-steps/, 'no separate form of input boxes');
   assert.equal((steps.match(/class="automations-step-text" contenteditable="plaintext-only"/g) || []).length, row.steps.length);
   assert.match(steps, /id="automationsEditSave"/);
   assert.match(steps, /id="automationsDelete"/);
@@ -138,23 +138,27 @@ test('editing happens on the same page: steps turn into fields in place, the sch
 });
 
 
-test('an automation shows Active or Inactive, and that label turns it on or off', () => {
+test('an automation shows Active or Inactive, and a switch beside Play turns it on or off', () => {
   const ctx = { esc: (s) => String(s), window: { MiaAutomationsBoard: board }, automationRunTime: () => '' };
   vm.createContext(ctx);
   vm.runInContext(slice('automationRunNoteHtml') + slice('automationsDetailHtml'), ctx);
   const on = ctx.automationsDetailHtml({ ...row, status: 'scheduled' }, { id: 'auto-1', enabled: true }, {});
-  assert.match(on, /<button type="button" id="automationsToggle" class="automations-state is-on" title="Runs on its schedule. Click to turn it off" aria-pressed="true">Active<\/button>/);
+  assert.match(on, /<span id="automationsState" class="automations-state is-on">Active<\/span>/);
+  assert.match(on, /<label class="styled-toggle automations-switch" title="On: runs on its schedule\. Click to turn it off"><input type="checkbox" role="switch" id="automationsToggle" aria-label="Runs on its schedule" checked><span class="gt-track"><\/span><\/label><button type="button" class="automations-run-now/, 'the switch sits before Play');
   assert.match(on, /id="automationsRunNow" title="Run now" aria-label="Run now"><svg/, 'Play is live while it is on');
   const off = ctx.automationsDetailHtml({ ...row, status: 'paused' }, { id: 'auto-1', enabled: false }, {});
-  assert.match(off, /<button type="button" id="automationsToggle" class="automations-state" title="Off. Click to turn it on" aria-pressed="false">Inactive<\/button>/);
-  assert.match(off, /id="automationsRunNow" title="Inactive. Click Inactive to turn it on, then run it"[^>]* disabled>/);
+  assert.match(off, /<span id="automationsState" class="automations-state">Inactive<\/span>/);
+  assert.match(off, /title="Off\. Click to turn it on"><input type="checkbox" role="switch" id="automationsToggle" aria-label="Runs on its schedule"><span class="gt-track">/);
+  assert.match(off, /id="automationsRunNow" title="Off\. Turn it on to run it"[^>]* disabled>/);
+  // Saving redraws nothing while steps are being edited, so the switch and label are set directly.
+  assert.match(source, /renderAutomationsPage\(\);\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*showAutomationEnabled\(button, enabled\);/);
   // The list rows say it too.
   assert.match(slice('automationsRowHtml'), /row\.enabled \? 'Active' : 'Inactive'/);
   // The label saves only this automation's enabled flag.
   const set = slice('setAutomationEnabled');
   assert.match(set, /Object\.assign\(\{\}, item, \{enabled: enabled\}\)/);
   assert.match(set, /api\('\/api\/bots\/' \+ encodeURIComponent\(bot\.id\), \{method:'PUT', body:\{automations: automations\}\}\)/);
-  assert.match(slice('renderAutomationsPage'), /setAutomationEnabled\(found\.bot, found\.automation, found\.automation\.enabled !== true, toggleButton\)/);
+  assert.match(slice('renderAutomationsPage'), /toggleButton\.addEventListener\('change', function\(\)\{\s*setAutomationEnabled\(found\.bot, found\.automation, toggleButton\.checked, toggleButton\)/);
 });
 
 

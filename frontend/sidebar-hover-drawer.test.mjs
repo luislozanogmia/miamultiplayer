@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 const source = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
 const css = fs.readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
-function setup({browser = false, pinned = false} = {}) {
+function setup({browser = false, pinned = false, desktop = true} = {}) {
   const classes = new Set(browser ? ['browser-collab-mode'] : []);
   const handlers = {};
   const attrs = {};
@@ -14,7 +14,7 @@ function setup({browser = false, pinned = false} = {}) {
   const toggle = {addEventListener:(n,f)=>handlers[n]=f, setAttribute:(n,v)=>attrs[n]=v};
   let pending;
   const body = {classList:{contains:n=>classes.has(n), toggle:(n,on)=>on ? classes.add(n) : classes.delete(n)}};
-  const context = vm.createContext({el:()=>sidebar, els:()=>[toggle],
+  const context = vm.createContext({el:()=>sidebar, els:()=>[toggle], window:desktop ? {miaDesktop:{browser:{}}} : {},
     document:{body, addEventListener:(n,f)=>handlers['doc:'+n]=f},
     localStorage:{getItem:k=>storage.get(k), setItem:(k,v)=>{writes.push([k,v]);storage.set(k,v);}},
     clearTimeout:()=>pending=null, setTimeout:f=>(pending=f,1)});
@@ -81,4 +81,11 @@ test('layout contract: no offset hover overlay; full sidebar starts at zero and 
   const native=fs.readFileSync(new URL('./native-browser.js',import.meta.url),'utf8');
   assert.match(native,/new ResizeObserver\(layout\)\.observe\(screen\)/);
   assert.match(native,/new MutationObserver\(layout\)\.observe\(document.body, \{ attributes: true, attributeFilter: \['class'\]/);
+});
+
+test('in a web browser the chat keeps its sidebar, which has no button there to reopen it', () => {
+  const web = setup({desktop: false});
+  assert.equal(web.storage.get('mia.browserSidebarClosed'), '1', 'the saved choice says closed');
+  assert.ok(visible(web, false), 'the chat still shows its sidebar');
+  assert.ok(!visible(setup(), false), 'the desktop app folds it');
 });
