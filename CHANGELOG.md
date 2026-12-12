@@ -12,6 +12,11 @@ automatically through the in-app updater.
 ### Added
 - An automation step can be a script. A step written `run: <file>` names a script in the bot's folder (`.sh`, `.py`, `.js` or `.mjs`). During a run Mia runs that file herself and marks the step done or failed from its exit code, so the step happens the same way every time. Mia runs only the script as it was when the automation was saved; a script changed since then waits for the person.
 
+## [0.3.17] — 2026-12-11
+
+### Fixed
+- Mia in a web browser lists your companies again. A page that was already signed in opened without loading Clerk, so every company request was refused.
+
 ## [0.3.16] — 2026-12-08
 
 ### Fixed
