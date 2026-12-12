@@ -1182,7 +1182,7 @@ async function steerHermesGatewaySession(sessionId, text, client = null) {
 
 async function getHermesGatewayModelOptions(options) {
   const payload = await (await getHermesGatewayClient()).modelOptions({ ...options, profile: MIAOS_AGENT_HERMES_PROFILE });
-  return require('./local-model-list').withLocalModels(payload);
+  return require('./mcp-model').withMcpProvider(payload);
 }
 
 async function startHermesGatewayRuntime() {

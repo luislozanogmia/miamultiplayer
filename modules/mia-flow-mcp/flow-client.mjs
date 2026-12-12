@@ -22,8 +22,8 @@ export function settings(env = process.env) {
   };
 }
 
-// Mia's name for the stand-in model: her local-model provider.
-const GHOST_MODEL = { provider: 'lmstudio', model: 'assistant' };
+// Mia's name for the stand-in model.
+const GHOST_MODEL = { provider: 'mcp', model: 'assistant' };
 
 function overSocket(socketPath, method, path, body) {
   return new Promise((resolve, reject) => {

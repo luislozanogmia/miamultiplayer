@@ -5008,6 +5008,8 @@ function chatModelStatusProviderId(id) {
   const normalized = String(id || '').trim().toLowerCase();
   if (normalized === 'openai') return 'openai-api';
   if (normalized === 'xai') return 'xai-oauth';
+  // MCP is Mia's name for the assistant behind the runtime's local model address.
+  if (normalized === 'mcp') return 'lmstudio';
   return normalized;
 }
 
