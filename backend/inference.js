@@ -1181,7 +1181,8 @@ async function steerHermesGatewaySession(sessionId, text, client = null) {
 }
 
 async function getHermesGatewayModelOptions(options) {
-  return (await getHermesGatewayClient()).modelOptions({ ...options, profile: MIAOS_AGENT_HERMES_PROFILE });
+  const payload = await (await getHermesGatewayClient()).modelOptions({ ...options, profile: MIAOS_AGENT_HERMES_PROFILE });
+  return require('./local-model-list').withLocalModels(payload);
 }
 
 async function startHermesGatewayRuntime() {
