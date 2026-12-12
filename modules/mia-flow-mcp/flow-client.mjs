@@ -2,7 +2,12 @@
 // (frontend/ai-mode.js). What is said goes to Mia herself in her Flow chat,
 // so the run is hers: her tools, her bots, the browser and her approvals.
 // An approval is never answered from here; the person gives it in Mia.
+//
+// With MIA_FLOW_GHOST_SOCKET set, the assistant is also Mia's mind: her runs
+// take each thought from the stand-in model (ghost-model.mjs), and the
+// assistant reads what she is asking and gives her next move.
 import fs from 'node:fs';
+import http from 'node:http';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const short = (text, max) => { const t = String(text || '').trim(); return t.length > max ? `${t.slice(0, max)}…` : t; };
@@ -13,13 +18,62 @@ export function settings(env = process.env) {
     keyFile: env.MIA_FLOW_KEY_FILE || '',
     workspace: env.MIA_FLOW_WORKSPACE || 'solo',
     team: env.MIA_FLOW_TEAM || '',
+    ghostSocket: env.MIA_FLOW_GHOST_SOCKET || '',
   };
+}
+
+// Mia's name for the stand-in model: her local-model provider.
+const GHOST_MODEL = { provider: 'lmstudio', model: 'assistant' };
+
+function overSocket(socketPath, method, path, body) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath, method, path, headers: body ? { 'Content-Type': 'application/json' } : {} }, (res) => {
+      const parts = [];
+      res.on('data', (part) => parts.push(part));
+      res.on('end', () => { try { resolve({ status: res.statusCode, data: JSON.parse(Buffer.concat(parts).toString('utf8') || '{}') }); } catch { reject(new Error('bad answer')); } });
+    });
+    req.on('error', reject);
+    req.end(body ? JSON.stringify(body) : undefined);
+  });
+}
+
+const wordsOf = (content) => (typeof content === 'string' ? content
+  : Array.isArray(content) ? content.map((part) => (part && typeof part.text === 'string' ? part.text : '')).filter(Boolean).join('\n') : '');
+
+// One of Mia's model calls, cut down to what is new since her last move.
+function move(item) {
+  const body = item.body || {};
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  let last = -1;
+  messages.forEach((message, index) => { if (message && message.role === 'assistant') last = index; });
+  const out = {
+    id: item.id,
+    new: messages.slice(last + 1).filter((message) => message && message.role !== 'system')
+      .map((message) => ({ from: message.role === 'tool' ? `tool ${message.name || message.tool_call_id || ''}`.trim() : message.role, text: short(wordsOf(message.content), 4000) })),
+    tools: (Array.isArray(body.tools) ? body.tools : []).map((tool) => tool && tool.function && tool.function.name).filter(Boolean),
+  };
+  if (last === -1) {
+    const system = messages.filter((message) => message && message.role === 'system').map((message) => wordsOf(message.content)).join('\n\n');
+    out.mia_instructions = short(system, 6000);
+    if (system.length > 6000) out.mia_instructions_note = `Cut from ${system.length} characters. flow_request with part "instructions" gives all of it.`;
+  }
+  if (item.waiting > 1) out.also_waiting = item.waiting - 1;
+  out.note = "You are Mia's mind for this step. Give her next move with flow_think: words to say, tools of hers to call, or both.";
+  return out;
 }
 
 export function createFlow(options = {}) {
   const config = { ...settings(options.env), ...(options.config || {}) };
   const fetcher = options.fetch || fetch;
   const pause = options.sleep || sleep;
+  const ghost = options.ghost || (config.ghostSocket ? (method, path, body) => overSocket(config.ghostSocket, method, path, body) : null);
+
+  async function asking(waitMs = 0) {
+    if (!ghost) return null;
+    let answer;
+    try { answer = await ghost('GET', `/next?wait=${waitMs}`); } catch { throw new Error("The stand-in for Mia's model is not running."); }
+    return answer.data && answer.data.id ? answer.data : null;
+  }
   let chat = '';
   let seen = 0;
 
@@ -90,14 +144,18 @@ export function createFlow(options = {}) {
     const result = { said: [], steps: [], asks: [], working: false };
     const until = Date.now() + Math.max(0, Math.min(110, Number(seconds) || 0)) * 1000;
     let started = false;
+    let item = null;
     for (;;) {
       await look(result);
-      started = started || result.working || result.said.length > 0;
+      item = await asking();
+      started = started || result.working || result.said.length > 0 || Boolean(item);
       const settled = !result.working && (started || !sent);
-      if (settled || result.asks.length || Date.now() >= until) break;
+      if (item || settled || result.asks.length || Date.now() >= until) break;
       await pause(1500);
     }
-    return report(result, sent && !started);
+    const out = report(result, sent && !started);
+    if (item) { out.your_move = move(item); delete out.note; }
+    return out;
   }
 
   function report(result, silent) {
@@ -122,9 +180,35 @@ export function createFlow(options = {}) {
         type: 'message',
         content: { text: words },
         clientIdempotencyKey: `flow-mcp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-        metadata: { aiModeSaid: short(words, 2000) },
+        metadata: ghost ? { aiModeSaid: short(words, 2000), chatModelSelection: GHOST_MODEL } : { aiModeSaid: short(words, 2000) },
       });
       return follow(seconds === undefined ? 60 : seconds, true);
+    },
+    // The assistant's answer to one of Mia's model calls: her next move.
+    async think(args, seconds) {
+      if (!ghost) throw new Error("This connector is not set up to be Mia's mind.");
+      const calls = Array.isArray(args.tool_calls) ? args.tool_calls : [];
+      const text = String(args.say || '');
+      if (!text.trim() && !calls.length) throw new Error('Give words to say, tools to call, or both.');
+      const answer = await ghost('POST', '/answer', { id: String(args.id || ''), text, tool_calls: calls });
+      if (answer.status !== 200) throw new Error(short(answer.data && answer.data.error, 300) || 'Mia did not take that answer.');
+      await pause(400);
+      return follow(seconds === undefined ? 60 : seconds, false);
+    },
+    // All of one part of what Mia is asking: her instructions, a tool's
+    // description, or every message.
+    async request(args) {
+      const item = await asking();
+      if (!item) return { note: 'Mia is not waiting for a thought right now.' };
+      const body = item.body || {};
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      if (args.part === 'tool') {
+        const tool = (body.tools || []).find((entry) => entry && entry.function && entry.function.name === args.name);
+        if (!tool) throw new Error('Mia has no tool by that name in this call.');
+        return { id: item.id, tool: tool.function };
+      }
+      if (args.part === 'messages') return { id: item.id, messages: messages.filter((message) => message.role !== 'system').map((message) => ({ from: message.role, text: wordsOf(message.content), tool_calls: message.tool_calls })) };
+      return { id: item.id, instructions: messages.filter((message) => message.role === 'system').map((message) => wordsOf(message.content)).join('\n\n') };
     },
     check(seconds) { return follow(seconds, false); },
     async stop() {

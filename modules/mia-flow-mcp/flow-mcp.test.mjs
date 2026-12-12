@@ -53,7 +53,7 @@ test('an approval is reported and left for the person', async () => {
   assert.equal(out.still_working, true);
   assert.match(out.note, /Only the person can give it/);
   assert.ok(!server.calls.some((call) => call.path.includes('ask-before-do')), 'the connector never answers it');
-  assert.deepEqual(TOOLS.map((tool) => tool.name), ['flow_tell', 'flow_check', 'flow_stop']);
+  assert.deepEqual(TOOLS.map((tool) => tool.name), ['flow_tell', 'flow_check', 'flow_think', 'flow_request', 'flow_stop']);
 });
 
 test('stop tells Mia to stop each thing she is working on', async () => {
@@ -84,7 +84,7 @@ test('the server speaks MCP: initialize, list the tools, call one, report a fail
   const start = await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
   assert.equal(start.result.protocolVersion, '2025-06-18');
   assert.equal(await handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
-  assert.equal((await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).result.tools.length, 3);
+  assert.equal((await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).result.tools.length, 5);
   const called = await handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'flow_tell', arguments: { text: 'hello' } } });
   assert.deepEqual(JSON.parse(called.result.content[0].text), { mia_said: 'Did: hello' });
   const failed = await handle({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'flow_check', arguments: {} } });
@@ -93,6 +93,40 @@ test('the server speaks MCP: initialize, list the tools, call one, report a fail
 });
 
 test('its settings have their own names, so a machine that sets MIA_TEAM for something else does not change them', () => {
-  assert.deepEqual(settings({ MIA_TEAM: 'mialabs', MIA_URL: 'http://other' }), { url: 'http://127.0.0.1:4870', keyFile: '', workspace: 'solo', team: '' });
+  assert.deepEqual(settings({ MIA_TEAM: 'mialabs', MIA_URL: 'http://other' }), { url: 'http://127.0.0.1:4870', keyFile: '', workspace: 'solo', team: '', ghostSocket: '' });
   assert.equal(settings({ MIA_FLOW_URL: 'http://mia.test/' }).url, 'http://mia.test');
+});
+
+test("as Mia's mind: her model call waits for the assistant, and the answer goes back as her move", async () => {
+  const { createGhost } = await import('./ghost-model.mjs');
+  const http = await import('node:http');
+  const ghost = createGhost({ waitMs: 5000 });
+  const model = http.createServer(ghost.modelDoor).listen(0, '127.0.0.1');
+  const connector = http.createServer(ghost.connectorDoor).listen(0, '127.0.0.1');
+  await Promise.all([new Promise((r) => model.on('listening', r)), new Promise((r) => connector.on('listening', r))]);
+  const at = (server) => `http://127.0.0.1:${server.address().port}`;
+  try {
+    const list = await (await fetch(`${at(model)}/api/v1/models`)).json();
+    assert.equal(list.models[0].key, 'assistant');
+    // Mia's runtime asks for a thought and waits.
+    const asked = fetch(`${at(model)}/v1/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+      model: 'assistant', messages: [{ role: 'system', content: 'You are Mia.' }, { role: 'user', content: 'List my bots.' }],
+      tools: [{ type: 'function', function: { name: 'list_bots', parameters: {} } }] }) }).then((r) => r.json());
+    const viaGhost = async (method, path, body) => {
+      const answer = await fetch(`${at(connector)}${path}`, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+      return { status: answer.status, data: await answer.json() };
+    };
+    const flow = createFlow({ config: { url: 'http://mia.test', keyFile: '', workspace: 'solo', team: '' }, fetch: mia({ events: [] }).fetch, sleep: async () => {}, ghost: viaGhost });
+    const first = await flow.check(2);
+    assert.equal(first.your_move.mia_instructions, 'You are Mia.');
+    assert.deepEqual(first.your_move.new, [{ from: 'user', text: 'List my bots.' }]);
+    assert.deepEqual(first.your_move.tools, ['list_bots']);
+    await flow.think({ id: first.your_move.id, say: 'Looking.', tool_calls: [{ name: 'list_bots', arguments: { all: true } }] }, 0);
+    const got = await asked;
+    assert.equal(got.choices[0].finish_reason, 'tool_calls');
+    assert.equal(got.choices[0].message.content, 'Looking.');
+    assert.equal(got.choices[0].message.tool_calls[0].function.name, 'list_bots');
+    assert.equal(got.choices[0].message.tool_calls[0].function.arguments, '{"all":true}');
+    await assert.rejects(flow.think({ id: first.your_move.id, say: 'again' }, 0), /no longer waiting/);
+  } finally { model.close(); connector.close(); }
 });
