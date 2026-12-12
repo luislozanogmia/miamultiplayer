@@ -140,7 +140,7 @@ export function createFlow(options = {}) {
   }
 
   // Waits until Mia has answered and stopped, needs an OK, or the time is up.
-  async function follow(seconds, sent) {
+  async function follow(seconds, sent, settling = sent) {
     const result = { said: [], steps: [], asks: [], working: false };
     const until = Date.now() + Math.max(0, Math.min(110, Number(seconds) || 0)) * 1000;
     let started = false;
@@ -152,6 +152,12 @@ export function createFlow(options = {}) {
       const settled = !result.working && (started || !sent);
       if (item || settled || result.asks.length || Date.now() >= until) break;
       await pause(1500);
+    }
+    // Mia's last message can land a moment after her run ends.
+    for (let tries = 0; tries < 4 && settling && !item && !result.working && !result.said.length; tries += 1) {
+      await pause(800);
+      await look(result);
+      item = await asking();
     }
     const out = report(result, sent && !started);
     if (item) { out.your_move = move(item); delete out.note; }
@@ -190,10 +196,11 @@ export function createFlow(options = {}) {
       const calls = Array.isArray(args.tool_calls) ? args.tool_calls : [];
       const text = String(args.say || '');
       if (!text.trim() && !calls.length) throw new Error('Give words to say, tools to call, or both.');
+      await open(); // so what Mia says next is read back as new
       const answer = await ghost('POST', '/answer', { id: String(args.id || ''), text, tool_calls: calls });
       if (answer.status !== 200) throw new Error(short(answer.data && answer.data.error, 300) || 'Mia did not take that answer.');
       await pause(400);
-      return follow(seconds === undefined ? 60 : seconds, false);
+      return follow(seconds === undefined ? 60 : seconds, false, true);
     },
     // All of one part of what Mia is asking: her instructions, a tool's
     // description, or every message.
