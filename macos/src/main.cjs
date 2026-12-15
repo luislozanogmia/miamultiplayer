@@ -2456,38 +2456,52 @@ function viewerTokenMatches(value) {
 // through the signed-in app session. Each command verifies the live run, so a
 // completed run cannot retain access through an old desktop cache entry.
 async function resolveBrowserActor(window, sessionId) {
-  const unavailable = () => new Error("Mia could not verify this browser session. Try again when the app connection is available.");
-  if (!backendUrl || !window || window.isDestroyed()) throw unavailable();
-  let actor;
+  // Each refusal leaves one line in the desktop log saying which check failed,
+  // never the session itself, so a cloud machine's refusals can be explained.
+  let reason = "";
+  const unavailable = why => {
+    if (why && !reason) reason = why;
+    return new Error("Mia could not verify this browser session. Try again when the app connection is available.");
+  };
   try {
-    const url = new URL("/api/browser/actor", backendUrl);
-    url.searchParams.set("session", sessionId);
-    const response = await window.webContents.session.fetch(url.href, {
-      credentials: "include",
-      redirect: "error",
-      headers: { Origin: new URL(backendUrl).origin },
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!response.ok) throw unavailable();
-    const body = await response.json();
+    if (!backendUrl) throw unavailable("no backend");
+    if (!window || window.isDestroyed()) throw unavailable("no app window");
+    let response;
+    try {
+      const url = new URL("/api/browser/actor", backendUrl);
+      url.searchParams.set("session", sessionId);
+      response = await window.webContents.session.fetch(url.href, {
+        credentials: "include",
+        redirect: "error",
+        headers: { Origin: new URL(backendUrl).origin },
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch (error) {
+      throw unavailable(error && error.name === "TimeoutError" ? "backend took over 3s" : `request failed (${(error && error.name) || "error"})`);
+    }
+    if (!response.ok) throw unavailable(`backend answered ${response.status}`);
+    let body;
+    try { body = await response.json(); } catch (_) { throw unavailable("backend answer was not JSON"); }
     const found = body && body.actor;
+    if (!found) throw unavailable(`backend knows no live run for this session${body && body.reason ? ` (${String(body.reason).slice(0, 40)})` : ""}`);
     // The workspace the run belongs to; the browser acts only in that one.
-    const workspace = found && typeof found.workspace === "string" && /^[a-z0-9_-]{1,80}$/.test(found.workspace) ? found.workspace : null;
-    if (!workspace) throw unavailable();
-    if (found && found.kind === "mia" && found.botId == null) actor = { kind: "mia", workspace };
-    else if (found && found.kind === "bot" && typeof found.botId === "string"
+    const workspace = typeof found.workspace === "string" && /^[a-z0-9_-]{1,80}$/.test(found.workspace) ? found.workspace : null;
+    if (!workspace) throw unavailable("run has no valid workspace");
+    if (found.kind === "mia" && found.botId == null) return { kind: "mia", workspace };
+    if (found.kind === "bot" && typeof found.botId === "string"
         && /^[A-Za-z0-9_.:-]{1,120}$/.test(found.botId)) {
       // The folders this bot's run works in: the only ones it may show in
       // the file manager (folder-open.cjs).
       const folders = Array.isArray(found.folders)
         ? found.folders.filter(folder => typeof folder === "string" && folder.length <= 4096 && path.isAbsolute(folder)).slice(0, 4)
         : [];
-      actor = { kind: "bot", botId: found.botId, name: typeof found.name === "string" ? found.name : "", workspace, folders };
-    } else throw unavailable();
+      return { kind: "bot", botId: found.botId, name: typeof found.name === "string" ? found.name : "", workspace, folders };
+    }
+    throw unavailable("unknown identity kind");
   } catch (_) {
+    desktopLog(`browser actor refused: ${reason || "unexpected error"}`);
     throw unavailable();
   }
-  return actor;
 }
 
 async function startGhostBridge() {

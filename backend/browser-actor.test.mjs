@@ -40,15 +40,15 @@ test('a scheduled run of a bot uses the browser as that bot, for its owner, whil
   const chat = h.invoke('own-chat').actor, run = h.invoke(session).actor;
   assert.equal(run.botId, chat.botId, 'one bot, one tab group');
   assert.equal(run.workspace, chat.workspace, 'the run works in the browser of the bot\'s own chat');
-  assert.deepEqual(h.invoke(session, 'stranger@example.test'), { actor: null }, 'only the bot\'s owner');
+  assert.deepEqual(h.invoke(session, 'stranger@example.test'), { actor: null, reason: 'unknown_session' }, 'only the bot\'s owner');
   h.inactive.add('owner@example.test');
-  assert.deepEqual(h.invoke(session), { actor: null }, 'an owner who left has no runs here');
+  assert.deepEqual(h.invoke(session), { actor: null, reason: 'unknown_session' }, 'an owner who left has no runs here');
   h.inactive.clear();
   h.botChats.set('pr-merger', { id: 'team-chat', metadata: { teamWorkspace: 'hub_' + 'b'.repeat(32) } });
   assert.equal(h.invoke(session).actor.workspace, 'hub_' + 'b'.repeat(32), 'a company bot\'s run is that company\'s');
   h.scheduled.delete(session);
-  assert.deepEqual(h.invoke(session), { actor: null }, 'a finished run cannot reuse its session');
-  assert.deepEqual(h.invoke('broken'), { actor: null }, 'an unreadable run list names nobody');
+  assert.deepEqual(h.invoke(session), { actor: null, reason: 'unknown_session' }, 'a finished run cannot reuse its session');
+  assert.deepEqual(h.invoke('broken'), { actor: null, reason: 'unknown_session' }, 'an unreadable run list names nobody');
   assert.equal(h.calls.length, 1, 'a scheduled run never acquires a conversation principal');
 });
 
@@ -120,25 +120,25 @@ test('browser actor route distinguishes authorized Mia and bot sessions from unr
   h.sessions.set('bot-session', { companyId: 'company', conversationId: 'bot-private', botId: 'bot-a', agentName: 'A', browserActiveUntil: Date.now() + 60_000 });
   assert.deepEqual(h.invoke('mia-session'), { actor: { kind: 'mia', workspace: 'multiplayer_test' } });
   assert.deepEqual(h.invoke('bot-session'), { actor: { kind: 'bot', botId: 'bot-a', name: 'A', workspace: 'multiplayer_test', folders: [] } });
-  assert.deepEqual(h.invoke('mia-session', 'stranger@example.test'), { actor: null });
-  assert.deepEqual(h.invoke('bot-session', 'stranger@example.test'), { actor: null });
+  assert.deepEqual(h.invoke('mia-session', 'stranger@example.test'), { actor: null, reason: 'conversation_unavailable' });
+  assert.deepEqual(h.invoke('bot-session', 'stranger@example.test'), { actor: null, reason: 'conversation_unavailable' });
   const previous = h.calls.length;
-  for (const session of ['', 'unknown', 'x'.repeat(201)]) assert.deepEqual(h.invoke(session), { actor: null });
+  for (const session of ['', 'unknown', 'x'.repeat(201)]) assert.deepEqual(h.invoke(session), { actor: null, reason: 'unknown_session' });
   assert.equal(h.calls.length, previous, 'unknown identities never acquire a conversation principal');
   assert.equal(h.calls.length, 4, 'both Mia and bots require conversation access');
   h.sessions.get('mia-session').browserActiveUntil = 0;
-  assert.deepEqual(h.invoke('mia-session'), { actor: null }, 'finished runs cannot reuse an old session');
+  assert.deepEqual(h.invoke('mia-session'), { actor: null, reason: 'run_ended' }, 'finished runs cannot reuse an old session');
   h.sessions.get('bot-session').browserActiveUntil = Date.now() - 1;
-  assert.deepEqual(h.invoke('bot-session'), { actor: null }, 'expired runs cannot reuse an old session');
+  assert.deepEqual(h.invoke('bot-session'), { actor: null, reason: 'run_ended' }, 'expired runs cannot reuse an old session');
 });
 
 test('a team bot running on this computer may use the browser for the person running it, while it runs', () => {
   const h = route();
   h.shared.set('team-run', { owner: 'owner@example.test', botId: 'shared-reg1-v2', name: 'LinkedIn', workspace: 'hub_' + 'c'.repeat(32) });
   assert.deepEqual(h.invoke('team-run'), { actor: { kind: 'bot', botId: 'shared-reg1-v2', name: 'LinkedIn', workspace: 'hub_' + 'c'.repeat(32), folders: [] } });
-  assert.deepEqual(h.invoke('team-run', 'stranger@example.test'), { actor: null });
+  assert.deepEqual(h.invoke('team-run', 'stranger@example.test'), { actor: null, reason: 'not_your_run' });
   h.shared.delete('team-run');
-  assert.deepEqual(h.invoke('team-run'), { actor: null });
+  assert.deepEqual(h.invoke('team-run'), { actor: null, reason: 'unknown_session' });
   const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
   const turn = source.slice(source.indexOf('async function runSharedBotTurn('), source.indexOf('function nativeConversationPrincipal('));
   assert.match(turn, /sharedBotRunSessions\.set\(id, \{ owner: String\(owner \|\| ''\)\.trim\(\)\.toLowerCase\(\)[^}]*workspace: `hub_\$\{String\(channel\.teamId \|\| ''\)\.toLowerCase\(\)\}`,[^}]*folders: \[teamFolder, teamWorkFolder\]\.filter\(Boolean\) \}\);/, 'a company run is that company\'s');
@@ -311,8 +311,8 @@ test('in a chat that is not her own, Mia uses the browser only for a turn the pe
   h.sessions.set('no-person', { companyId: 'company', conversationId: 'group-chat', ownsConversation: false,
     miaUserTurnOwner: null, browserActiveUntil: Date.now() + 60_000 });
   assert.deepEqual(h.invoke('yours'), { actor: { kind: 'mia', workspace: 'multiplayer_test' } });
-  assert.deepEqual(h.invoke('teammates'), { actor: null }, 'a teammate\'s message never drives this person\'s browser');
-  assert.deepEqual(h.invoke('no-person'), { actor: null }, 'a turn no person wrote gets nothing outside her own chat');
+  assert.deepEqual(h.invoke('teammates'), { actor: null, reason: 'not_your_turn' }, 'a teammate\'s message never drives this person\'s browser');
+  assert.deepEqual(h.invoke('no-person'), { actor: null, reason: 'not_your_turn' }, 'a turn no person wrote gets nothing outside her own chat');
 });
 
 test('Mia app tools work in any chat the person can read, for a turn they wrote', () => {

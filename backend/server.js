@@ -8659,17 +8659,20 @@ app.get('/api/browser/actor', requireAuth, (req, res) => {
   const shared = sessionId && sessionId.length <= 200 ? sharedBotRunSessions.get(sessionId) : null;
   if (shared) {
     // Only the person running it here: the bot uses their browser, as in Solo.
-    if (shared.owner !== String(req.userEmail || '').trim().toLowerCase()) return res.status(200).json({ actor: null });
+    if (shared.owner !== String(req.userEmail || '').trim().toLowerCase()) return res.status(200).json({ actor: null, reason: 'not_your_run' });
     return res.status(200).json({ actor: browserBotActor(shared) });
   }
   const target = sessionId && sessionId.length <= 200 ? nativeGatewaySessionConversations.get(sessionId) : null;
   if (!target && sessionId && sessionId.length <= 200) {
-    return res.status(200).json({ actor: browserActorForScheduledRun(sessionId, String(req.userEmail || '').trim().toLowerCase()) });
+    const actor = browserActorForScheduledRun(sessionId, String(req.userEmail || '').trim().toLowerCase());
+    return res.status(200).json(actor ? { actor } : { actor: null, reason: 'unknown_session' });
   }
-  if (!target || !target.browserActiveUntil || target.browserActiveUntil <= Date.now()) return res.status(200).json({ actor: null });
+  // A reason names which check failed (never who), for the desktop's log.
+  if (!target) return res.status(200).json({ actor: null, reason: 'unknown_session' });
+  if (!target.browserActiveUntil || target.browserActiveUntil <= Date.now()) return res.status(200).json({ actor: null, reason: 'run_ended' });
   // Outside her own chat, Mia uses this person's browser only for a turn they wrote.
   if (!target.botId && !target.ownsConversation
-    && target.miaUserTurnOwner !== String(req.userEmail || '').trim().toLowerCase()) return res.status(200).json({ actor: null });
+    && target.miaUserTurnOwner !== String(req.userEmail || '').trim().toLowerCase()) return res.status(200).json({ actor: null, reason: 'not_your_turn' });
   let conversation;
   try {
     conversation = nativeConversationService.getConversation({
@@ -8678,7 +8681,7 @@ app.get('/api/browser/actor', requireAuth, (req, res) => {
       principal: { principalId: String(req.userEmail || '').trim().toLowerCase(), principalType: 'user' },
     });
   } catch (_) {
-    return res.status(200).json({ actor: null });
+    return res.status(200).json({ actor: null, reason: 'conversation_unavailable' });
   }
   const workspace = browserWorkspaceForConversation(conversation, target.companyId, req.userEmail);
   return res.status(200).json({ actor: target.botId

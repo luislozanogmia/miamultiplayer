@@ -180,10 +180,11 @@ function harness(options = {}) {
   vm.runInNewContext(fs.readFileSync(require.resolve("./browser.cjs"), "utf8"), context);
   const { createBrowser, normalizeTarget, normalizeLocalFileTarget } = context.module.exports;
   const chromeHandoff = options.chromeHandoff || { status: () => null, available: () => false, start: async () => {}, finish: async () => {}, cancel: () => {}, dispose: () => {} };
-  const controller = createBrowser(window, () => "http://127.0.0.1:4870", () => {}, { downloadErrorGraceMs: 0, resolveActor: knownActor({}), ...options, chromeHandoff });
+  const logged = [];
+  const controller = createBrowser(window, () => "http://127.0.0.1:4870", line => logged.push(line), { downloadErrorGraceMs: 0, resolveActor: knownActor({}), ...options, chromeHandoff });
   const sender = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
   const command = (action, extra = {}, event = sender) => handlers.get("miaos-browser-command")(event, { action, ...extra });
-  return { command, window, views, sender, profile, appSessions, handlers, shown, opened, normalizeTarget, normalizeLocalFileTarget, controller, nativeTheme: electron.nativeTheme, dialogCalls, dialogResponse, botRunning, stopResult, menuTemplates };
+  return { command, window, views, sender, profile, appSessions, handlers, shown, opened, normalizeTarget, normalizeLocalFileTarget, controller, nativeTheme: electron.nativeTheme, dialogCalls, dialogResponse, botRunning, stopResult, menuTemplates, logged };
 }
 
 test("search, domain ports, loopback and prohibited schemes", () => {
@@ -3327,6 +3328,7 @@ test("only Mia's own chat session reaches mia-app", async () => {
   await assert.rejects(h.controller.protocol("app_call", { actor_session: "s-bot", tool: "bots_list" }), { code: "FORBIDDEN_FOR_ACTOR" });
   await assert.rejects(h.controller.protocol("app_call", { tool: "bots_list" }), { code: "BROWSER_ACTOR_UNAVAILABLE" });
   assert.equal(calls.length, 0);
+  assert.ok(h.logged.includes("browser actor refused: request carried no session"), "a request without a session says so in the log");
 
   assert.deepEqual(await h.controller.protocol("app_call", { actor_session: "s-mia", tool: "bots_list", arguments: { a: 1 } }), { ok: true });
   assert.equal(JSON.stringify(calls[0]), JSON.stringify({ pathname: "/api/mia-app/call", body: { tool: "bots_list", arguments: { a: 1 }, turn: "s-mia" } }));

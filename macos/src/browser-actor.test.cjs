@@ -6,11 +6,11 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 // Exercise the actual main-process resolver without starting Electron or a backend.
-function resolver() {
+function resolver(logged = []) {
   const source = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
   const start = source.indexOf("// Asks the backend which bot a Ghost request's Hermes session belongs to,");
   const end = source.indexOf("async function startGhostBridge()", start);
-  const context = { backendUrl: "http://127.0.0.1:4870", URL, AbortSignal, Date, Map, path };
+  const context = { backendUrl: "http://127.0.0.1:4870", URL, AbortSignal, Date, Map, path, desktopLog: line => logged.push(line) };
   vm.runInNewContext(source.slice(start, end), context);
   return context.resolveBrowserActor;
 }
@@ -62,4 +62,27 @@ test("a previously verified session is refused as soon as the backend expires it
     ++calls === 1 ? { actor: { kind: "bot", botId: "bot-a", workspace: "solo" } } : { actor: null } }));
   assert.equal((await lookup(window, "finished-run")).botId, "bot-a");
   await assert.rejects(lookup(window, "finished-run"), /verify|unavailable/i);
+});
+
+test("each refusal logs which check failed, never the session", async () => {
+  const timeout = Object.assign(new Error("timed out"), { name: "TimeoutError" });
+  for (const [fetch, reason] of [
+    [async () => ({ ok: false, status: 401 }), "backend answered 401"],
+    [async () => { throw timeout; }, "backend took over 3s"],
+    [async () => { throw new TypeError("net"); }, "request failed (TypeError)"],
+    [async () => ({ ok: true, json: async () => { throw new SyntaxError("bad"); } }), "backend answer was not JSON"],
+    [async () => ({ ok: true, json: async () => ({ actor: null, reason: "run_ended" }) }), "backend knows no live run for this session (run_ended)"],
+    [async () => ({ ok: true, json: async () => ({ actor: { kind: "bot", botId: "b" } }) }), "run has no valid workspace"],
+    [async () => ({ ok: true, json: async () => ({ actor: { kind: "other", workspace: "solo" } }) }), "unknown identity kind"],
+  ]) {
+    const logged = [];
+    await assert.rejects(resolver(logged)(windowWith(fetch), "live-session"), /verify/);
+    assert.deepEqual(logged, [`browser actor refused: ${reason}`]);
+  }
+  const logged = [];
+  await assert.rejects(resolver(logged)(null, "live-session"), /verify/);
+  assert.deepEqual(logged, ["browser actor refused: no app window"]);
+  const quiet = [];
+  await resolver(quiet)(windowWith(async () => ({ ok: true, json: async () => ({ actor: { kind: "mia", workspace: "solo" } }) })), "s");
+  assert.deepEqual(quiet, [], "a verified session logs nothing");
 });
