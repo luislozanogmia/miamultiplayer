@@ -278,6 +278,9 @@ try {
     $null = Invoke-Native "git apply hermes-mia-sign-in-wording.patch" {
         & git -c core.autocrlf=false apply (Join-Path $scriptDir "hermes-mia-sign-in-wording.patch")
     }
+    $null = Invoke-Native "git apply hermes-anthropic-user-keys.patch" {
+        & git -c core.autocrlf=false apply (Join-Path $scriptDir "hermes-anthropic-user-keys.patch")
+    }
 } finally {
     Pop-Location
 }
