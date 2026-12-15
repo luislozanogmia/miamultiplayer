@@ -9389,6 +9389,11 @@
     if(!checklist || !checklist.startedAt) return '';
     var when = automationRunTime(checklist.startedAt);
     var progress = checklist.runStatus === 'claimed' || checklist.runStatus === 'running' ? 'This run' : 'Last run';
+    // A failed run says so and why, instead of only how many steps got done.
+    if(checklist.runStatus === 'failed'){
+      return '<p class="automations-note automations-run-failed">' + esc('Last run' + (when ? ' started ' + when : '') + ' failed · ' + checklist.done + ' of ' + checklist.total + ' steps done') + '</p>' +
+        (checklist.failure ? '<p class="automations-note automations-run-failed">' + esc(checklist.failure) + '</p>' : '');
+    }
     return '<p class="automations-note">' + esc(progress + (when ? ' started ' + when : '') + ' · ' + checklist.done + ' of ' + checklist.total + ' steps done') + '</p>';
   }
   function automationsDetailHtml(row, automation, bot, editing){
@@ -9434,8 +9439,11 @@
     } else {
       body = '<p class="automations-note">No steps yet. Use the pencil to add the steps this automation should follow.</p>';
     }
+    // The polled checklist carries the newest delivery time; the bot record
+    // only covers automations without steps and can be older.
     var delivery = bot && bot.hermesCronDeliveries && bot.hermesCronDeliveries[automation.id];
-    var last = delivery && delivery.deliveredAt ? '<p class="automations-note">Last result posted ' + esc(new Date(delivery.deliveredAt).toLocaleString([], {dateStyle:'medium', timeStyle:'short'})) + '</p>' : '';
+    var deliveredAt = (checklist && checklist.lastResultAt) || (delivery && delivery.deliveredAt);
+    var last = deliveredAt ? '<p class="automations-note">Last result posted ' + esc(new Date(deliveredAt).toLocaleString([], {dateStyle:'medium', timeStyle:'short'})) + '</p>' : '';
     function icon(id, label, svg, extra){
       return '<button type="button" class="automations-run-now' + (extra && extra.cls ? ' ' + extra.cls : '') + '" id="' + id + '" title="' + esc(extra && extra.title || label) + '" aria-label="' + esc(label) + '"' +
         (extra && extra.pressed !== undefined ? ' aria-pressed="' + (extra.pressed ? 'true' : 'false') + '"' : '') + (extra && extra.disabled ? ' disabled' : '') + '><svg viewBox="0 0 20 20" aria-hidden="true">' + svg + '</svg></button>';
@@ -9530,8 +9538,7 @@
       };
       api('/api/bots/' + encodeURIComponent(found.bot.id) + '/automations/' + encodeURIComponent(found.automation.id) + '/run-now', {method:'POST', body:{}}).then(function(res){
         if(res.status !== 200 || !res.data || res.data.status !== 'started'){
-          var reason = res.data && res.data.reason === 'app_review_required' ? 'Review this automation\u2019s connected apps and save, then run it.'
-            : res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
+          var reason = res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
             : res.data && res.data.status === 'missing' ? 'Mia could not find its scheduled run. Save the automation again.'
               : res.data && (res.data.message || res.data.error) || 'Could not start this automation.';
           startFailed(reason);
@@ -13489,8 +13496,8 @@
       Promise.resolve(openTeamMiaChat()).then(function(){
         var roomId = chatWs.activeRoomId;
         if(!roomId || chatWs.activeKind !== 'agent') return showBenchToast('Open your chat with Mia to review scheduled automations.');
-        sendNativeConversationEvent('Review connected-app access for my ' + count + ' paused scheduled '
-          + (count === 1 ? 'automation' : 'automations') + ' in this workspace and suggest which apps each needs. '
+        sendNativeConversationEvent('Review connected-app access for my ' + count + ' scheduled '
+          + (count === 1 ? 'automation' : 'automations') + ' that run without apps in this workspace and suggest which apps each needs. '
           + 'I will choose and approve them.', null, null, roomId, {automationAppReview: true});
       });
       return;
@@ -13502,8 +13509,8 @@
     Promise.resolve(selectAgentRoom(mia)).then(function(){
       var roomId = chatWs.activeRoomId;
       if(!roomId || chatWs.activeKind !== 'agent') return showBenchToast('Open your chat with Mia to review scheduled automations.');
-      sendNativeConversationEvent('Review connected-app access for my ' + count + ' paused scheduled '
-        + (count === 1 ? 'automation' : 'automations') + ' and suggest which apps each needs. '
+      sendNativeConversationEvent('Review connected-app access for my ' + count + ' scheduled '
+        + (count === 1 ? 'automation' : 'automations') + ' that run without apps and suggest which apps each needs. '
         + 'I will choose and approve them.', null, null, roomId, {automationAppReview: true});
     });
   }
