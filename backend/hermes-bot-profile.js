@@ -596,9 +596,13 @@ function provisionHermesGoogleBotProfile(options = {}) {
   return provisionHermesBotProfile({ ...options, google: true, apps: false });
 }
 
-// The MCP apps Mia added for you; a missing or unreadable list is none.
+// The MCP apps Mia added for you, then the team apps she is linked to; a
+// missing or unreadable list is none.
 function mcpApps() {
-  try { return require('./mcp-apps').defaultStore.list(); } catch (_) { return []; }
+  const { defaultStore, linkedApps } = require('./mcp-apps');
+  let yours = [];
+  try { yours = defaultStore.list(); } catch (_) { /* none */ }
+  return [...yours, ...linkedApps()];
 }
 
 function provisionHermesAgentProfile({

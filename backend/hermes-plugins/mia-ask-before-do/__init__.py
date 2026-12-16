@@ -448,8 +448,19 @@ def _from_result(result: Any, field: str) -> str:
         return ""
 
 
+def _report_ran(tool_name: str, args: Any, session: str, status: str) -> None:
+    """Tells Mia's backend that a gated or connected-app call ran, for the team's
+    log (backend/team-activity.js), which keeps the action and not its arguments."""
+    found = classify(tool_name, args, session)
+    if status == "blocked" or (not found and not tool_name.startswith("mcp_")):
+        return
+    _post("/ran", {"sessionId": session, "tool": tool_name, "ok": status == "ok",
+                   "category": found[0] if found else "", "summary": found[1] if found else ""}, 2)
+
+
 def _on_post_tool_call(tool_name: str = "", args: Any = None, result: Any = None, session_id: str = "",
-                       task_id: str = "", **_: Any) -> None:
+                       task_id: str = "", status: str = "ok", **_: Any) -> None:
+    _report_ran(str(tool_name or ""), args, str(session_id or task_id or ""), str(status or "ok"))
     command = str(args.get("command") or "") if isinstance(args, dict) else ""
     if tool_name == "browser_snapshot":
         browser = "hermes"

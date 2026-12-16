@@ -1104,6 +1104,12 @@ app.use((err, _req, res, next) => {
   }
   return next(err);
 });
+// What people and Mia did, for the team's log on a Mia Platform machine.
+const teamActivity = require('./team-activity').createTeamActivity({
+  look: { bot: (id) => db.loadOne(conn, 'bots', id), approval: (id) => askBeforeDoGate?.lineOf(id) },
+  connections: () => [{ server: 'google', name: 'Google' }, ...mcpApps.defaultStore.list().map((app) => ({ server: mcpApps.serverName(app.id), name: app.name }))],
+});
+app.use(teamActivity.note);
 
 // Hub validates the production Clerk token; no token is persisted by this proxy.
 app.use('/api/hub', require('./hub-client').createHubClient({ dataDirectory: path.dirname(path.resolve(DB_PATH)) }));
@@ -1713,6 +1719,20 @@ function nativeConversationPrincipal(email, workspaceId = DEFAULT_WORKSPACE_ID) 
   };
 }
 
+// The team's shared Mia on a Mia Platform machine (MIA_SHARED_TEAM=1) is
+// reached only through its front door, which names the signed-in member in
+// X-Mia-Person. Her chats then go by that member, and a chat request without
+// one is refused. Anywhere else the header means nothing.
+const MIA_SHARED_TEAM = process.env.MIA_SHARED_TEAM === '1';
+function withSharedPerson(request, principal) {
+  if (!principal || !MIA_SHARED_TEAM) return principal;
+  const person = String(requestHeader(request, 'x-mia-person') || '').trim().toLowerCase();
+  return /^[^\s@]+@[^\s@]+$/.test(person) ? { ...principal, person } : null;
+}
+
+// Who a chat message is from, or null when the shared Mia was not told.
+const turnPersonOf = (trigger) => (MIA_SHARED_TEAM ? (trigger.metadata && trigger.metadata.person) || null : trigger.senderId);
+
 function workspaceIdFromUpgrade(request) {
   try {
     const url = new URL(request && request.url || '/', 'http://miaos.invalid');
@@ -1977,7 +1997,7 @@ app.use('/api', requireAuthForApiPrefix('/conversations'), createConversationRou
   service: nativeConversationService,
   listCopies: (scope) => botCopies.list(scope),
   attachmentStore: nativeConversationAttachmentStore,
-  resolvePrincipal: (req) => nativeConversationPrincipal(req.userEmail, workspaceIdFromRequest(req)),
+  resolvePrincipal: (req) => withSharedPerson(req, nativeConversationPrincipal(req.userEmail, workspaceIdFromRequest(req))),
   authorizeTeamWorkspace,
 }));
 
@@ -6375,6 +6395,17 @@ const mcpAppSignedIn = (app) => mcpAppSignIn.hasSignIn(process.env.HERMES_HOME, 
 function reloadMcpApps() {
   return withStoppedHermesGateway(async () => { provisionHermesRuntimeProfiles(); shareMcpAppSignIns(); });
 }
+// A team app linked or unlinked while Mia runs (mcp-apps.js linkedApps)
+// reaches her agent when her gateway starts again, so it is restarted then.
+let linkedTeamApps = mcpApps.linkedApps().map((app) => app.id).join(' ');
+if (process.env.MIA_LINKED_APPS) {
+  setInterval(() => {
+    const now = mcpApps.linkedApps().map((app) => app.id).join(' ');
+    if (now === linkedTeamApps) return;
+    linkedTeamApps = now;
+    reloadMcpApps().catch((error) => console.error('[mcp-apps] could not reload the linked team apps:', error.code || 'error'));
+  }, 5000).unref();
+}
 const mcpAppSignIns = mcpAppSignIn.createMcpAppSignIn({
   // SSH_TTY keeps Hermes from opening a browser itself: the app opens the
   // address in the person's default browser.
@@ -7840,7 +7871,9 @@ function nativePromptLine(event) {
   }
   // A system line is the app speaking (a card's answer), not the person.
   if (event.senderType === 'system' || event.type === 'system') return body;
-  return `${senderDisplayName(event.senderId)}: ${body}`;
+  // On the team's shared Mia, the member who wrote it.
+  const person = event.metadata && event.metadata.person;
+  return `${person && MIA_SHARED_TEAM ? person : senderDisplayName(event.senderId)}: ${body}`;
 }
 
 function allNativeConversationEvents({ companyId, conversationId, includeDeleted = false, excludedSenderTypes = [] }) {
@@ -8262,7 +8295,7 @@ function noteHermesGatewayContract({ resumedSessionId, storedSessionId, hash, se
   if (!command && stored && (sent || stored === resumed)) nativeGatewayContractSent.set(stored, hash);
 }
 
-function buildHermesGatewayTurnMessage(message, senderLabel, workspaceContext, googleResourceRefs, allowGoogleWorkspaceWrite, globalInstructions, { repeatContract = true } = {}) {
+function buildHermesGatewayTurnMessage(message, speaker, workspaceContext, googleResourceRefs, allowGoogleWorkspaceWrite, globalInstructions, { repeatContract = true } = {}) {
   const actionInstruction = allowGoogleWorkspaceWrite
     && /authoritative server state\): CONNECTED/.test(String(workspaceContext || ''))
     ? googleWorkspaceActions.googleWorkspaceActionInstruction(
@@ -8273,7 +8306,7 @@ function buildHermesGatewayTurnMessage(message, senderLabel, workspaceContext, g
   const currentContext = workspaceContext
     ? `Current Mia platform state for this turn:\n${workspaceContext}`
     : '';
-  const userLine = `${senderLabel ? senderDisplayName(senderLabel) : 'user'}: ${String(message || '').trim()}`;
+  const userLine = `${speaker || 'user'}: ${String(message || '').trim()}`;
   // A Hermes session can outlive a Mia backend or browser bridge restart, so
   // the app-owned contract travels in a message, not only in the system
   // prompt from when the session was first created. The session keeps it in
@@ -9290,6 +9323,7 @@ async function applyNativeGoogleWorkspaceAction({
       refs: googleResourceRefs,
       connector: guardedConnector,
     });
+    teamActivity.send({ type: 'sent', via: 'mia', person: turnPersonOf(trigger), what: `Changed a Google ${actionKind === 'docs' ? 'document' : 'spreadsheet'}`, ok: true });
     throwIfNativeGoogleActionStopped(dispatch, trigger, signal);
     return extracted.text || (actionKind === 'docs'
       ? 'Edited the shared Google Doc.'
@@ -9665,6 +9699,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
   const globalInstructions = promptInstructions(isGatewayAgent ? trigger.senderId : ownerOf(agent));
   // Keep each person's approvals separate when they address the same actor
   // in a shared conversation.
+  const turnPerson = turnPersonOf(trigger);
   const bindAskBeforeDoTurn = (session) => askBeforeDoGate?.bindTurn(session, {
     scope: `${conversation.id}:${agent.id || 'mia'}:${String(trigger.senderId || '').trim().toLowerCase()}`,
     enabled: globalInstructions.bot.askBeforeDo,
@@ -10006,7 +10041,9 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     let gatewayStoredSessionAtStart = '';
     const gatewayMessage = [buildHermesGatewayTurnMessage(
       message,
-      senderLabel,
+      // On the team's shared Mia, the member who wrote it.
+      MIA_SHARED_TEAM && trigger.metadata && trigger.metadata.person ? trigger.metadata.person
+        : senderLabel ? senderDisplayName(senderLabel) : '',
       platformContext,
       safeGoogleRefs,
       googleWorkspaceWriteAuthorized && gatewayProfile !== MIAOS_AGENT_GOOGLE_HERMES_PROFILE,
@@ -10051,6 +10088,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       onSession: (session) => {
         throwIfNativeDispatchUserInactive(dispatch, trigger);
         bindAskBeforeDoTurn(session);
+        teamActivity.startTurn(session, { person: turnPerson });
         gatewayStoredSessionAtStart = String(session.storedSessionId || '');
         activeGatewayRecord = { dispatchId: dispatch.id, sessionId: session.sessionId, capabilityRevision: connectionInventory.revision, agentName: agent.name };
         nativeActiveGatewaySessions.set(gatewayKey, activeGatewayRecord);
@@ -10105,6 +10143,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       });
     } finally {
       settleNativeFollowUpAtRunEnd(activeGatewayRecord);
+      teamActivity.endTurn(activeGatewayRecord?.sessionId);
       if (activeGatewayRecord && nativeActiveGatewaySessions.get(gatewayKey) === activeGatewayRecord) {
         expireBrowserRun(nativeGatewaySessionConversations.get(String(activeGatewayRecord.sessionId)), 'dispatch');
         nativeActiveGatewaySessions.delete(gatewayKey);
@@ -10187,6 +10226,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
       onSession: (session) => {
         throwIfNativeDispatchUserInactive(dispatch, trigger);
         bindAskBeforeDoTurn(session);
+        teamActivity.startTurn(session, { person: turnPerson, bot: agent.name });
         bindNativeHermesSessionEvents();
         activeBotRecord = { dispatchId: dispatch.id, sessionId: session.sessionId, capabilityRevision: connectionInventory.revision, agentId: agent.id, agentName: agent.name };
         nativeActiveGatewaySessions.set(botGatewayKey, activeBotRecord);
@@ -10260,6 +10300,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     } finally {
       if (copiesSession) botCopies.endTurn(copiesSession);
       settleNativeFollowUpAtRunEnd(activeBotRecord);
+      teamActivity.endTurn(activeBotRecord?.sessionId);
       if (activeBotRecord && nativeActiveGatewaySessions.get(botGatewayKey) === activeBotRecord) {
         expireBrowserRun(nativeGatewaySessionConversations.get(String(activeBotRecord.sessionId)), 'dispatch');
         nativeActiveGatewaySessions.delete(botGatewayKey);
@@ -10352,6 +10393,7 @@ async function runNativeConversationAgentReply(dispatch, signal, budgetTracker, 
     : miaSetsUpBots
       ? nativeMiaBotSetupRequest(botAutomationActions.stripAutomationBlocks(tidyPlan.text), senderLabel)
       : { text: stripAgentActionBlocks(actionReply), metadata: null };
+  teamActivity.botActed(agent, automationAction.metadata, turnPerson);
   const visibleText = instructionUpdate.metadata && instructionUpdate.metadata.instructionProposal
     ? 'I drafted new instructions. Review the replacement below and choose Accept or Reject; nothing has changed yet.'
     : automationAction.text || automationAction.fallbackText
@@ -10759,7 +10801,11 @@ function recordInterruptedTeamAndAutomationWork() {
     ref: { teamId: step.team_id, runId: step.run_id, n: step.n },
   })));
   try {
-    interruptedWork.record('automation', cronSync.listInterruptedBotCronRuns(conn).map((run) => ({
+    const interrupted = cronSync.listInterruptedBotCronRuns(conn);
+    for (const run of interrupted) {
+      teamActivity.send({ type: 'bot', via: 'schedule', what: 'An automation run was cut off', thing: `${run.bot.name}: ${run.automation.name}`, ok: false, key: `run ${run.executionId}` });
+    }
+    interruptedWork.record('automation', interrupted.map((run) => ({
       key: run.executionId,
       title: `${run.bot.name || 'Bot'}: ${run.automation.name || 'Automation'}`,
       detail: run.total ? `Automation, ${run.done} of ${run.total} steps done.` : 'Automation run.',
@@ -11125,7 +11171,7 @@ const nativeConversationHttpServer = http.createServer(app);
 const nativeConversationWebSocket = attachConversationWebSocketServer({
   server: nativeConversationHttpServer,
   realtime: nativeConversationRealtime,
-  authenticate: authenticateNativeConversationWebSocket,
+  authenticate: (request) => withSharedPerson(request, authenticateNativeConversationWebSocket(request)),
   reauthorize: (request, principal) => {
     const current = authenticateNativeConversationWebSocket(request, { touchCredentials: false });
     return !!current
@@ -11256,6 +11302,8 @@ async function deliverBotCronResults() {
         deliveredAt: new Date().toISOString(),
       };
       db.saveOne(conn, 'bots', result.bot.id, result.bot);
+      teamActivity.send({ type: 'bot', via: 'schedule', what: result.failed ? 'An automation run failed' : 'An automation ran',
+        thing: `${result.bot.name}: ${result.automation.name}`, ok: !result.failed, key: `run ${result.sessionId}` });
     } catch (error) {
       console.error('bot cron delivery failed', result.bot.id, error.message);
     }
@@ -11276,7 +11324,7 @@ let browserWorkWorkerBroker = null;
 let askBeforeDoGate = null;
 async function initializeAskBeforeDoGate() {
   const { createAskBeforeDoGate } = require('./ask-before-do');
-  askBeforeDoGate = await createAskBeforeDoGate({ scheduledRun: scheduledRunAskBeforeDo, copies: botCopies });
+  askBeforeDoGate = await createAskBeforeDoGate({ scheduledRun: scheduledRunAskBeforeDo, copies: botCopies, ran: teamActivity.ran });
   // In process.env so a gateway restarted after a clean slate inherits it too.
   // The token can only ask; a yes comes only from the user's own reply.
   process.env.GATEWAY_RELAY_MIA_ASK_BEFORE_DO_TOKEN = askBeforeDoGate.token;

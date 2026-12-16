@@ -55,6 +55,12 @@ function canonicalBotConversationCandidates(conversations) {
   );
 }
 
+// On the team's shared Mia a new chat is its member's own, private until they
+// share it (shareConversation).
+function ownedBy(principal, metadata) {
+  return principal && principal.person ? { ...metadata, person: principal.person, visibility: 'private' } : metadata;
+}
+
 function callerPrincipal(principal, companyId, conversationId, operation) {
   const result = {
     companyId: required(companyId, 'companyId'),
@@ -62,6 +68,8 @@ function callerPrincipal(principal, companyId, conversationId, operation) {
     principalId: required(principal && principal.principalId, 'principalId'),
     principalType: required(principal && principal.principalType, 'principalType'),
     operation: required(operation, 'operation'),
+    // The member a call on the team's shared Mia is for (authorization.js).
+    ...(principal.person === undefined ? {} : { person: principal.person }),
   };
   if (principal.companyId !== undefined && principal.companyId !== result.companyId) throw new Error('principal company does not match request company');
   return result;
@@ -194,12 +202,33 @@ function createConversationService({ repository, authorization, realtime = null,
   function createConversation({ companyId, principal, type, name = null, metadata = {}, id, createdAt }) {
     const normalizedCompanyId = required(companyId, 'companyId');
     if (principal && principal.companyId !== undefined && principal.companyId !== normalizedCompanyId) throw new Error('principal company does not match request company');
-    const normalizedMetadata = conversationMetadata(type, metadata);
+    const normalizedMetadata = ownedBy(principal, conversationMetadata(type, metadata));
     const owner = {
       principalId: required(principal && principal.principalId, 'principalId'),
       principalType: required(principal && principal.principalType, 'principalType'),
       joinedAt: createdAt,
     };
+    // On the team's shared Mia every member has Mia chats of their own: "the"
+    // Mia chat is the member's newest one, started when they have none.
+    if (type === 'agent' && principal.person) {
+      const kept = repository.listConversations({ companyId: normalizedCompanyId, includeDeleted: false, limit: 1000 })
+        .filter((earlier) => earlier.type === 'agent' && !isAiModeConversation(earlier)
+          && (earlier.metadata || {}).person === principal.person
+          && ((earlier.metadata || {}).teamWorkspace || '') === (normalizedMetadata.teamWorkspace || ''))
+        .sort((one, other) => String(other.createdAt).localeCompare(String(one.createdAt)))[0];
+      const conversation = kept || repository.createConversation({
+        companyId: normalizedCompanyId,
+        type,
+        name: 'Mia',
+        createdBy: owner.principalId,
+        createdAt,
+        metadata: { ...normalizedMetadata, agentId: 'gateway', conversationMode: 'fresh' },
+        owner,
+      });
+      ensureGatewayMember(conversation);
+      ensureConversationMembers(conversation);
+      return conversation;
+    }
     // Mia is the only trusted agent exposed by the current product. Every
     // agent-conversation request therefore resolves to the authenticated
     // owner's canonical gateway row; alternate metadata or names cannot mint
@@ -229,11 +258,13 @@ function createConversationService({ repository, authorization, realtime = null,
         botId: metadata.botId,
         name,
         createdAt,
-        metadata,
+        metadata: ownedBy(principal, metadata),
         owner,
       });
       ensureBotMember(result.conversation);
       ensureConversationMembers(result.conversation);
+      // The bot's chat may be another member's already.
+      if (principal.person) authorization.authorize(callerPrincipal(principal, normalizedCompanyId, result.conversation.id, 'read'));
       return result.conversation;
     }
     const conversation = repository.createConversation({
@@ -289,7 +320,7 @@ function createConversationService({ repository, authorization, realtime = null,
       name: source.name,
       createdBy: owner.principalId,
       createdAt,
-      metadata,
+      metadata: ownedBy(principal, metadata),
       owner,
     });
     ensureBotMember(conversation);
@@ -331,6 +362,7 @@ function createConversationService({ repository, authorization, realtime = null,
     const place = teamWorkspace || '';
     const kept = fresh ? null : repository.listConversations({ companyId: normalizedCompanyId, includeDeleted: false, limit: 1000 })
       .filter((earlier) => isAiModeConversation(earlier) && earlier.createdBy === owner.principalId
+        && (!principal.person || (earlier.metadata || {}).person === principal.person)
         && ((earlier.metadata || {}).teamWorkspace || '') === place)
       .sort((one, other) => String(other.createdAt).localeCompare(String(one.createdAt)))[0];
     // One kept from before this had a name of its own takes the name now.
@@ -344,7 +376,7 @@ function createConversationService({ repository, authorization, realtime = null,
       name: 'Flow mode',
       createdBy: owner.principalId,
       createdAt,
-      metadata: { agentId: 'gateway', departments: [], conversationMode: 'fresh', source: AI_MODE_SOURCE, ...(teamWorkspace ? { teamWorkspace } : {}) },
+      metadata: ownedBy(principal, { agentId: 'gateway', departments: [], conversationMode: 'fresh', source: AI_MODE_SOURCE, ...(teamWorkspace ? { teamWorkspace } : {}) }),
       owner,
     });
     ensureGatewayMember(conversation);
@@ -437,6 +469,8 @@ function createConversationService({ repository, authorization, realtime = null,
     ensureConversationMembers(conversation);
     const result = repository.createEvent({
       ...input,
+      // On the team's shared Mia, the member who wrote it.
+      ...(principal.person ? { metadata: { ...input.metadata, person: principal.person } } : {}),
       companyId,
       conversationId,
       senderId: principal.principalId,
@@ -706,6 +740,24 @@ function createConversationService({ repository, authorization, realtime = null,
     return repository.upsertUserState({ companyId, conversationId, userId: principal.principalId, ...nextState });
   }
 
+  // On the team's shared Mia the member who owns a chat shares it with the
+  // team, or stops sharing it.
+  function shareConversation({ companyId, conversationId, principal, shared }) {
+    authorization.authorize(callerPrincipal(principal, companyId, conversationId, 'read'));
+    const conversation = repository.getConversation({ companyId, id: conversationId });
+    if (!principal.person || conversation.metadata.person !== principal.person) {
+      const error = new Error('only the member who owns this chat can share it');
+      error.code = 'FORBIDDEN';
+      throw error;
+    }
+    return repository.updateConversation({
+      companyId,
+      id: conversationId,
+      metadata: { ...conversation.metadata, visibility: shared ? 'public' : 'private' },
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
   function getState({ companyId, conversationId, principal }) {
     authorization.authorize(callerPrincipal(principal, companyId, conversationId, 'state'));
     return repository.getUserState({ companyId, conversationId, userId: principal.principalId });
@@ -733,6 +785,7 @@ function createConversationService({ repository, authorization, realtime = null,
     deleteEvent,
     getThread,
     updateState,
+    shareConversation,
     getState,
   };
 }
