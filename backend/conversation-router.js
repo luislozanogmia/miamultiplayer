@@ -240,6 +240,15 @@ function createConversationRouter({ service, attachmentStore = null, resolvePrin
     res.status(201).json({ conversation });
   }));
 
+  // On the team's shared Mia the owner shares a chat with the team, or not.
+  router.post('/conversations/:conversationId/share', handle((req, res) => {
+    const { companyId, principal } = context(req);
+    const shared = optionalBoolean(requestBody(req).shared, 'shared');
+    if (shared === undefined) fail('INVALID_INPUT', 'shared must be a boolean');
+    const conversation = service.shareConversation({ companyId, conversationId: req.params.conversationId, principal, shared });
+    res.status(200).json({ conversation });
+  }));
+
   router.get('/conversations/:conversationId/members', handle((req, res) => {
     const { companyId, principal } = context(req);
     const members = service.listMembers({ companyId, conversationId: req.params.conversationId, principal });

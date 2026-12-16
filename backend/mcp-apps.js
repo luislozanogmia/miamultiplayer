@@ -8,7 +8,8 @@
 // environment, and the config only names it (${MIA_MCP_<NAME>_KEY}).
 // They reach Mia's own agent, and a bot's turn only when the person who
 // added them (the installation owner) is the one asking (hermes-bot-profile.js
-// bot "apps" profiles; cron-sync.js for scheduled runs).
+// bot "apps" profiles; cron-sync.js for scheduled runs). Team apps linked on a
+// Mia Platform machine (linkedApps) reach the same, but not scheduled runs.
 
 const fs = require('fs');
 const path = require('path');
@@ -176,11 +177,26 @@ function createMcpAppsStore(file = defaultMcpAppsFile) {
   return { list, add, remove, setOAuthClient, get: (id) => list().find((app) => app.id === id) || null };
 }
 
+// The team apps this Mia may use on a Mia Platform team machine: one socket
+// per app in MIA_LINKED_APPS, which the machine keeps to the apps her person
+// may open. The machine adds the app's key and who she works for, so there is
+// no secret here. Each is reached through the image's stdio bridge.
+function linkedApps(dir = process.env.MIA_LINKED_APPS) {
+  let names = [];
+  try { names = dir ? fs.readdirSync(dir) : []; } catch (_) { /* none linked */ }
+  return names.filter((name) => /^[a-z][a-z0-9-]{0,49}\.sock$/.test(name)).sort()
+    .map((name) => ({ id: name.slice(0, -5), socket: path.join(dir, name) }));
+}
+
 // The Hermes mcp_servers entries for these apps, as YAML lines indented under
 // mcp_servers:. A key is named, never written: Hermes reads it from its env.
 function hermesMcpServerLines(apps) {
   const lines = [];
   for (const app of apps || []) {
+    if (app.socket) {
+      lines.push(`  t_${serverName(app.id).slice(2)}:`, '    command: "mia-linked-app"', '    args:', `      - ${JSON.stringify(app.socket)}`);
+      continue;
+    }
     lines.push(`  ${serverName(app.id)}:`);
     if (app.url) {
       lines.push(`    url: ${JSON.stringify(app.url)}`);
@@ -391,7 +407,7 @@ const defaultStore = createMcpAppsStore();
 
 module.exports = {
   McpAppError, cleanMcpApp, createMcpAppsStore, defaultMcpAppsFile, defaultStore,
-  hermesMcpServerLines, hermesMcpServerObjects, SERVER_PREFIX, keyEnvName, publicMcpApp, serverName, setProfileKey, hasProfileKey, readProfileKey,
+  hermesMcpServerLines, hermesMcpServerObjects, linkedApps, SERVER_PREFIX, keyEnvName, publicMcpApp, serverName, setProfileKey, hasProfileKey, readProfileKey,
   builtInMcpApps, builtInMcpApp, MAX_LOGO_BYTES,
   requiresOAuthClient, oauthClientEnvNames, hasProfileOAuthClient, copyMissingProfileSecrets, removeSharedHomeSecrets, setProfileOAuthClient, validateOAuthClientCredentials,
 };

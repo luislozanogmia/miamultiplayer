@@ -1379,6 +1379,7 @@ function listUndeliveredBotCronResults(conn) {
                 + (row?.content?.trim().startsWith('This turn did not complete.')
                   ? ' Some actions may already have run; verify their effects before retrying.' : ''),
               artifacts: [],
+              failed: true,
             });
           }
           continue;
