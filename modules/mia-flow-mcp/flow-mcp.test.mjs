@@ -96,4 +96,3 @@ test('its settings have their own names, so a machine that sets MIA_TEAM for som
   assert.deepEqual(settings({ MIA_TEAM: 'mialabs', MIA_URL: 'http://other' }), { url: 'http://127.0.0.1:4870', keyFile: '', workspace: 'solo', team: '' });
   assert.equal(settings({ MIA_FLOW_URL: 'http://mia.test/' }).url, 'http://mia.test');
 });
-
