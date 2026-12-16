@@ -10,6 +10,7 @@ automatically through the in-app updater.
 ## [Unreleased]
 
 ### Added
+- Mia and every bot can check the structure of a request (what depends on what, what conflicts, which limits apply) with a pre-reasoning engine that runs on your computer, before they answer. A reply that used it shows a small "Reasoning boosted" label; the check itself is never shown. The check stays off until the installers ship the engine.
 - Mia can run a saved automation once to test it, after you accept her card.
 - An automation step can be a script. A step written `run: <file>` names a script in the bot's folder (`.sh`, `.py`, `.js` or `.mjs`). During a run Mia runs that file herself and marks the step done or failed from its exit code, so the step happens the same way every time. Mia runs only the script as it was when the automation was saved; a script changed since then waits for the person.
 
