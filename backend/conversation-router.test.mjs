@@ -477,7 +477,7 @@ test('a run cut off when Mia closed leaves one plain line in the chat', async ()
     const conversationId = result.payload.conversation.id;
     result = await app.request(`/conversations/${conversationId}/events`, {
       method: 'POST',
-      body: { content: { text: 'find prospects' }, clientIdempotencyKey: 'closed-turn-1' },
+      body: { content: { text: 'find prospects' }, clientIdempotencyKey: 'fixture' },
     });
     const dispatchId = result.payload.dispatch.dispatches[0].id;
     app.repository.claimDispatch({ companyId: 'acme', id: dispatchId, claimToken: 'running' });

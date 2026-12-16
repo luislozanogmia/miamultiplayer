@@ -1024,7 +1024,11 @@
           currentUserLocalProfile = res.data.localProfile === true;
           mergeUserProfile(res.data.email, res.data);
           isAdmin = !!res.data.isAdmin;
-          showApp(res.data.email, res.data.accountEmail);
+          // In a browser the Hub takes the page's own Clerk session, and this
+          // path never showed the sign-in that loads it. A failed load still
+          // opens Mia, without companies.
+          var clerkReady = AUTH_CONFIG && !desktopClerkAuth() ? ensureClerkLoaded().catch(function(){}) : Promise.resolve();
+          return clerkReady.then(function(){ showApp(res.data.email, res.data.accountEmail); });
         }
         else if(AUTH_CONFIG && desktopClerkAuth()) showClerkSignIn();
         else hideApp();
@@ -2009,13 +2013,44 @@
       renderHarnessAuth(null);
       return Promise.resolve();
     }
-    return api('/api/settings/harness/auth/cancel', {method:'POST', body:{provider:activeProvider}}).then(function(){
+    var generation = harnessAuthGeneration;
+    return api('/api/settings/harness/auth/cancel', {method:'POST', body:{provider:activeProvider}}).then(function(res){
+      if(!harnessAuthFlowIsCurrent(generation, activeProvider)) return false;
+      if(res.status !== 200) throw new Error('Could not cancel sign-in. Try again.');
       renderHarnessAuth(null);
       renderHarnessConnectionActions();
       renderHarnessOnboarding();
+      return true;
     }).catch(function(){
+      if(!harnessAuthFlowIsCurrent(generation, activeProvider)) return false;
       var error = el('#harnessOnboardingError');
       if(error) error.textContent = 'Could not cancel sign-in. Try again.';
+      return false;
+    });
+  }
+
+  function restartClaudeHarnessAuth(){
+    var provider = harnessOnboardingState.provider;
+    var restart = el('#harnessAuthRestart');
+    if(provider !== 'claude-subscription-directsdk-experimental' || !restart || restart.disabled || restart.hidden) return;
+    restart.disabled = true;
+    // Invalidate all pending polls/completions before clearing their visible state.
+    var cancellation = cancelHarnessAuthFlow(provider);
+    var generation = harnessAuthGeneration;
+    renderHarnessAuth(null);
+    var error = el('#harnessOnboardingError');
+    if(error) error.textContent = '';
+    return cancellation.then(function(cancelled){
+      if(!harnessAuthFlowIsCurrent(generation, provider)) return;
+      restart.disabled = false;
+      if(!cancelled){
+        renderHarnessAuth({provider:provider, state:'error', error:'Could not cancel sign-in. Try again.'});
+        return;
+      }
+      // Reuse the normal connect path and its provider-auth redirect;
+      // an old connected status must not skip this explicitly requested login.
+      harnessAuthAwaitingSave = true;
+      connectHarnessAuth();
     });
   }
 
@@ -2047,6 +2082,7 @@
     var completionInput = el('#harnessAuthCompletionCode');
     var completionSubmit = el('#harnessAuthCompletionSubmit');
     var cancel = el('#harnessAuthCancel');
+    var restart = el('#harnessAuthRestart');
     if(!panel) return;
     var auth = value && typeof value === 'object' ? value : {};
     if(auth.state === 'connected' && auth.provider){
@@ -2059,7 +2095,13 @@
       ['claude-subscription-directsdk-experimental', 'openai-codex', 'xai-oauth'].indexOf(harnessOnboardingState.provider) !== -1 &&
       (!auth.provider || auth.provider === harnessOnboardingState.provider);
     panel.hidden = !active;
+    if(restart){
+      restart.hidden = !active || auth.provider !== 'claude-subscription-directsdk-experimental' || ['waiting', 'error'].indexOf(auth.state) === -1;
+      if(active) restart.disabled = false;
+    }
     if(!active){
+      harnessAuthLinks = {url:'', code:''};
+      if(link){ link.hidden = true; link.removeAttribute('href'); }
       if(completion) completion.hidden = true;
       if(completionInput){ completionInput.value = ''; completionInput.disabled = false; }
       if(cancel) cancel.hidden = true;
@@ -2083,7 +2125,7 @@
     }
     // A sign-in page must not cover the code: when Mia is the default browser,
     // the plain link would open right over this panel.
-    harnessAuthLinks = {url: auth.verificationUrl || '', code: auth.userCode || ''};
+    harnessAuthLinks = {url: auth.verificationUrl || '', code: auth.userCode || '', attemptId: auth.attemptId || null};
     var copyLink = el('#harnessAuthCopyLink'), openInMia = el('#harnessAuthOpenInMia');
     if(copyLink) copyLink.hidden = !auth.verificationUrl;
     if(openInMia) openInMia.hidden = !(auth.verificationUrl && harnessAuthMiaIsDefault && window.miaNativeBrowser);
@@ -2614,6 +2656,9 @@
     });
   }
   el('#harnessOnboardingContinue').addEventListener('click', function(){
+    connectHarnessAuth();
+  });
+  function connectHarnessAuth(){
     var button = el('#harnessOnboardingContinue');
     var error = el('#harnessOnboardingError');
     var authProvider = harnessOnboardingState.provider;
@@ -2724,7 +2769,7 @@
       renderHarnessConnectionActions();
       renderHarnessOnboarding();
     });
-  });
+  }
   el('#harnessAuthCompletion').addEventListener('submit', function(event){
     event.preventDefault();
     var input = el('#harnessAuthCompletionCode');
@@ -2736,11 +2781,11 @@
     var completionGeneration = harnessAuthGeneration;
     var completionProvider = harnessOnboardingState.provider;
     api('/api/settings/harness/auth/complete', {method:'POST', body:{
-      provider:'claude-subscription-directsdk-experimental', code:code
+      provider:'claude-subscription-directsdk-experimental', code:code, attemptId:harnessAuthLinks.attemptId
     }}).then(function(res){
       if(!harnessAuthFlowIsCurrent(completionGeneration, completionProvider)) return;
-      if(input) input.value = '';
       if(res.status !== 202) throw new Error((res.data && res.data.error) || 'Could not submit Claude sign-in');
+      if(input) input.value = '';
       renderHarnessAuth(res.data && res.data.auth);
       pollHarnessAuth();
     }).catch(function(err){
@@ -2761,6 +2806,9 @@
   });
   el('#harnessAuthCancel').addEventListener('click', function(){
     void cancelHarnessAuthFlow(harnessOnboardingState.provider);
+  });
+  el('#harnessAuthRestart').addEventListener('click', function(){
+    void restartClaudeHarnessAuth();
   });
   el('#harnessOnboardingClose').addEventListener('click', function(){
     closeHarnessOnboarding();
@@ -9342,6 +9390,11 @@
     if(!checklist || !checklist.startedAt) return '';
     var when = automationRunTime(checklist.startedAt);
     var progress = checklist.runStatus === 'claimed' || checklist.runStatus === 'running' ? 'This run' : 'Last run';
+    // A failed run says so and why, instead of only how many steps got done.
+    if(checklist.runStatus === 'failed'){
+      return '<p class="automations-note automations-run-failed">' + esc('Last run' + (when ? ' started ' + when : '') + ' failed · ' + checklist.done + ' of ' + checklist.total + ' steps done') + '</p>' +
+        (checklist.failure ? '<p class="automations-note automations-run-failed">' + esc(checklist.failure) + '</p>' : '');
+    }
     return '<p class="automations-note">' + esc(progress + (when ? ' started ' + when : '') + ' · ' + checklist.done + ' of ' + checklist.total + ' steps done') + '</p>';
   }
   function automationsDetailHtml(row, automation, bot, editing){
@@ -9387,8 +9440,11 @@
     } else {
       body = '<p class="automations-note">No steps yet. Use the pencil to add the steps this automation should follow.</p>';
     }
+    // The polled checklist carries the newest delivery time; the bot record
+    // only covers automations without steps and can be older.
     var delivery = bot && bot.hermesCronDeliveries && bot.hermesCronDeliveries[automation.id];
-    var last = delivery && delivery.deliveredAt ? '<p class="automations-note">Last result posted ' + esc(new Date(delivery.deliveredAt).toLocaleString([], {dateStyle:'medium', timeStyle:'short'})) + '</p>' : '';
+    var deliveredAt = (checklist && checklist.lastResultAt) || (delivery && delivery.deliveredAt);
+    var last = deliveredAt ? '<p class="automations-note">Last result posted ' + esc(new Date(deliveredAt).toLocaleString([], {dateStyle:'medium', timeStyle:'short'})) + '</p>' : '';
     function icon(id, label, svg, extra){
       return '<button type="button" class="automations-run-now' + (extra && extra.cls ? ' ' + extra.cls : '') + '" id="' + id + '" title="' + esc(extra && extra.title || label) + '" aria-label="' + esc(label) + '"' +
         (extra && extra.pressed !== undefined ? ' aria-pressed="' + (extra.pressed ? 'true' : 'false') + '"' : '') + (extra && extra.disabled ? ' disabled' : '') + '><svg viewBox="0 0 20 20" aria-hidden="true">' + svg + '</svg></button>';
@@ -9403,10 +9459,12 @@
       ? icon('automationsStop', 'Stop this run', '<rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/>', {cls:'automations-line-icon automations-stop',
         title: row.starting ? 'Starting…' : 'Stop this run', disabled: !!row.starting})
       : icon('automationsRunNow', 'Run now', '<path d="M6.5 4.5v11l9-5.5z"/>', {cls:'automations-line-icon',
-        title: on ? 'Run now' : 'Inactive. Click Inactive to turn it on, then run it', disabled: !canRunNow});
-    // Active means it runs on its schedule. The label itself switches it on or off.
-    var state = '<button type="button" id="automationsToggle" class="automations-state' + (on ? ' is-on' : '') + '" title="' +
-      (on ? 'Runs on its schedule. Click to turn it off' : 'Off. Click to turn it on') + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + (on ? 'Active' : 'Inactive') + '</button>';
+        title: on ? 'Run now' : 'Off. Turn it on to run it', disabled: !canRunNow});
+    // Active means it runs on its schedule. The switch beside Play turns it
+    // on or off; the label only says which it is.
+    var state = '<span id="automationsState" class="automations-state' + (on ? ' is-on' : '') + '">' + (on ? 'Active' : 'Inactive') + '</span>';
+    var toggle = '<label class="styled-toggle automations-switch" title="' + (on ? 'On: runs on its schedule. Click to turn it off' : 'Off. Click to turn it on') +
+      '"><input type="checkbox" role="switch" id="automationsToggle" aria-label="Runs on its schedule"' + (on ? ' checked' : '') + '><span class="gt-track"></span></label>';
     var clock = icon('automationsSchedule', 'Edit schedule', '<circle cx="10" cy="10" r="7"/><path d="M10 6v4.2l2.8 1.7"/>', {cls:'automations-line-icon', pressed: editing === 'schedule'});
     var pencil = icon('automationsEdit', 'Edit steps', '<path d="M11 4H5.5A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16h9a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M14.2 3.3a1.5 1.5 0 0 1 2.1 2.1L10 11.7l-2.8.7.7-2.8z"/>', {cls:'automations-line-icon', pressed: editing === 'steps'});
     var schedule = String(row.schedule || '').replace(/^Paused · /, '');
@@ -9415,7 +9473,7 @@
     // The model it runs on, picked with the composer's picker; a pick saves.
     var model = '<div class="automations-model"><span class="automations-model-label">Model</span><div id="automationsModelPicker"></div></div>';
     return '<div class="automations-detail-head"' + (editing ? ' data-editing="' + esc(editing) + '"' : '') + '><div><div class="automations-detail-title">' + esc(row.name) + '</div>' + sub + '</div>' +
-      '<span class="automations-row-side">' + side + '</span>' + runNow + clock + pencil + '</div>' + model + needs + body + last;
+      '<span class="automations-row-side">' + side + '</span>' + toggle + runNow + clock + pencil + '</div>' + model + needs + body + last;
   }
 
   function renderAutomationsPage(){
@@ -9481,8 +9539,7 @@
       };
       api('/api/bots/' + encodeURIComponent(found.bot.id) + '/automations/' + encodeURIComponent(found.automation.id) + '/run-now', {method:'POST', body:{}}).then(function(res){
         if(res.status !== 200 || !res.data || res.data.status !== 'started'){
-          var reason = res.data && res.data.reason === 'app_review_required' ? 'Review this automation\u2019s connected apps and save, then run it.'
-            : res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
+          var reason = res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
             : res.data && res.data.status === 'missing' ? 'Mia could not find its scheduled run. Save the automation again.'
               : res.data && (res.data.message || res.data.error) || 'Could not start this automation.';
           startFailed(reason);
@@ -9515,8 +9572,8 @@
       });
     });
     var toggleButton = el('#automationsToggle', body);
-    if(toggleButton && found) toggleButton.addEventListener('click', function(){
-      setAutomationEnabled(found.bot, found.automation, found.automation.enabled !== true, toggleButton);
+    if(toggleButton && found) toggleButton.addEventListener('change', function(){
+      setAutomationEnabled(found.bot, found.automation, toggleButton.checked, toggleButton);
     });
     if(found) wireAutomationsInlineEdit(body, found.bot, found.automation);
     if(found) mountAutomationModelPicker(el('#automationsModelPicker', body), null, found.bot, found.automation, function(choice){
@@ -9658,6 +9715,16 @@
     });
   }
 
+  function showAutomationEnabled(button, enabled){
+    if(!button || !document.body.contains(button)) return;
+    button.disabled = false;
+    button.checked = enabled;
+    if(button.parentNode) button.parentNode.title = enabled ? 'On: runs on its schedule. Click to turn it off' : 'Off. Click to turn it on';
+    var state = el('#automationsState');
+    if(state){ state.textContent = enabled ? 'Active' : 'Inactive'; state.classList.toggle('is-on', enabled); }
+    var play = el('#automationsRunNow');
+    if(play && !enabled){ play.disabled = true; play.title = 'Off. Turn it on to run it'; }
+  }
   function setAutomationEnabled(bot, automation, enabled, button){
     if(button) button.disabled = true;
     var automations = botAutomationList(bot).map(function(item){
@@ -9671,9 +9738,12 @@
       showToast(enabled ? 'Automation resumed' : 'Automation paused');
       renderChatSidebar();
       renderAutomationsPage();
+      // The page is not redrawn while its steps or schedule are being edited,
+      // so the switch and its label are set here.
+      showAutomationEnabled(button, enabled);
     }).catch(function(error){
       showToast(error && error.message || 'Could not change this automation.');
-      if(button && document.body.contains(button)) button.disabled = false;
+      showAutomationEnabled(button, !enabled);
     });
   }
 
@@ -11436,7 +11506,8 @@
     [sidebar, el('#automationsSidebarBtn')].filter(Boolean).forEach(function(toggle){
       toggle.addEventListener('click', function(){
         var collab = document.body.classList.contains('browser-collab-mode');
-        var open = collab ? !document.body.classList.contains('browser-sidebar-open') : !browserSidebarWanted();
+        // A click during a hover preview pins that same pane open.
+        var open = sidebarHoverOpen || (collab ? !document.body.classList.contains('browser-sidebar-open') : !browserSidebarWanted());
         try { localStorage.setItem(BROWSER_SIDEBAR_CLOSED_KEY, open ? '0' : '1'); } catch(_sidebarStorageError) {}
         if(collab) setBrowserSidebarOpen(open);
         applyLeftPane();
@@ -11970,6 +12041,13 @@
         openAutomationDetail(row.getAttribute('data-bot-id'), row.getAttribute('data-automation-id'));
       });
     });
+  }
+
+  var nativeCopyStatusUi = null;
+  function syncNativeCopyStatus(){
+    if(!window.MiaCopyStatus) return;
+    if(!nativeCopyStatusUi) nativeCopyStatusUi = window.MiaCopyStatus.create({api:api});
+    nativeCopyStatusUi.watch(inHubRoom() ? '' : chatWs.activeRoomId || '');
   }
 
   // ---------- Bot copies ----------
@@ -13419,8 +13497,8 @@
       Promise.resolve(openTeamMiaChat()).then(function(){
         var roomId = chatWs.activeRoomId;
         if(!roomId || chatWs.activeKind !== 'agent') return showBenchToast('Open your chat with Mia to review scheduled automations.');
-        sendNativeConversationEvent('Review connected-app access for my ' + count + ' paused scheduled '
-          + (count === 1 ? 'automation' : 'automations') + ' in this workspace and suggest which apps each needs. '
+        sendNativeConversationEvent('Review connected-app access for my ' + count + ' scheduled '
+          + (count === 1 ? 'automation' : 'automations') + ' that run without apps in this workspace and suggest which apps each needs. '
           + 'I will choose and approve them.', null, null, roomId, {automationAppReview: true});
       });
       return;
@@ -13432,8 +13510,8 @@
     Promise.resolve(selectAgentRoom(mia)).then(function(){
       var roomId = chatWs.activeRoomId;
       if(!roomId || chatWs.activeKind !== 'agent') return showBenchToast('Open your chat with Mia to review scheduled automations.');
-      sendNativeConversationEvent('Review connected-app access for my ' + count + ' paused scheduled '
-        + (count === 1 ? 'automation' : 'automations') + ' and suggest which apps each needs. '
+      sendNativeConversationEvent('Review connected-app access for my ' + count + ' scheduled '
+        + (count === 1 ? 'automation' : 'automations') + ' that run without apps and suggest which apps each needs. '
         + 'I will choose and approve them.', null, null, roomId, {automationAppReview: true});
     });
   }
@@ -14227,7 +14305,7 @@
     var markCol = visuallyGrouped
       // The group header already shows the time; follow-ups only show a send status.
       ? '<span class="chat-msg-mark-time">' + (m.pending || m.sendFailed ? timeText : '') + '</span>'
-      : '<span class="chat-msg-mark' + (isHuman ? '' : ' agent') + (!isHuman && isMiaOrchestrator(name, name === 'Mia' ? 'gateway' : null) ? ' mia-mark-host' : '') + '">' + (isHuman ? mark : agentAvatarHtml(name, name === 'Mia' ? 'gateway' : bot.id, 28, null, bot.color, true)) + '</span>';
+      : '<span class="chat-msg-mark' + (isHuman ? '' : ' agent') + (!isHuman && isMiaOrchestrator(name, name === 'Mia' ? 'gateway' : null) ? ' mia-mark-host' : '') + '">' + (isHuman ? mark : agentAvatarHtml(name, name === 'Mia' ? 'gateway' : bot.id, 28, null, bot.color, true)) + (!isHuman && !m.hubMessage ? '<span data-native-copy-slot data-bot-id="' + esc(bot.id || '') + '" data-bot-name="' + esc(name) + '"></span>' : '') + '</span>';
     // Message actions use the shared context menu, which reads the row's
     // existing permission attributes instead of recomputing them on click.
     var showThreadAction = !opts.inThread && !m.pending && !m.sendFailed && !(m.hubMessage && (m.hubLocal || m.deleted));
@@ -15039,6 +15117,7 @@
 
   function renderChatThread(options){
     syncDetailsFiles();
+    if(typeof syncNativeCopyStatus === 'function') syncNativeCopyStatus();
     var thread = el('#chatThread');
     if(!thread) return;
     renderGoalChip();
@@ -15156,7 +15235,7 @@
       var thinkingName = canonicalAgentDisplayName(state.thinkingAgentName || lastAddressedAgentInRoom(roomId) || chatWs.activeLabel || 'agent');
       var thinkingTag = agentTagFor(thinkingName);
       var thinkingIsMia = isMiaOrchestrator(thinkingName, thinkingName === 'Mia' ? 'gateway' : null);
-      html += '<div class="chat-msg-row' + (isDirectChatRoom() ? ' is-direct' : '') + '"><span class="chat-msg-mark agent' + (thinkingIsMia ? ' mia-mark-host' : '') + '">' + agentAvatarHtml(thinkingName, thinkingIsMia ? 'gateway' : null, 28, thinkingIsMia ? 'activity' : null, null, true) + '</span>' +
+      html += '<div class="chat-msg-row' + (isDirectChatRoom() ? ' is-direct' : '') + '"><span class="chat-msg-mark agent' + (thinkingIsMia ? ' mia-mark-host' : '') + '">' + agentAvatarHtml(thinkingName, thinkingIsMia ? 'gateway' : null, 28, thinkingIsMia ? 'activity' : null, null, true) + '<span data-native-copy-slot data-bot-name="' + esc(thinkingName) + '"></span></span>' +
         '<div class="chat-msg-body"><div class="chat-msg-head"><span class="chat-msg-name">' + esc(thinkingName) + '</span>' +
         (thinkingTag ? '<span class="chat-msg-tag">' + esc(thinkingTag) + '</span>' : '') + '</div>' +
         '<div class="chat-msg-text chat-msg-thinking chat-msg-thinking-local" aria-live="polite"><span class="chat-thinking-shimmer">' + esc(chatThinkingText(state)) + '</span></div></div></div>';
@@ -15190,6 +15269,7 @@
     wireChatSteps(thread);
     wireChatArtifactPreviews(thread);
     wireChatHistoryControl(thread, roomId);
+    if(typeof syncNativeCopyStatus === 'function') syncNativeCopyStatus();
     syncChatThreadPanel();
   }
 
@@ -20197,7 +20277,9 @@
     if(document.body.classList.contains('mia-session-mode') && document.body.classList.contains('browser-collab-mode')) return false;
     try { return localStorage.getItem('mia.browserSidebarClosed') !== '1'; } catch(_sidebarStorageError) { return true; }
   }
-  function setBrowserSidebarOpen(open){
+  var sidebarHoverOpen = false;
+  function setBrowserSidebarOpen(open, transient){
+    if(!transient) sidebarHoverOpen = false;
     document.body.classList.toggle('browser-sidebar-open', open);
     els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(toggle){
       toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
@@ -20207,8 +20289,12 @@
   }
   // Outside the browser and Automations, the sidebar is a column of the
   // chat layout; closing it there leaves the conversation the whole width.
-  function applyLeftPane(){
-    var closed = !browserSidebarWanted();
+  function applyLeftPane(transient){
+    if(!transient) sidebarHoverOpen = false;
+    // The button that folds the chat's sidebar is docked by the desktop app.
+    // A web page has none there, so in a browser the chat keeps its sidebar.
+    var canFold = !!(window.miaDesktop && window.miaDesktop.browser);
+    var closed = canFold && !(sidebarHoverOpen || browserSidebarWanted());
     document.body.classList.toggle('left-pane-closed', closed);
     if(document.body.classList.contains('browser-collab-mode')) return;
     els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(toggle){
@@ -20233,6 +20319,43 @@
   };
   if(window.miaSyncRightToggle) window.miaSyncRightToggle();
   applyLeftPane();
+  // Hover previews never change the saved pinned/collapsed preference.
+  (function installSidebarHoverDrawer(){
+    var sidebar = el('.chat-sidebar');
+    var timer;
+    if(!sidebar) return;
+    function cancel(){ clearTimeout(timer); }
+    function close(){
+      if(!sidebarHoverOpen) return;
+      sidebarHoverOpen = false;
+      if(document.body.classList.contains('browser-collab-mode')) setBrowserSidebarOpen(browserSidebarWanted(), true);
+      applyLeftPane(true);
+    }
+    function enter(event){
+      if(event.pointerType && event.pointerType !== 'mouse') return;
+      cancel();
+      var collab = document.body.classList.contains('browser-collab-mode');
+      if(collab ? document.body.classList.contains('browser-sidebar-open') : !document.body.classList.contains('left-pane-closed')) return;
+      sidebarHoverOpen = true;
+      // Use exactly the click-open layout, including the rail at x=0 and
+      // the narrowed browser surface (native webviews cannot be overlaid).
+      if(collab) setBrowserSidebarOpen(true, true);
+      applyLeftPane(true);
+    }
+    function leave(){ cancel(); timer = setTimeout(close, 220); }
+    els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(toggle){
+      toggle.addEventListener('pointerenter', enter);
+      toggle.addEventListener('pointerleave', leave);
+    });
+    sidebar.addEventListener('pointerenter', cancel);
+    sidebar.addEventListener('pointerleave', leave);
+    sidebar.addEventListener('focusin', cancel);
+    document.addEventListener('keydown', function(event){ if(event.key === 'Escape'){ cancel(); close(); } });
+    document.addEventListener('pointerdown', function(event){
+      if(sidebar.contains(event.target) || event.target.closest('#localBrowserSidebarBtn, #automationsSidebarBtn')) return;
+      cancel(); close();
+    });
+  })();
   (function watchSidebarUnread(){
     var scroll = el('.chat-sidebar-scroll');
     if(!scroll || typeof MutationObserver !== 'function') return;
@@ -20245,11 +20368,7 @@
   })();
   function closeBrowserSidebarDrawer(){
     if(!document.body.classList.contains('browser-sidebar-open')) return;
-    document.body.classList.remove('browser-sidebar-open');
-    els('#localBrowserSidebarBtn, #automationsSidebarBtn').forEach(function(sidebar){
-      sidebar.setAttribute('aria-expanded', 'false');
-      sidebar.setAttribute('aria-label', 'Open your bots');
-    });
+    setBrowserSidebarOpen(false);
   }
   function runToolsAction(action){
     // Views (Automations, Artifacts, Browser) are the same in Solo and a

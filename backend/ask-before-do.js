@@ -216,8 +216,9 @@ const ANSWERS = {
 
 // scheduledRun(sessionId) -> null when the session is not a live scheduled run,
 // else { scope, enabled, requester, conversationId, present }. present is
-// absent when the run has no chat that can show a card.
-function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = null } = {}) {
+// absent when the run has no chat that can show a card. ran({ sessionId, tool,
+// category, summary, ok }) hears of each call that ran, for the team's log.
+function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = null, ran = () => {} } = {}) {
   const scopes = new Map();
   const sessions = new Map();
   const requests = new Map();
@@ -277,7 +278,7 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
       return 'declined';
     }
     const status = await new Promise(finish => {
-      const approval = { id, requester: state.requester, conversationId: state.conversationId, scope: state.scope, epoch, finish };
+      const approval = { id, requester: state.requester, conversationId: state.conversationId, scope: state.scope, epoch, finish, line: approvalCard(summary, '', '', repeatable, items).line };
       approval.timer = setTimeout(() => settle(approval, 'expired'), answerWindowMs);
       open.set(id, approval);
     });
@@ -350,10 +351,11 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
       const state = scopes.get(sessions.get(String(sessionId || '')));
       const copy = copies.get(String(sessionId || ''));
       if (!state || (copy && !copy.writer)) return false;
-      if (!state.enabled) return true;
       const epoch = state.epoch;
-      const status = await showApproval(state, String(summary || 'this browser action'));
-      return status === 'approved' && scopes.get(state.scope) === state && state.epoch === epoch;
+      const allowed = !state.enabled || (await showApproval(state, String(summary || 'this browser action')) === 'approved'
+        && scopes.get(state.scope) === state && state.epoch === epoch);
+      if (allowed) ran({ sessionId, tool: 'mia_browser_work', category: 'send', summary, ok: true });
+      return allowed;
     },
     // What /decide answers: a scheduled run is looked up and bound first.
     async decideAny(body) {
@@ -420,6 +422,8 @@ function createGateState({ answerWindowMs = ANSWER_WINDOW_MS, scheduledRun = nul
       settle(approval, approved === true ? 'approved' : 'declined');
       return 'answered';
     },
+    // What an open request asks for, as its card says it.
+    lineOf: (id) => open.get(String(id || ''))?.line || null,
     // A stopped turn takes its open requests with it.
     cancelConversation(conversationId) {
       for (const approval of [...open.values()]) {
@@ -440,6 +444,7 @@ async function createAskBeforeDoGate(options) {
   const token = crypto.randomBytes(32).toString('base64url');
   const expected = Buffer.from(`Bearer ${token}`);
   const routes = { '/decide': (body) => state.decideAny(body), '/request': state.requestApproval,
+    '/ran': (body) => { options?.ran?.(body); return {}; },
     ...(options && options.copies ? options.copies.routes({ linkCopy: state.linkCopy, unlinkCopy: state.unlinkCopy, copyOf: state.copyOf }) : {}) };
   const server = http.createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
@@ -470,6 +475,7 @@ async function createAskBeforeDoGate(options) {
     bindTurn: state.bindTurn,
     authorizeBrowser: state.authorizeBrowser,
     answer: state.answer,
+    lineOf: state.lineOf,
     cancelConversation: state.cancelConversation,
     cancelScope: state.cancelScope,
     async stop() { server.closeAllConnections?.(); await new Promise((resolve) => server.close(resolve)); },
@@ -477,4 +483,4 @@ async function createAskBeforeDoGate(options) {
 }
 
 module.exports = {
-  scheduledRunMessage, approvalCard, createAskBeforeDoGate, createGateState };
+  scheduledRunMessage, actionLine, approvalCard, createAskBeforeDoGate, createGateState };

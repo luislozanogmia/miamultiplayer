@@ -11,8 +11,9 @@
 <link rel="apple-touch-icon" sizes="192x192" href="assets/icons/mia-192.png" />
 <script src="assets/developer-mode-theme.js?v=20260909-csp-1"></script>
 <script src="assets/workspace-handoff.js?v=20261024-1"></script>
-<link rel="stylesheet" href="styles.css?v=20261202-onboarding-tables" />
+<link rel="stylesheet" href="styles.css?v=20261210-run-failure" />
 <link rel="stylesheet" href="browser-work.css" />
+<link rel="stylesheet" href="copy-status.css?v=1">
 </head>
 <!-- Apply the active preview skin before the first paint so the legacy shell
      never flashes while app.js is loading. app.js still reapplies the class
@@ -1303,6 +1304,7 @@
       </form>
     </details>
     <button type="button" class="styled-harness-auth-cancel" id="harnessAuthCancel" hidden>Cancel sign-in</button>
+    <button type="button" class="styled-harness-auth-cancel" id="harnessAuthRestart" hidden>Start again</button>
   </div>
   <div class="styled-onboarding-error" id="harnessOnboardingError" role="status"></div>
   <div class="styled-onboarding-actions">
@@ -1388,6 +1390,7 @@
 <script src="hermes-connectors.js?v=20260904-google-g"></script>
 <script src="chat-scroll.js?v=20261101-approval-reveal-1"></script>
 <script src="dictation.js?v=20261114-recorder-1"></script>
+<script src="copy-status.js?v=1"></script>
 <script src="agent-activity.js?v=20261111-working-line-1"></script>
 <script src="chat-steps.js?v=20261113-steps-2"></script>
 <script src="site-notices.js?v=20261119-notice-messages"></script>
@@ -1401,11 +1404,12 @@
     <script src="artifacts-page.js?v=20261103-artifacts-2"></script>
     <script src="apps-page.js?v=20261116-app-history-1"></script>
     <script src="view-shelf.js?v=20261027-shelf-1"></script>
-    <script src="automation-proposal-card.js?v=20261201-beta-feedback"></script>
+    <script src="automation-proposal-card.js?v=20261210-apps-optional"></script>
     <script src="instruction-proposal-card.js?v=20261106-instruction-review-1"></script>
     <script src="mia-app-card.js?v=20261102-mia-app-1"></script>
     <script src="tab-strip.js?v=20261102-apps-3"></script>
     <script src="native-browser.js?v=20261116-page-cover"></script>
+    <script src="web-browser-view.js?v=20261106-web-view-1"></script>
     <script src="team-logo.js"></script>
     <script src="hub-chat.js?v=20261114-working-once"></script>
     <script src="safe-page-url.js?v=20261102-space-1"></script>
@@ -1420,14 +1424,14 @@
     <script src="interrupted-work.js?v=20261117-interrupted-2"></script>
     <script src="sidebar-bot-order.js?v=20261111-bot-order-1"></script>
     <script src="bot-files-tidy.js?v=20261106-tidy-1"></script>
-    <script src="automation-app-review.js?v=20261123-app-review-1"></script>
+    <script src="automation-app-review.js?v=20261210-apps-optional"></script>
     <script src="bot-memory-intro.js?v=20261114-memory-intro-2"></script>
     <script src="bot-marketplace.js?v=20261109-market-1"></script>
     <script src="mcp-apps-ui.js?v=20261112-oauth-client-1"></script>
     <script src="emoji-picker.js?v=20261106-emoji-all"></script>
     <script src="provider-marks.js?v=20261106-1"></script>
     <script src="bot-mcp-suggestion.js?v=20261123-mcp-suggestion"></script>
-    <script src="app.js?v=20261208-mia-any-chat-2"></script>
+    <script src="app.js?v=20261210-run-failure"></script>
     <script src="remote-link-core.js?v=20261114-phone-1"></script>
     <script src="remote-link-host.js?v=20261116-phone-2"></script>
     <script src="ai-mode-intro.js?v=20261114-ai-mode-intro-4"></script>

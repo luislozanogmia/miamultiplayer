@@ -123,3 +123,32 @@ test('activity signals reach only authorized subscribers and are not events', (t
   assert.deepEqual(other, []);
   assert.throws(() => realtime.publishActivity('', activity));
 });
+
+test('on the team\'s shared Mia a live connection gets only the chats its member may see', (t) => {
+  const { db, conversation, realtime, repository } = fixture();
+  t.after(() => db.close());
+  const own = (visibility) => repository.updateConversation({
+    companyId: 'company-a', id: conversation.id, metadata: { person: 'ana@team.test', visibility }, updatedAt: new Date().toISOString(),
+  });
+  own('private');
+  const heard = { ana: [], bo: [] };
+  for (const name of ['ana', 'bo']) {
+    realtime.connect({
+      id: name, principal: { companyId: 'company-a', principalId: 'owner@example.com', principalType: 'user', person: `${name}@team.test` },
+      send: (message) => heard[name].push(message),
+    });
+  }
+  realtime.subscribe('ana', conversation.id);
+  assert.throws(() => realtime.subscribe('bo', conversation.id), /conversation not found/);
+  const say = (text) => realtime.publish(repository.createEvent({
+    companyId: 'company-a', conversationId: conversation.id, senderId: 'owner@example.com', senderType: 'user', content: { text },
+  }).event);
+  assert.deepEqual(say('private'), { delivered: 1, failed: 0 });
+
+  own('public');
+  realtime.subscribe('bo', conversation.id);
+  assert.deepEqual(say('shared'), { delivered: 2, failed: 0 });
+  own('private');
+  assert.deepEqual(say('private again'), { delivered: 1, failed: 0 });
+  assert.deepEqual(heard.bo.map((message) => message.event.content.text), ['shared']);
+});

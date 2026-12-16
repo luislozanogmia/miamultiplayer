@@ -263,3 +263,79 @@ test('a stop request from Mia interrupts that run only and blocks its next tool 
   assert.equal(result.after.action, 'block');
   assert.equal(result.chat, null);
 });
+
+// Script steps: the job record names the file and the hash it was saved
+// with; the tool runs it and records the result.
+const sha = (text) => require('node:crypto').createHash('sha256').update(text).digest('hex');
+function scriptJob(folder, file, body, { pinned = body } = {}) {
+  fs.mkdirSync(path.dirname(path.join(folder, file)), { recursive: true });
+  fs.writeFileSync(path.join(folder, file), body);
+  return jobFor(folder, { mia_run_report: { automationId: 'weekly-roundup', steps: 4, scripts: { 2: { path: file, sha256: pinned === null ? '' : sha(pinned) } } } });
+}
+
+test('reporting a script step working runs the file in the bot folder and records it done', () => {
+  const folder = botFolder();
+  const job = scriptJob(folder, 'scripts/count.sh', 'echo "in $(basename "$PWD") step $MIA_STEP of $MIA_AUTOMATION_ID"\n');
+  const result = call({ step: 2, state: 'working' }, { folder, job });
+  assert.deepEqual({ ok: result.ok, state: result.state, ran: result.ran, exit: result.exit_code }, { ok: true, state: 'done', ran: true, exit: 0 });
+  assert.equal(result.output.trim(), `in ${path.basename(folder)} step 2 of weekly-roundup`);
+  assert.deepEqual(reportLines(folder).map((line) => [line.step, line.state, line.note]),
+    [[2, 'working', 'Running scripts/count.sh'], [2, 'done', 'scripts/count.sh finished']]);
+});
+
+test('a script that exits non-zero is recorded failed with its last line, and the output comes back', () => {
+  const folder = botFolder();
+  const job = scriptJob(folder, 'check.py', 'import sys\nprint("checking", flush=True)\nprint("2 tests failed", file=sys.stderr)\nsys.exit(3)\n');
+  const result = call({ step: 2, state: 'working' }, { folder, job });
+  assert.deepEqual({ ok: result.ok, state: result.state, exit: result.exit_code }, { ok: false, state: 'failed', exit: 3 });
+  assert.match(result.output, /checking/);
+  assert.equal(reportLines(folder).pop().note, 'check.py exit 3: 2 tests failed');
+});
+
+test('a script changed since the automation was saved is not run and waits for the person', () => {
+  const folder = botFolder();
+  const job = scriptJob(folder, 'go.sh', 'touch ran-anyway\n', { pinned: 'echo approved\n' });
+  const result = call({ step: 2, state: 'working' }, { folder, job });
+  assert.deepEqual({ state: result.state, ran: result.ran }, { state: 'needs_you', ran: false });
+  assert.match(result.reason, /changed since the automation was saved/);
+  assert.equal(fs.existsSync(path.join(folder, 'ran-anyway')), false);
+  assert.deepEqual(reportLines(folder).map((line) => line.state), ['needs_you']);
+});
+
+test('a script with no pin, outside the folder, or reached through a link is never run', () => {
+  const folder = botFolder();
+  assert.match(call({ step: 2, state: 'working' }, { folder, job: scriptJob(folder, 'go.sh', 'touch ran\n', { pinned: null }) }).reason, /save the automation again/);
+  const outside = path.join(temp, 'outside.sh');
+  fs.writeFileSync(outside, 'touch ran\n');
+  for (const file of ['../outside.sh', outside, '.hidden/x.sh', 'go.sh --flag', 'notes.txt']) {
+    const job = jobFor(folder, { mia_run_report: { automationId: 'weekly-roundup', steps: 4, scripts: { 2: { path: file, sha256: sha('touch ran\n') } } } });
+    assert.equal(call({ step: 2, state: 'working' }, { folder, job }).ran, false, file);
+  }
+  fs.symlinkSync(outside, path.join(folder, 'link.sh'));
+  const linked = jobFor(folder, { mia_run_report: { automationId: 'weekly-roundup', steps: 4, scripts: { 2: { path: 'link.sh', sha256: sha('touch ran\n') } } } });
+  assert.equal(call({ step: 2, state: 'working' }, { folder, job: linked }).ran, false);
+  assert.equal(fs.existsSync(path.join(folder, 'ran')), false);
+  assert.equal(fs.existsSync(path.join(temp, 'ran')), false);
+});
+
+test('the model cannot report a script step done, failed or skipped itself', () => {
+  const folder = botFolder();
+  const job = scriptJob(folder, 'go.sh', 'touch ran\n');
+  for (const state of ['done', 'failed', 'skipped', 'needs_you']) {
+    assert.match(call({ step: 2, state, note: 'trust me' }, { folder, job }).error, /script step/);
+  }
+  assert.deepEqual(reportLines(folder), []);
+  assert.equal(fs.existsSync(path.join(folder, 'ran')), false);
+  assert.equal(call({ step: 1, state: 'done' }, { folder, job }).ok, true);
+});
+
+test('a script sees none of the secrets in the run\'s environment', () => {
+  const folder = botFolder();
+  const job = scriptJob(folder, 'env.sh', 'echo "key=${MIA_TEST_SECRET:-none}"\n');
+  const store = { job1: job };
+  const run = spawnSync('python3', ['-I', path.join(temp, 'harness.py')], {
+    input: JSON.stringify({ plugin: PLUGIN, jobs: store, args: { step: 2, state: 'working' }, task_id: 'cron:job1:run-7', now: NOW }),
+    encoding: 'utf8', env: { ...process.env, MIA_TEST_SECRET: 'not-for-scripts' },
+  });
+  assert.equal(JSON.parse(run.stdout.trim().split('\n').pop()).output.trim(), 'key=none');
+});
