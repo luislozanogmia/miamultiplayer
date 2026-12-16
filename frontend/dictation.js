@@ -94,7 +94,7 @@
           var status = res.data || {};
           if(!status.binaryReady) throw new Error('Dictation is missing from this copy of Mia. Reinstall Mia to get it back.');
           if(status.modelReady) return true;
-          if(!hooks.confirm('Dictation runs on this computer with the whisper.cpp "' + status.model + '" speech model (about 142 MB).\n\nDownload it once from huggingface.co into your Mia data folder? Your audio is never uploaded anywhere.')) return false;
+          if(!hooks.confirm('Your own Mia writes down what you say, with the whisper.cpp "' + status.model + '" speech model (about 142 MB).\n\nDownload it once from huggingface.co into your Mia data folder? Your audio goes only to your own Mia.')) return false;
           if(hooks.onDownloading) hooks.onDownloading();
           return call('/api/speech/model', {method: 'POST'}).then(function(done){
             if(done.status !== 200) throw new Error((done.data && done.data.message) || 'Model download failed.');

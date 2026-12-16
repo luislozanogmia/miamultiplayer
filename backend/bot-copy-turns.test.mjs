@@ -28,19 +28,38 @@ function chat({ max = 3, enabled = true, lines = ['[user] Research these 5 compa
   const start = (tasks, sessionId = 'live') => call('start', { sessionId, tasks });
   return { gate, copies, session, turn, posted, activity, linked, unlinked, shown, call, start };
 }
+test('reader briefing and parent note explain capability limits and verification handback', async () => {
+  const { start } = chat();
+  const plan = await start([{ task: 'Inspect the source and suggest tests' }, { task: 'Apply requested fix', writer: true }]);
+  const goal = plan.copies[0].goal;
+  for (const tool of ['read_file', 'search_files', 'web_search', 'web_extract', 'vision_analyze', 'execute_code']) {
+    assert.ok(goal.includes(tool), tool);
+  }
+  assert.match(goal, /cannot run terminal, shell, Git, tests/);
+  assert.match(goal, /including read-only commands/);
+  assert.match(goal, /Inherited instructions.*do not override this reader capability boundary/);
+  assert.match(goal, /exact commands and remaining verification to the parent bot/);
+  assert.match(goal, /parent bot, which must run them and finish verification/);
+  assert.match(goal, /Do not retry through another tool or request approval/);
+  assert.match(plan.copies[1].goal, /Never approve it yourself/);
+  assert.doesNotMatch(plan.copies[1].goal, /You cannot run terminal/);
+  assert.match(copiesNote(3), /final verification to yourself \(the parent\)/);
+  assert.match(copiesNote(3), /not leave the whole job blocked/);
+});
+
 const three = [{ task: 'Research Acme' }, { task: 'Research Globex' }, { task: 'Research Initech' }];
 
 test('a bot gets copies by its own number, or by name or id in the trial list, and no other way', () => {
-  assert.equal(copiesAllowed({ id: 'b1', name: 'Scout' }, ''), 0);
+  assert.equal(copiesAllowed({ id: 'b1', name: 'Scout' }, ''), DEFAULT_COPIES);
   assert.equal(copiesAllowed({ id: 'b1', name: 'Scout' }, 'Other, scout '), DEFAULT_COPIES);
   assert.equal(copiesAllowed({ id: 'b1', name: 'Scout' }, 'B1'), DEFAULT_COPIES);
   assert.equal(copiesAllowed({ id: 'b1', name: 'Scout', copies: 5 }, ''), 5);
-  assert.equal(copiesAllowed({ id: 'b1', name: 'Scout', copies: 9 }, ''), MAX_COPIES);
+  assert.equal(copiesAllowed({ id: 'b1', name: 'Scout', copies: 9 }, ''), 9);
   assert.equal(copiesAllowed({ id: 'b1', name: 'Scout', copies: 0 }, 'scout'), 0, 'a saved 0 turns copies off');
   assert.equal(copiesAllowed(null, 'scout'), 0);
-  assert.equal(DEFAULT_COPIES, 3);
-  for (const ok of [undefined, null, 0, 3, 5]) assert.equal(validCopies(ok), true, String(ok));
-  for (const bad of [6, -1, 1.5, '3', true]) assert.equal(validCopies(bad), false, String(bad));
+  assert.equal(DEFAULT_COPIES, Number.MAX_SAFE_INTEGER);
+  for (const ok of [undefined, null, 0, 3, 5, 6, 'unlimited']) assert.equal(validCopies(ok), true, String(ok));
+  for (const bad of [-1, 1.5, '3', true, Infinity]) assert.equal(validCopies(bad), false, String(bad));
   assert.match(copiesNote(3), /up to 3 copies of yourself with fork_task/);
 });
 
@@ -214,4 +233,15 @@ test('the end of the bot\'s turn lets every copy go', async () => {
   assert.equal(gate.copyOf('child-b'), null);
   assert.deepEqual(await call('done', { runId: plan.runId, index: 0, state: 'SUCCEEDED', summary: 'late' }), { ok: false });
   assert.match((await start(three)).message, /cannot make copies here/);
+});
+
+test('default-enabled copies have no five-copy ceiling and unique labels beyond Z', async () => {
+  const max = copiesAllowed({id:'old-bot'});
+  const plan = await chat({max}).start(Array.from({length:30}, (_, i) => ({task:`Research ${i}`})));
+  assert.equal(plan.ok, true);
+  assert.equal(new Set(plan.copies.map(c => c.label)).size, 30);
+  assert.match(plan.copies[25].label, /copy AA$/);
+  assert.equal(copiesAllowed({copies:'unlimited'}), max);
+  assert.equal(copiesAllowed({copies:0}), 0);
+  assert.match(copiesNote(max), /no configured concurrency cap/);
 });

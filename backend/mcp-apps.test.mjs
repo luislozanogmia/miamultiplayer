@@ -52,6 +52,17 @@ test('Hermes gets each app as a server that names its key, never holds it', () =
   assert.match(lines, /  u_notes:\n    command: "npx"\n    args:\n      - "-y"\n      - "@vendor\/notes-mcp"\n      - "--stdio"\n    env:\n      NOTES_TOKEN: "\$\{MIA_MCP_NOTES_KEY\}"/);
 });
 
+test('a team app linked on the machine reaches Hermes through the stdio bridge, with no key', () => {
+  const dir = temp();
+  for (const name of ['outreach.sock', 'notes.sock', 'Bad.sock', 'notes.txt']) fs.writeFileSync(path.join(dir, name), '');
+  const linked = apps.linkedApps(dir);
+  assert.deepEqual(linked.map((app) => app.id), ['notes', 'outreach']);
+  assert.deepEqual(apps.linkedApps(path.join(dir, 'missing')), []);
+  const lines = apps.hermesMcpServerLines(linked).join('\n');
+  assert.match(lines, new RegExp(`  t_outreach:\\n    command: "mia-linked-app"\\n    args:\\n      - "${path.join(dir, 'outreach.sock').replace(/[.]/g, '\\.')}"`));
+  assert.doesNotMatch(lines, /u_|KEY|Authorization/);
+});
+
 test('long app names cannot collide in Hermes when their first twelve characters match', () => {
   const first = apps.cleanMcpApp({ name: 'Company Accounting One', package: 'accounting-one' });
   const second = apps.cleanMcpApp({ name: 'Company Accounting Two', package: 'accounting-two' });

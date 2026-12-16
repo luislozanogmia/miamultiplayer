@@ -4078,7 +4078,7 @@ test("company chat tools carry the host workspace and fresh native credential on
   let onFetch;
   const main = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
   const request = vm.runInNewContext(main.slice(main.indexOf("async function desktopAppRequest("),
-    main.indexOf("// Asks the backend which bot")) + "\ndesktopAppRequest", {
+    main.indexOf("// Mia in a web page (no desktop shell)")) + "\ndesktopAppRequest", {
     URL, AbortSignal, backendUrl: "http://localhost:1234", desktopAuth: { getSessionToken: async () => "fixture-" + ++tokenReads },
   });
   const window = { isDestroyed: () => false, webContents: { session: { fetch: async (url, options) => {

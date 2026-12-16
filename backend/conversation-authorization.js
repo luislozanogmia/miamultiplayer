@@ -69,6 +69,16 @@ function principalFrom(input) {
   };
 }
 
+// Whether a member sees a chat on the team's shared Mia: their own, one its
+// owner shares with the team, and one from before owners were kept.
+function visibleTo(conversation, person) {
+  const metadata = (conversation && conversation.metadata) || {};
+  return !metadata.person || metadata.person === person || metadata.visibility === 'public';
+}
+
+// What only its owner may do to a chat they share with the team.
+const OWNER_ONLY = new Set(['manage_members', 'restart', 'delete_conversation']);
+
 function isRepositoryNotFound(error) {
   return error instanceof ConversationRepositoryError && error.code === 'NOT_FOUND';
 }
@@ -93,6 +103,16 @@ function createConversationAuthorization(repository) {
     if (!ROLE_PERMISSIONS[result.member.role].has(operation)) {
       deny('FORBIDDEN', `${result.member.role} cannot ${operation}`);
     }
+    // On the team's shared Mia each call names its member (`person`), and a
+    // chat another member keeps private is not there for them.
+    if (input.person !== undefined) {
+      const conversation = repository.getConversation({
+        companyId: result.principal.companyId, id: result.principal.conversationId, includeDeleted: true,
+      });
+      if (!visibleTo(conversation, input.person)) deny('NOT_FOUND', 'conversation not found');
+      const owner = (conversation.metadata || {}).person;
+      if (owner && owner !== input.person && OWNER_ONLY.has(operation)) deny('FORBIDDEN', `only the chat's owner can ${operation}`);
+    }
     return result;
   }
 
@@ -114,6 +134,10 @@ function createConversationAuthorization(repository) {
     if (!event || event.conversationId !== principal.conversationId) deny('NOT_FOUND', 'event not found');
     const ownsEvent = event.senderId === principal.principalId && event.senderType === principal.principalType;
     const elevated = member.role === 'owner' || member.role === 'admin';
+    // On the team's shared Mia a message is changed only by its writer.
+    if (input.person !== undefined && (event.metadata || {}).person !== input.person) {
+      deny('FORBIDDEN', 'only the member who wrote this message may change it');
+    }
     if (!ownsEvent && !elevated) deny('FORBIDDEN', 'only the event sender or an owner/admin may mutate this event');
     return { principal, member, event };
   }

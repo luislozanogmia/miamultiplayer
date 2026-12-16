@@ -107,7 +107,7 @@ function routeError(error) {
   };
 }
 
-function createConversationRouter({ service, attachmentStore = null, resolvePrincipal, authorizeTeamWorkspace = null }) {
+function createConversationRouter({ service, attachmentStore = null, resolvePrincipal, authorizeTeamWorkspace = null, listCopies = () => [] }) {
   if (!service) throw new Error('native conversation service is required');
   if (typeof resolvePrincipal !== 'function') throw new Error('resolvePrincipal is required');
   if (attachmentStore && typeof attachmentStore.createAttachment !== 'function') throw new Error('invalid attachment store');
@@ -188,6 +188,22 @@ function createConversationRouter({ service, attachmentStore = null, resolvePrin
     res.status(200).json({ conversation });
   }));
 
+  router.get('/conversations/:conversationId/copies', handle(async (req, res) => {
+    const { companyId, principal } = context(req);
+    const conversationId = req.params.conversationId;
+    // Identical durable membership check to opening this conversation. Never
+    // accept a company or parent session supplied by the client.
+    const conversation = service.getConversation({ companyId, conversationId, principal });
+    const teamWorkspace = conversation.metadata && conversation.metadata.teamWorkspace;
+    if (teamWorkspace && (typeof authorizeTeamWorkspace !== 'function'
+        || !(await authorizeTeamWorkspace(req, teamWorkspace)))) {
+      fail('FORBIDDEN', 'company membership is required for this bot chat');
+    }
+    const copies = await listCopies({ companyId, conversationId });
+    res.set('Cache-Control', 'no-store');
+    res.status(200).json({ copies, activeCount: copies.filter((copy) => copy.state === 'starting' || copy.state === 'working').length });
+  }));
+
   router.delete('/conversations/:conversationId', handle((req, res) => {
     const { companyId, principal } = context(req);
     const result = service.deleteConversation({
@@ -222,6 +238,15 @@ function createConversationRouter({ service, attachmentStore = null, resolvePrin
       principal,
     });
     res.status(201).json({ conversation });
+  }));
+
+  // On the team's shared Mia the owner shares a chat with the team, or not.
+  router.post('/conversations/:conversationId/share', handle((req, res) => {
+    const { companyId, principal } = context(req);
+    const shared = optionalBoolean(requestBody(req).shared, 'shared');
+    if (shared === undefined) fail('INVALID_INPUT', 'shared must be a boolean');
+    const conversation = service.shareConversation({ companyId, conversationId: req.params.conversationId, principal, shared });
+    res.status(200).json({ conversation });
   }));
 
   router.get('/conversations/:conversationId/members', handle((req, res) => {

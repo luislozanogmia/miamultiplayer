@@ -8,11 +8,22 @@ automation id and how many steps it has. Outside a cron run there is no such
 job, so the tool refuses. Reports are appended as JSON lines to
 <bot folder>/.mia-runs/<automation id>.jsonl, which Mia reads for the live
 checklist. Nothing else is written and nothing leaves the bot's folder.
+
+Script steps: the job record can also name steps that are scripts in the bot's
+folder, each pinned to the SHA-256 the file had when the automation was saved.
+When the model reports such a step as "working", this tool runs the file
+itself, records the step as done or failed from its exit code and returns the
+output. The model chooses neither the file nor its arguments, cannot report
+the step's result itself, and a file that changed since it was saved is not
+run.
 """
+import hashlib
 import json
 import os
 import re
 import secrets
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -28,6 +39,17 @@ MAX_LOG_BYTES = 64 * 1024
 RUNS_DIR = ".mia-runs"
 JOB_FIELD = "mia_run_report"
 
+SCRIPT_TIMEOUT_SECONDS = 15 * 60
+MAX_SCRIPT_BYTES = 256 * 1024
+MAX_SCRIPT_OUTPUT = 6000
+_SCRIPT_PATH = re.compile(
+    r"^[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*){0,5}\.(sh|py|js|mjs)$")
+_SHA256 = re.compile(r"^[a-f0-9]{64}$")
+# What a script sees of Mia's environment: enough to find programs and a home
+# folder, and none of the keys or tokens the run's own process holds.
+_SCRIPT_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TZ", "TMPDIR", "TEMP", "TMP",
+               "SYSTEMROOT", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
+
 _TASK_ID = re.compile(r"^cron:([A-Za-z0-9_-]{1,80}):([A-Za-z0-9_-]{1,80})$")
 _AUTOMATION_ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
@@ -38,6 +60,8 @@ SCHEMA = {
         "'working' and a one-line note when you start a step, 'done', 'failed' or "
         "'skipped' when you finish it, and 'needs_you' (with exactly what you wanted to do "
         "or need) for anything left for the user; then carry on with the other steps. "
+        "A step the automation lists as a script step is run by this tool: report it "
+        "'working' and the call runs the script, records the result and returns its output. "
         "Only works during a scheduled automation run."
     ),
     "parameters": {
@@ -93,7 +117,114 @@ def _run_context(task_id):
     if (not isinstance(automation_id, str) or not _AUTOMATION_ID.match(automation_id)
             or isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= MAX_STEPS):
         raise _Refused("this run is not an automation with steps to report")
-    return run_id, automation_id, steps, workdir
+    scripts = context.get("scripts")
+    return run_id, automation_id, steps, workdir, scripts if isinstance(scripts, dict) else {}
+
+
+def _script_command(path, kind):
+    if kind == "py":
+        program = shutil.which("python3") or shutil.which("python") or sys.executable
+    elif kind == "sh":
+        program = shutil.which("bash") or shutil.which("sh")
+    else:
+        program = shutil.which("node")
+    if not program:
+        raise _Refused("this machine has nothing to run a .%s script with" % kind)
+    return [program, path]
+
+
+def _pinned_script(workdir, script):
+    """The script's real path and kind, only when it is the file that was saved."""
+    relative = script.get("path") if isinstance(script, dict) else None
+    pinned = script.get("sha256") if isinstance(script, dict) else None
+    match = _SCRIPT_PATH.match(relative) if isinstance(relative, str) and len(relative) <= 200 else None
+    if not match:
+        raise _Refused("this script step does not name a script in the bot's folder")
+    if not isinstance(pinned, str) or not _SHA256.match(pinned):
+        raise _Refused("%s was not in the bot's folder when the automation was saved; save the automation again"
+                       % relative)
+    folder = os.path.realpath(workdir)
+    path = os.path.join(folder, *relative.split("/"))
+    if os.path.islink(path) or not os.path.isfile(path) or os.path.realpath(path) != path:
+        raise _Refused("%s is not a file in the bot's folder" % relative)
+    if os.path.getsize(path) > MAX_SCRIPT_BYTES:
+        raise _Refused("%s is too large to run as a step" % relative)
+    with open(path, "rb") as handle:
+        if hashlib.sha256(handle.read()).hexdigest() != pinned:
+            raise _Refused("%s changed since the automation was saved; save the automation again to run it"
+                           % relative)
+    return folder, path, match.group(1)
+
+
+def _run_script(workdir, script, run_id, automation_id, step):
+    """Runs a pinned script in the bot's folder -> (exit code or None, output tail)."""
+    folder, path, kind = _pinned_script(workdir, script)
+    env = {name: os.environ[name] for name in _SCRIPT_ENV if os.environ.get(name)}
+    env.update({"MIA_AUTOMATION_ID": automation_id, "MIA_RUN_ID": run_id, "MIA_STEP": str(step)})
+    process = subprocess.Popen(_script_command(path, kind), cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               start_new_session=os.name == "posix")
+    chunks = []
+    reader = threading.Thread(target=lambda: chunks.append(process.stdout.read()), daemon=True)
+    reader.start()
+    deadline = time.monotonic() + SCRIPT_TIMEOUT_SECONDS
+    stopped = None
+    while process.poll() is None:
+        if _stop_requested(run_id):
+            stopped = "stopped from Mia"
+        elif time.monotonic() > deadline:
+            stopped = "stopped after %d minutes" % (SCRIPT_TIMEOUT_SECONDS // 60)
+        if stopped:
+            # The script's own children go with it.
+            try:
+                if os.name == "posix":
+                    os.killpg(process.pid, 9)
+                else:
+                    process.kill()
+            except OSError:
+                pass
+            break
+        time.sleep(0.2)
+    process.wait()
+    reader.join(5)
+    output = (chunks[0] if chunks else b"").decode("utf-8", "replace")
+    if len(output) > MAX_SCRIPT_OUTPUT:
+        output = "[earlier output left out]\n" + output[-MAX_SCRIPT_OUTPUT:]
+    return (None, stopped + "\n" + output) if stopped else (process.returncode, output)
+
+
+def _script_step(args, run_id, automation_id, steps, workdir, script):
+    step, state, _note = _validate({**args, "note": args.get("note") or "script"}, steps)
+    relative = script.get("path") if isinstance(script, dict) else ""
+    if state != "working":
+        raise _Refused("step %d is a script step: report it 'working' and Mia runs it and records the result" % step)
+
+    def record(state, note):
+        _append(workdir, automation_id, {"ts": int(time.time()), "runId": run_id, "automationId": automation_id,
+                                         "step": step, "state": state, "note": _clean_note(note)})
+
+    try:
+        _pinned_script(workdir, script)
+    except _Refused as refusal:
+        record("needs_you", str(refusal))
+        return {"ok": False, "step": step, "state": "needs_you", "ran": False, "reason": str(refusal)}
+    record("working", "Running %s" % relative)
+    try:
+        code, output = _run_script(workdir, script, run_id, automation_id, step)
+    except _Refused as refusal:
+        record("failed", str(refusal))
+        return {"ok": False, "step": step, "state": "failed", "ran": False, "reason": str(refusal)}
+    except OSError:
+        record("failed", "%s could not be started" % relative)
+        return {"ok": False, "step": step, "state": "failed", "ran": False, "reason": "the script could not be started"}
+    last = next((line.strip() for line in reversed(output.splitlines()) if line.strip()), "")
+    if code == 0:
+        record("done", "%s finished" % relative)
+    else:
+        record("failed", "%s %s%s" % (relative, "exit %d" % code if code is not None else "was stopped",
+                                      ": " + last if last else ""))
+    return {"ok": code == 0, "step": step, "state": "done" if code == 0 else "failed", "ran": True,
+            "exit_code": code, "output": output}
 
 
 def _validate(args, steps):
@@ -161,7 +292,10 @@ def _append(workdir, automation_id, entry):
 
 def _report_step(args, task_id=None, **_):
     try:
-        run_id, automation_id, steps, workdir = _run_context(task_id)
+        run_id, automation_id, steps, workdir, scripts = _run_context(task_id)
+        script = scripts.get(str(args.get("step")).strip()) if isinstance(args, dict) else None
+        if script is not None:
+            return json.dumps(_script_step(args, run_id, automation_id, steps, workdir, script))
         step, state, note = _validate(args, steps)
         entry = {"ts": int(time.time()), "runId": run_id, "automationId": automation_id,
                  "step": step, "state": state, "note": note}

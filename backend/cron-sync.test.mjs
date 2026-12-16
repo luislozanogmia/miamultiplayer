@@ -1333,7 +1333,30 @@ test('the first scheduled job sets the bot\'s guards where jobs run, once', asyn
   assert.ok(fs.existsSync(guard), 'the chat shell guard is written beside the jobs');
   assert.match(cronSync.CRON_GUARD_SCRIPT, /cron_mode"\]="approve"/, 'only ask-before-do asks, as in chat');
   assert.match(cronSync.CRON_GUARD_SCRIPT, /protected_instruction_files"\]=True/);
-  assert.match(cronSync.CRON_GUARD_SCRIPT, /"mode"\]="manual" if .*=="off"/, 'approvals off would skip every gate, so it is turned back on');
+  assert.doesNotMatch(cronSync.CRON_GUARD_SCRIPT, /manual/, 'the guard never turns a chat\'s approvals on');
+});
+
+test('the guard keeps a bot profile\'s chat approvals off and leaves the main home\'s alone', async () => {
+  const lines = cronSync.CRON_GUARD_SCRIPT.split('\n');
+  const start = lines.indexOf('a=cfg.setdefault("approvals",{})');
+  const end = lines.findIndex((line) => line.startsWith('cfg.setdefault("security"'));
+  assert.ok(start > 0 && end > start);
+  const guardApprovals = (approvals, target) => {
+    const snippet = ['import json,sys', `cfg=json.loads(${JSON.stringify(JSON.stringify({ approvals }))})`,
+      ...lines.slice(start, end), 'print(json.dumps(cfg["approvals"],sort_keys=True))'].join('\n');
+    const run = spawnSync('python3', ['-I', '-c', snippet, '', '', '', '', '', target], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout);
+  };
+  const { spawnSync } = await import('node:child_process');
+  // A bot profile as hermes-bot-profile.js writes it keeps "off" and gains cron_mode.
+  assert.deepEqual(guardApprovals({ mode: 'off' }, 'bot'), { mode: 'off', cron_mode: 'approve' });
+  // A bot profile an earlier version turned to manual is put back to off.
+  assert.deepEqual(guardApprovals({ mode: 'manual', cron_mode: 'approve' }, 'bot'), { mode: 'off', cron_mode: 'approve' });
+  // The main home's chat setting is not the guard's to change.
+  assert.deepEqual(guardApprovals({ mode: 'manual' }, ''), { mode: 'manual', cron_mode: 'approve' });
+  assert.deepEqual(guardApprovals({ mode: 'off' }, ''), { mode: 'off', cron_mode: 'approve' });
+  assert.deepEqual(guardApprovals({}, ''), { cron_mode: 'approve' });
 });
 
 test('a plugin already enabled where jobs run is not enabled again at startup', () => {
@@ -1389,6 +1412,31 @@ test('Stop asks the running run to end, finds it after a pause, and never shows 
   assert.equal(fs.existsSync(path.join(stopFolder, 'execution-gone')), false);
   assert.equal(cronSync.stopBotAutomationRun(appDb, bot, 'no-such-automation').status, 'missing');
   appDb.close();
+});
+
+test('an automation with no app choice still runs, with no connected apps', async () => {
+  const bot = stepBot(['Check the weather', 'Post it to the webhook']);
+  bot.owner = 'owner@example.com';
+  const automation = bot.automations[0];
+  const before = fs.readFileSync(jobsFile, 'utf8');
+  resetCommands();
+  setJobs([]);
+  try {
+    // The owner has an app connected, but never chose apps for this automation.
+    cronSync.setScheduledMcpAppsPolicy({ ...baseAppPolicy, approvalStatus: () => 'missing', approvalStatusForJob: () => 'missing',
+      servers: () => ({ u_asana: { url: 'https://mcp.example.test/asana' } }) });
+    await cronSync.syncBotAutomation(bot);
+    const create = readCommands().find((args) => args.includes('create'));
+    assert.ok(create, 'it is scheduled instead of waiting for an app review');
+    const jobId = bot.hermesCronJobIds[automation.id];
+    assert.deepEqual(JSON.parse(readPythonCommands().find((args) => args[2] === jobId)[3]),
+      [...cronSync.scheduledBotToolsets(), 'no_mcp'], 'and it gets no connected app');
+    setJobs([{ id: jobId, name: cronSync.jobNameFor(bot, automation), enabled: true, state: 'scheduled' }]);
+    assert.deepEqual(await cronSync.runBotAutomationNow(bot, automation.id), { status: 'started', jobId });
+  } finally {
+    cronSync.setScheduledMcpAppsPolicy(baseAppPolicy);
+    fs.writeFileSync(jobsFile, before);
+  }
 });
 
 test('Run now starts a long run and answers at once instead of waiting for it to finish', async () => {
@@ -1477,6 +1525,9 @@ test('moving an approved automation to its app profile pauses the old shared job
     const restriction = readPythonCommands().find((args) => args[2] === 'replacement-id');
     assert.ok(restriction);
     assert.ok(JSON.parse(restriction[3]).includes('u_asana'));
+    const guard = readAllPythonCommands().filter((args) => args[1] === cronSync.CRON_GUARD_SCRIPT);
+    assert.equal(guard.length, 1, 'the app profile gets its guards once');
+    assert.equal(guard[0].at(-1), 'bot', 'the bot apps profile is also a bot chat profile, so its approvals stay off');
   } finally {
     cronSync.setScheduledMcpAppsPolicy(baseAppPolicy);
     setJobs([]);
