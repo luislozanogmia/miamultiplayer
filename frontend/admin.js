@@ -1057,6 +1057,24 @@
 
   function initBrowser(win){
     var doc = win.document;
+    // On a phone each table row is drawn as a stacked card, so every cell
+    // carries its column's name for the stylesheet to print beside it.
+    function labelTableCells(){
+      Array.prototype.forEach.call(doc.querySelectorAll('table.admin-table'), function(table){
+        var heads = Array.prototype.map.call(table.querySelectorAll('thead th'), function(th){ return th.textContent.trim(); });
+        Array.prototype.forEach.call(table.querySelectorAll('tbody tr'), function(row){
+          if(row.children.length !== heads.length) return;
+          Array.prototype.forEach.call(row.children, function(cell, index){
+            if(heads[index] && cell.getAttribute('data-label') !== heads[index]) cell.setAttribute('data-label', heads[index]);
+          });
+        });
+      });
+    }
+    var adminMain = doc.querySelector('.admin-main');
+    if(adminMain && typeof win.MutationObserver === 'function'){
+      new win.MutationObserver(labelTableCells).observe(adminMain, {childList: true, subtree: true, characterData: true});
+      labelTableCells();
+    }
     var toastTimer = null;
     var usersState = {
       items: [],
