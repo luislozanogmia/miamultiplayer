@@ -1,0 +1,32 @@
+--- browser.cjs
++++ browser.cjs
+@@ -2148,7 +2148,13 @@
+       for (let attempt = 0; attempt < 40; attempt += 1) {
+         await mirrorDrain();
+         if (mirror.seq > after || after === 0 || after < mirror.base - 1) break;
+-        await new Promise(resolve => setTimeout(resolve, 25));
++        await new Promise(resolve => {
++ const bridge=globalThis.miaClickWake;
++ if(!bridge)return setTimeout(resolve,25);
++ const finish=()=>{clearTimeout(timer);bridge.resume=null;resolve()};
++ const timer=setTimeout(finish,performance.now()<bridge.until?3:25);
++ bridge.resume=finish;
++ });
+       }
+       return { ...(await mirrorSince(after)), width: viewer.size ? viewer.size.width : 0, height: viewer.size ? viewer.size.height : 0 };
+     }
+@@ -4873,7 +4879,13 @@
+     state,
+     work: { execute: executeActorOperation, validate: validateActorOperation, actors: publicActors },
+     execute: executeActorOperation, validate: validateActorOperation,
+-    shortcut: runShortcut, protocol: protocolCommand, persist: persistTabs, viewer: viewerCall, sleepIdleTabs,
++    shortcut: runShortcut, protocol: protocolCommand, persist: persistTabs, viewer: viewerCall,
++    visiblePage() {
++      const tab = active();
++      if (!visible || coveredForMenu || disposed || !tab?.view?.getVisible() || tab.error || !tab.url ||
++          tab.view.webContents.isDestroyed() || !/^https?:/.test(tab.view.webContents.getURL())) return null;
++      return tab.view;
++    }, sleepIdleTabs,
+     actors: publicActors,
+     prepareToClose: captureMediaState, clearData,
+     prepareAttachment: attachmentAccess.prepare, openLink,

@@ -1,0 +1,16 @@
+{
+  "dependencies": {
+    "@novnc/novnc": "1.7.0",
+    "esbuild": "0.28.2",
+    "playwright-core": "1.66.0",
+    "ws": "8.23.2"
+  },
+  "name": "mia-browser-hybrid-lab",
+  "type": "module",
+  "scripts": {
+    "test": "./run.sh smoke",
+    "frames": "./run.sh frames",
+    "preview": "./run.sh preview"
+  },
+  "private": true
+}

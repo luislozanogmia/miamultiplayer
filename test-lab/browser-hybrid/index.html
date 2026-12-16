@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mia · Motion lab</title
+  ><link href="/rr.css" rel="stylesheet" />
+  <style>
+    html,
+    body {
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #181818;
+      color: white;
+      font: 13px system-ui;
+    }
+    header {
+      height: 38px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 0 14px;
+      background: #191919;
+    }
+    b {
+      font-size: 14px;
+    }
+    button {
+      cursor: pointer;
+      border: 1px solid #666;
+      border-radius: 6px;
+      background: #272727;
+      color: white;
+      padding: 4px 10px;
+      font: inherit;
+    }
+    button:hover {
+      background: #454545;
+    }
+    #mode {
+      background: white;
+      color: #181818;
+    }
+    #status {
+      margin-left: auto;
+      color: #ddd;
+    }
+    #pixel {
+      height: calc(100% - 38px);
+    }
+    #stage {
+      position: fixed;
+      overflow: hidden;
+      transform-origin: 0 0;
+      background: white;
+      color: black;
+    }
+    iframe {
+      border: none;
+      display: block;
+    }
+    .replayer-mouse {
+      display: none !important;
+    }
+    .replayer-wrapper {
+      transform-origin: 0 0;
+    }
+    @media (max-width: 600px) {
+      header {
+        font-size: 11px;
+        gap: 5px;
+        padding: 0 5px;
+      }
+      b {
+        display: none;
+      }
+    }
+  </style>
+  <header>
+    <b>Mia · Motion lab</b><button id="labs">Mia Labs</button><button id="multi">Mia Multiplayer</button
+    ><button id="practice">Wikipedia</button><span id="status">Connecting…</span
+    ><button id="mode">Pixel view</button>
+  </header>
+  <div id="pixel"></div>
+  <div id="stage" hidden><div id="root"></div></div>
+  <script src="/rr.js"></script>
+  <script type="module" src="/app.js"></script>
+</html>
