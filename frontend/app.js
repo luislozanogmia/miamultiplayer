@@ -7452,6 +7452,7 @@
       continuePressed: !!(event.metadata && event.metadata.continueCard === true) && event.senderType !== 'agent',
       nativeWorking: !!(event.metadata && event.metadata.progress === true && event.metadata.status === 'working'),
       nativeDiagnostic: !!(event.metadata && event.metadata.diagnostic === true),
+      reasoningBoosted: (event.senderType === 'agent' || event.senderType === 'bot') && !!(event.metadata && event.metadata.reasoningBoosted === true),
       askBeforeDo: event.metadata && event.metadata.askBeforeDo && typeof event.metadata.askBeforeDo === 'object' ? event.metadata.askBeforeDo : null,
       botMcpSuggestion: event.senderType === 'agent' && event.senderId === 'gateway' && event.metadata
         && event.metadata.mcpAppSuggestion && typeof event.metadata.mcpAppSuggestion === 'object' ? event.metadata.mcpAppSuggestion : null,
@@ -9389,6 +9390,11 @@
     if(!checklist || !checklist.startedAt) return '';
     var when = automationRunTime(checklist.startedAt);
     var progress = checklist.runStatus === 'claimed' || checklist.runStatus === 'running' ? 'This run' : 'Last run';
+    // A failed run says so and why, instead of only how many steps got done.
+    if(checklist.runStatus === 'failed'){
+      return '<p class="automations-note automations-run-failed">' + esc('Last run' + (when ? ' started ' + when : '') + ' failed · ' + checklist.done + ' of ' + checklist.total + ' steps done') + '</p>' +
+        (checklist.failure ? '<p class="automations-note automations-run-failed">' + esc(checklist.failure) + '</p>' : '');
+    }
     return '<p class="automations-note">' + esc(progress + (when ? ' started ' + when : '') + ' · ' + checklist.done + ' of ' + checklist.total + ' steps done') + '</p>';
   }
   function automationsDetailHtml(row, automation, bot, editing){
@@ -9434,8 +9440,11 @@
     } else {
       body = '<p class="automations-note">No steps yet. Use the pencil to add the steps this automation should follow.</p>';
     }
+    // The polled checklist carries the newest delivery time; the bot record
+    // only covers automations without steps and can be older.
     var delivery = bot && bot.hermesCronDeliveries && bot.hermesCronDeliveries[automation.id];
-    var last = delivery && delivery.deliveredAt ? '<p class="automations-note">Last result posted ' + esc(new Date(delivery.deliveredAt).toLocaleString([], {dateStyle:'medium', timeStyle:'short'})) + '</p>' : '';
+    var deliveredAt = (checklist && checklist.lastResultAt) || (delivery && delivery.deliveredAt);
+    var last = deliveredAt ? '<p class="automations-note">Last result posted ' + esc(new Date(deliveredAt).toLocaleString([], {dateStyle:'medium', timeStyle:'short'})) + '</p>' : '';
     function icon(id, label, svg, extra){
       return '<button type="button" class="automations-run-now' + (extra && extra.cls ? ' ' + extra.cls : '') + '" id="' + id + '" title="' + esc(extra && extra.title || label) + '" aria-label="' + esc(label) + '"' +
         (extra && extra.pressed !== undefined ? ' aria-pressed="' + (extra.pressed ? 'true' : 'false') + '"' : '') + (extra && extra.disabled ? ' disabled' : '') + '><svg viewBox="0 0 20 20" aria-hidden="true">' + svg + '</svg></button>';
@@ -9530,8 +9539,7 @@
       };
       api('/api/bots/' + encodeURIComponent(found.bot.id) + '/automations/' + encodeURIComponent(found.automation.id) + '/run-now', {method:'POST', body:{}}).then(function(res){
         if(res.status !== 200 || !res.data || res.data.status !== 'started'){
-          var reason = res.data && res.data.reason === 'app_review_required' ? 'Review this automation\u2019s connected apps and save, then run it.'
-            : res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
+          var reason = res.data && res.data.status === 'off' ? 'Turn on this automation before running it.'
             : res.data && res.data.status === 'missing' ? 'Mia could not find its scheduled run. Save the automation again.'
               : res.data && (res.data.message || res.data.error) || 'Could not start this automation.';
           startFailed(reason);
@@ -13489,8 +13497,8 @@
       Promise.resolve(openTeamMiaChat()).then(function(){
         var roomId = chatWs.activeRoomId;
         if(!roomId || chatWs.activeKind !== 'agent') return showBenchToast('Open your chat with Mia to review scheduled automations.');
-        sendNativeConversationEvent('Review connected-app access for my ' + count + ' paused scheduled '
-          + (count === 1 ? 'automation' : 'automations') + ' in this workspace and suggest which apps each needs. '
+        sendNativeConversationEvent('Review connected-app access for my ' + count + ' scheduled '
+          + (count === 1 ? 'automation' : 'automations') + ' that run without apps in this workspace and suggest which apps each needs. '
           + 'I will choose and approve them.', null, null, roomId, {automationAppReview: true});
       });
       return;
@@ -13502,8 +13510,8 @@
     Promise.resolve(selectAgentRoom(mia)).then(function(){
       var roomId = chatWs.activeRoomId;
       if(!roomId || chatWs.activeKind !== 'agent') return showBenchToast('Open your chat with Mia to review scheduled automations.');
-      sendNativeConversationEvent('Review connected-app access for my ' + count + ' paused scheduled '
-        + (count === 1 ? 'automation' : 'automations') + ' and suggest which apps each needs. '
+      sendNativeConversationEvent('Review connected-app access for my ' + count + ' scheduled '
+        + (count === 1 ? 'automation' : 'automations') + ' that run without apps and suggest which apps each needs. '
         + 'I will choose and approve them.', null, null, roomId, {automationAppReview: true});
     });
   }
@@ -14345,10 +14353,13 @@
     // .chat-msg-react-add), so it follows the bubble's width; a message with
     // no text bubble keeps it on the message body.
     var hasBubble = !!(text || driveDisplay.files.length);
+    // The agent checked the request's structure before answering. Only the
+    // fact is shown; the check itself never reaches the chat.
+    var boostHtml = m.reasoningBoosted && !isHuman && !m.deleted ? '<div class="chat-msg-boost">Reasoning boosted</div>' : '';
     var reactAddHtml = canReactToMessage(m) ? '<button type="button" class="chat-msg-react-add" data-react-add title="Add a reaction" aria-label="Add a reaction"><svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><path d="M6.8 11.8c.8 1.3 1.9 2 3.2 2s2.4-.7 3.2-2"/><path d="M7.5 7.8v.4M12.5 7.8v.4"/></svg></button>' : '';
     return '<div class="chat-msg-row' + (visuallyGrouped ? ' grouped' : '') + (m.pending ? ' pending' : '') + (directRoom ? ' is-direct' : '') + (opts.inThread ? ' in-thread' : '') + (isOwnHuman ? ' is-you' : '') + '" data-event-id="' + esc(m.id) +
       '" data-can-thread="' + (showThreadAction ? '1' : '') + '" data-can-delete="' + (showDeleteAction ? '1' : '') + '" data-can-edit="' + (showEditAction ? '1' : '') + '">' + markCol +
-      '<div class="chat-msg-body">' + head + (visuallyGrouped ? copyHtml : '') + (hasBubble ? '<div class="chat-msg-text' + (isActivity ? ' chat-msg-activity' : '') + messageClass + '">' + messageHtml + reactAddHtml + '</div>' : '') + mediaHtml + retryHtml + (m.hubAuthor ? '' : chatMsgExtras(m)) + (m.reactions ? window.MiaEmoji.reactionsHtml(m.reactions, reactionSelf(m), esc, canReactToMessage(m)) : '') + (opts.footerHtml || '') + (hasBubble ? '' : reactAddHtml) + '</div></div>';
+      '<div class="chat-msg-body">' + head + (visuallyGrouped ? copyHtml : '') + (hasBubble ? '<div class="chat-msg-text' + (isActivity ? ' chat-msg-activity' : '') + messageClass + '">' + messageHtml + reactAddHtml + '</div>' : '') + mediaHtml + boostHtml + retryHtml + (m.hubAuthor ? '' : chatMsgExtras(m)) + (m.reactions ? window.MiaEmoji.reactionsHtml(m.reactions, reactionSelf(m), esc, canReactToMessage(m)) : '') + (opts.footerHtml || '') + (hasBubble ? '' : reactAddHtml) + '</div></div>';
   }
 
   // One copy button per message, in its header (or floating at the top of a

@@ -460,6 +460,10 @@ function ensureCronPlugin(plugin, profile = 'default') {
 // floor still blocks catastrophic ones), so the one gate is ask-before-do:
 // when it is on, a blocked action asks in the bot's chat or becomes a "needs
 // you" step (ask-before-do.js decide); when it is off, the run just does it.
+// A bot's apps profile is also the one its chats run in, so there the chat's
+// own approvals stay off as hermes-bot-profile.js writes them: Mia cannot
+// answer a Hermes approval prompt, so "manual" withdrew every flagged command.
+// In a scheduled run cron_mode decides, the same with either chat setting.
 // Google's server is the one in the bot's chat (hermes-bot-profile.js); it
 // carries no credential, which the gateway sends over the MCP pipe.
 const cronGuardsReady = new Map();
@@ -470,7 +474,7 @@ const CRON_GUARD_SCRIPT = [
   'cfg=load_config() or {}',
   'a=cfg.setdefault("approvals",{})',
   'a["cron_mode"]="approve"',
-  'a["mode"]="manual" if str(a.get("mode") or "").lower()=="off" else (a.get("mode") or "manual")',
+  'len(sys.argv)>6 and sys.argv[6]=="bot" and a.update({"mode":"off"})',
   'cfg.setdefault("security",{})["protected_instruction_files"]=True',
   'g=sys.argv[1] if len(sys.argv)>1 else ""',
   't=cfg.setdefault("terminal",{})',
@@ -506,7 +510,8 @@ function ensureCronGuards(profile = 'default') {
       const google = googleWorkspaceMcpServer();
       await new Promise((resolve, reject) => {
         execFile(requiredConfiguredExecutable('HERMES_PYTHON', HERMES_PYTHON), ['-c', CRON_GUARD_SCRIPT, guardPath, String(COMPRESSION_THRESHOLD_TOKENS), google ? JSON.stringify(google) : '',
-          '', profile === 'default' ? require('./mcp-apps').SERVER_PREFIX : ''], {
+          '', profile === 'default' ? require('./mcp-apps').SERVER_PREFIX : '',
+          require('./hermes-bot-profile').BOT_HERMES_PROFILES.includes(profile) ? 'bot' : ''], {
           timeout: 30000,
           maxBuffer: 1024 * 1024,
           cwd: requiredConfiguredPath('HERMES_AGENT_ROOT', HERMES_AGENT_ROOT, { mustExist: true, directory: true }),
@@ -531,8 +536,9 @@ function setScheduledMcpAppsPolicy(policy) {
     && typeof policy.approvalStatus === 'function' && typeof policy.approvalStatusForJob === 'function'
     && typeof policy.serverPrefix === 'string' && policy.serverPrefix ? policy : null;
 }
-const hasScheduledAppApproval = (bot, automation) => scheduledMcpAppsPolicy
-  && scheduledMcpAppsPolicy.approvalStatus(bot, automation) === 'valid';
+// The owner's app choice only adds apps. Without one an automation still runs,
+// with no connected apps (scheduledJobToolsets lists no_mcp), so one that needs
+// none never waits for a review nobody can make.
 // After an app is added, removed or signed in to: rewrite the home config's
 // apps. Hermes reads them when its gateway next starts (Mia restarts it then).
 function refreshScheduledMcpApps() {
@@ -913,7 +919,6 @@ async function runBotAutomationNow(bot, automationId) {
   const automation = botAutomations(bot).find((item) => item.id === automationId);
   if (!automation) return { status: 'missing' };
   if (automation.enabled !== true) return { status: 'off' };
-  if (!hasScheduledAppApproval(bot, automation)) return { status: 'off', reason: 'app_review_required' };
   // The lookup stamps job ids onto the bot it is given; keep the caller's copy unchanged.
   const lookup = migrateBotAutomations(JSON.parse(JSON.stringify(bot)));
   const job = resolveOwnedAutomationJob(lookup, automation, readHermesJobs(), null, false);
@@ -995,7 +1000,7 @@ async function syncOneBotAutomation(bot, automation, registry, allowLegacy, exis
   const targetProfile = cronProfileFor(bot, automation);
   const prompt = jobPromptFor(bot, automation, options);
   const schedulerOffset = prompt && automation.enabled && Number.isInteger(automation.utcOffsetMinutes) ? await schedulerUtcOffsetMinutes() : 0;
-  const expr = prompt && hasScheduledAppApproval(bot, automation) ? automationToCronExpr(automation, schedulerOffset) : null;
+  const expr = prompt ? automationToCronExpr(automation, schedulerOffset) : null;
   const name = jobNameFor(bot, automation);
   // Mia owns the conversation event store; external delivery targets are
   // intentionally not selected here. The native event sink will consume
@@ -1374,6 +1379,7 @@ function listUndeliveredBotCronResults(conn) {
                 + (row?.content?.trim().startsWith('This turn did not complete.')
                   ? ' Some actions may already have run; verify their effects before retrying.' : ''),
               artifacts: [],
+              failed: true,
             });
           }
           continue;
@@ -1452,8 +1458,7 @@ function listActiveBotCronRuns(conn, options = {}) {
         if (!jobId) continue;
         const job = registry.byId.get(jobId) || null;
         if (!jobOwnedByAutomation(job, bot, automation, true)) continue;
-        const paused = !automationToCronExpr(automation) || !jobPromptFor(bot, automation)
-          || !hasScheduledAppApproval(bot, automation) || jobIsPaused(job);
+        const paused = !automationToCronExpr(automation) || !jobPromptFor(bot, automation) || jobIsPaused(job);
         if (paused && !options.includePaused) continue;
         const latest = statementFor(profileForJobId(registry, jobId));
         const row = latest ? latest.get(jobId) : null;
@@ -1523,8 +1528,9 @@ function readRunReports(directory, automationId) {
 // state for the run, the step the bot is on now, and an open "needs you".
 // Steps run one at a time: the current step is the most recent `working`
 // report whose step has not been finished since. A finished run's unreported
-// steps read "unreported" so a silent skip is visible.
-function automationChecklist(steps, reports, run, untilMs) {
+// steps read "unreported" so a silent skip is visible. A failed run carries
+// the same plain reason its chat message gives, so the page says why.
+function automationChecklist(steps, reports, run, untilMs, context = {}) {
   const startedMs = hermesTimestampMs(run && run.startedAt);
   const finished = !!run && ['completed', 'failed', 'unknown'].includes(run.status);
   const latest = new Map();
@@ -1559,6 +1565,8 @@ function automationChecklist(steps, reports, run, untilMs) {
     runStatus: run ? run.status : null,
     startedAt: run ? run.startedAt : null,
     finishedAt: run ? run.finishedAt || null : null,
+    failure: run && run.status === 'failed'
+      ? cronFailureMessage(context.bot, run.error, context.automation, context.job || {}) : null,
     steps: items,
     current,
     done: items.filter((item) => item.state === 'done' || item.state === 'skipped').length,
@@ -1571,7 +1579,7 @@ function automationChecklist(steps, reports, run, untilMs) {
 function listAutomationChecklists(conn) {
   const registry = readHermesJobs();
   return withCronStatements(cronExecutionsDb, ['executions'],
-      `SELECT id AS executionId, status,
+      `SELECT id AS executionId, status, error,
               coalesce(started_at, claimed_at) AS startedAt, finished_at AS finishedAt
          FROM executions
         WHERE job_id = ?
@@ -1586,10 +1594,15 @@ function listAutomationChecklists(conn) {
         const latest = statementFor(profileForJobId(registry, jobId));
         const run = latest ? latest.get(jobId) : null;
         if (!run) continue;
+        const delivery = bot.hermesCronDeliveries && bot.hermesCronDeliveries[automation.id];
         results.push({
           bot,
           automationId: automation.id,
-          ...automationChecklist(steps, readRunReports(botRunReportsDirectory(bot), automation.id), run),
+          // Read fresh on every poll, so the page's "last result" follows each
+          // run instead of the bot record the page loaded earlier.
+          lastResultAt: (delivery && delivery.deliveredAt) || null,
+          ...automationChecklist(steps, readRunReports(botRunReportsDirectory(bot), automation.id), run, NaN,
+            { bot, automation, job: registry.byId.get(jobId) }),
         });
       }
     }
@@ -1616,7 +1629,7 @@ function automationRunChecklistSince(bot, automationId, sinceMs) {
   if (!jobId) return null;
   const registry = readHermesJobs();
   const runs = withCronStatements(cronExecutionsDb, ['executions'],
-      `SELECT id AS executionId, status, claimed_at AS claimedAt,
+      `SELECT id AS executionId, status, error, claimed_at AS claimedAt,
               coalesce(started_at, claimed_at) AS startedAt, finished_at AS finishedAt
          FROM executions
         WHERE job_id = ?
@@ -1633,7 +1646,7 @@ function automationRunChecklistSince(bot, automationId, sinceMs) {
     startedMs: hermesTimestampMs(runs[index].startedAt) || null,
     finishedMs: hermesTimestampMs(runs[index].finishedAt) || null,
     ...automationChecklist(steps, readRunReports(botRunReportsDirectory(bot), automation.id), runs[index],
-      next ? hermesTimestampMs(next.claimedAt) : NaN),
+      next ? hermesTimestampMs(next.claimedAt) : NaN, { bot, automation, job: registry.byId.get(jobId) }),
   };
 }
 

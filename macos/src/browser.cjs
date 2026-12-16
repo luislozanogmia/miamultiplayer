@@ -1691,7 +1691,11 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
     const unavailable = () => protocolError("BROWSER_ACTOR_UNAVAILABLE",
       "Mia could not verify this browser session. Retry from Mia. Background or scheduled sessions without a verified mapped identity cannot use the browser.");
     if (typeof sessionId !== "string" || !sessionId.trim() || sessionId.trim().length > 200
-        || typeof options.resolveActor !== "function") throw unavailable();
+        || typeof options.resolveActor !== "function") {
+      // The resolver logs its own refusals; this one never reaches it.
+      log(`browser actor refused: ${typeof options.resolveActor !== "function" ? "no resolver" : "request carried no session"}`);
+      throw unavailable();
+    }
     let actor;
     try { actor = await options.resolveActor(sessionId.trim()); }
     catch (_) { throw unavailable(); }

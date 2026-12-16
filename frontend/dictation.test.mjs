@@ -64,7 +64,7 @@ test('the speech model is only downloaded after an explicit yes', async () => {
   const routes = { '/api/speech/status': [200, { binaryReady: true, modelReady: false, model: 'ggml-base.bin' }], '/api/speech/model': [200, {}] };
   const asked = [], no = engineWith(routes);
   assert.equal(await no.engine.ready({ confirm: (text) => { asked.push(text); return false; } }), false);
-  assert.match(asked[0], /never uploaded/);
+  assert.match(asked[0], /goes only to your own Mia/);
   assert.deepEqual(no.calls.map(([path]) => path), ['/api/speech/status']);
   const yes = engineWith(routes);
   let downloading = 0;

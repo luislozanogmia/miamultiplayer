@@ -40,6 +40,8 @@ async function harness(t) {
     res.json({ bot: state.bot });
   });
   app.delete('/api/bots/:id', (req, res) => { state.archived.push(req.params.id); res.json({ ok: true }); });
+  state.runs = [];
+  app.post('/api/bots/:id/automations/:automationId/run-now', (req, res) => { state.runs.push(req.params.automationId); res.json({ status: 'started', jobId: 'job-1' }); });
   app.get('/api/automations/active', (_req, res) => res.json({ runs: [], checklists: [{ botId: 'b1', automationId: 'a1', status: 'failed' }] }));
   app.get('/api/conversations/:id', (req, res) => res.json({ conversation: { id: req.params.id, type: 'channel', title: 'Ops' } }));
   app.get('/api/conversations/:id/members', (_req, res) => res.json({ members: state.members }));
@@ -138,6 +140,10 @@ test('an automation is a card until accepted, and runs directly with trust on', 
   assert.equal(asked.status, 200, JSON.stringify(asked.data));
   assert.equal(asked.data.result.proposed, true);
   assert.equal(state.botPuts.length, 0);
+  assert.equal(state.cards.get(asked.data.result.event_id).details[0], 'Schedule: Every day at 09:00');
+  const hourly = await call('automation_propose', { bot_id: 'b1', automation: { ...AUTOMATION, schedule: { frequency: 'interval', intervalMinutes: 60 } } });
+  assert.equal(state.cards.get(hourly.data.result.event_id).details[0], 'Schedule: Every hour', 'an interval names its unit');
+  state.cards.delete(hourly.data.result.event_id);
   const accepted = await post(`/api/mia-app/proposals/${asked.data.result.event_id}`, { decision: 'accept' });
   assert.equal(accepted.status, 200, JSON.stringify(accepted.data));
   assert.equal(state.bot.automations.length, 2);
@@ -150,6 +156,20 @@ test('an automation is a card until accepted, and runs directly with trust on', 
   assert.equal(direct.data.result.proposed, undefined);
   assert.equal(state.bot.automations.length, 3);
   assert.equal((await get('/api/mia-app/activity')).activity[0].via, 'trusted');
+});
+
+test('Mia runs an automation once only after the person accepts the card', async t => {
+  const { call, post, state } = await harness(t);
+  const asked = await call('automation_run_propose', { bot_id: 'b1', automation_id: 'a1' });
+  assert.equal(asked.status, 200, JSON.stringify(asked.data));
+  assert.equal(asked.data.result.proposed, true);
+  assert.deepEqual(state.runs, [], 'nothing runs before the card is accepted');
+  const accepted = await post(`/api/mia-app/proposals/${asked.data.result.event_id}`, { decision: 'accept' });
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.data));
+  assert.deepEqual(state.runs, ['a1']);
+  state.bot.automations[0].enabled = false;
+  assert.equal((await call('automation_run_propose', { bot_id: 'b1', automation_id: 'a1' })).status, 409, 'an automation that is off asks to resume first');
+  assert.equal((await call('automation_run_propose', { bot_id: 'b1', automation_id: 'nope' })).status, 404);
 });
 
 test('having just read a page forces a card that names it, even with trust on', async t => {

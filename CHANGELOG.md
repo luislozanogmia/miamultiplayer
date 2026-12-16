@@ -10,7 +10,16 @@ automatically through the in-app updater.
 ## [Unreleased]
 
 ### Added
+- Mia and every bot can check the structure of a request (what depends on what, what conflicts, which limits apply) with a pre-reasoning engine that runs on your computer, before they answer. A reply that used it shows a small "Reasoning boosted" label; the check itself is never shown. The check stays off until the installers ship the engine.
+- Mia can run a saved automation once to test it, after you accept her card.
 - An automation step can be a script. A step written `run: <file>` names a script in the bot's folder (`.sh`, `.py`, `.js` or `.mjs`). During a run Mia runs that file herself and marks the step done or failed from its exit code, so the step happens the same way every time. Mia runs only the script as it was when the automation was saved; a script changed since then waits for the person.
+
+### Fixed
+- An automation that needs no connected app runs on its schedule and with Run now, even when you have apps connected. Until you choose apps for it, it runs without any, instead of waiting paused for an app review while showing Active.
+- Repeating schedules read "Every hour" or "Every 2 hours" instead of "interval 60".
+- An automation whose last run failed says so on its page, with the reason in plain words (for example, a model connection that was rejected), instead of only "0 of 1 steps done". "Last result posted" now updates after each run without reopening the page.
+- A bot with apps no longer stops on commands like `printf x | python3` in its chat with "approval was withdrawn". Setting up scheduled runs had turned that bot profile's chat approvals from off to manual since 0.3.13; Mia now keeps them off and puts back any profile left on manual.
+- An Anthropic key that starts with `sk-ant-usr` works. Mia's agent sent it as a Claude subscription sign-in, and Anthropic answered "credit balance is too low"; it is now sent as an API key.
 
 ## [0.3.17] — 2026-12-11
 
