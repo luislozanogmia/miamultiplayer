@@ -1,0 +1,8 @@
+{
+  "name": "@mia-lab/browser-reads",
+  "version": "0.0.1-lab.0",
+  "private": true,
+  "main": "index.cjs",
+  "files": ["index.cjs", "vendor"],
+  "license": "MIT"
+}

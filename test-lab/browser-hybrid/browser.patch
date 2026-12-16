@@ -1,8 +1,6 @@
 --- browser.cjs
 +++ browser.cjs
-@@ -2148,7 +2148,13 @@
-       for (let attempt = 0; attempt < 40; attempt += 1) {
-         await mirrorDrain();
+@@ -2150,3 +2150,9 @@
          if (mirror.seq > after || after === 0 || after < mirror.base - 1) break;
 -        await new Promise(resolve => setTimeout(resolve, 25));
 +        await new Promise(resolve => {
@@ -13,11 +11,28 @@
 + bridge.resume=finish;
 + });
        }
-       return { ...(await mirrorSince(after)), width: viewer.size ? viewer.size.width : 0, height: viewer.size ? viewer.size.height : 0 };
+@@ -2312,3 +2318,3 @@
+
+-  async function protocolRead(tab, params) {
++  async function protocolRead(tab, params, identity) {
+     const maxChars = boundedInteger(params.max_chars, 4000, 1, MAX_PROTOCOL_PAGE_TEXT);
+@@ -2341,2 +2347,6 @@
+       }
++      if (params.mode === "changes" && options.readChanges) {
++        return options.readChanges({ tab, params, identity, execute: readOnlyScript, error: protocolError });
++      }
++      if (params.mode !== undefined && params.mode !== "full") return Promise.reject(protocolError("INVALID_MODE", "Unsupported read mode."));
+       result = await protocolScript(tab, script);
+@@ -3078,2 +3088,3 @@
+       };
++      if (options.readChanges) status.capabilities = ["read_changes_v1"];
+       if (actor) status.your_tabs = ownedTabs.length;
+@@ -3214,3 +3225,3 @@
+       if (actor && !botOwnsTab(actor, tab)) throw protocolError("TAB_NOT_FOUND", "This tab is no longer assigned to this bot.");
+-      return protocolRead(tab, params);
++      return protocolRead(tab, params, [params.actor_id, actor?.botId, actorSession]);
      }
-@@ -4873,7 +4879,13 @@
-     state,
-     work: { execute: executeActorOperation, validate: validateActorOperation, actors: publicActors },
+@@ -4875,3 +4886,9 @@
      execute: executeActorOperation, validate: validateActorOperation,
 -    shortcut: runShortcut, protocol: protocolCommand, persist: persistTabs, viewer: viewerCall, sleepIdleTabs,
 +    shortcut: runShortcut, protocol: protocolCommand, persist: persistTabs, viewer: viewerCall,
@@ -28,5 +43,3 @@
 +      return tab.view;
 +    }, sleepIdleTabs,
      actors: publicActors,
-     prepareToClose: captureMediaState, clearData,
-     prepareAttachment: attachmentAccess.prepare, openLink,

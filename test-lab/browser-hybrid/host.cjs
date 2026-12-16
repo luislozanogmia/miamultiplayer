@@ -25,7 +25,15 @@ app
       w,
       () => 'null',
       () => {},
-      { mirrorScriptPath: path.resolve(__dirname, '../../frontend/vendor/rrweb/rrweb.umd.min.js') },
+      {
+        readChanges: require(path.join(t, 'reads'))(),
+        // Only the local smoke fixture has test identities. No protocol listener.
+        resolveActor:
+          process.env.HYBRID === 'smoke'
+            ? (id) => (['fixture-a', 'fixture-b'].includes(id) ? { kind: 'mia', workspace: 'solo' } : null)
+            : undefined,
+        mirrorScriptPath: path.resolve(__dirname, '../../frontend/vendor/rrweb/rrweb.umd.min.js'),
+      },
     );
     await w.loadURL('data:text/html,<title>Mia browser lab</title>');
     const origin = 'http://127.0.0.1:16915';

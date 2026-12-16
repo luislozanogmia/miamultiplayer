@@ -30,3 +30,7 @@ The frame test sends fixed inputs and samples pixel markers on virtual X display
 | Animation from source frame | — | 17.1 / 23.3 | 176/180 |
 
 One local run. Sampling can miss short-lived markers. Animation checks endpoints and reports observed frames. Its 97.8% delivery falls below the 99% target. These measurements exclude WAN latency and physical display scanout and do not establish image similarity.
+
+## Incremental bot reads
+
+The launcher packs the [private Electron adapter](reads/README.md) and loads the extracted archive into the disposable browser. The smoke test compares ordinary reads with incremental reads on a 100-record synthetic page. It checks separate test sessions, foreground and background reads, editing, removal, errors and recovery. The two fixture identities exist only during the smoke test. No external automation endpoint is exposed.

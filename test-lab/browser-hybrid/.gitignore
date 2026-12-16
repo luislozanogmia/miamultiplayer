@@ -2,3 +2,4 @@ node_modules/
 frames/trace.json
 frames/passive.json
 *.log
+reads/*.tgz

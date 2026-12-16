@@ -60,6 +60,7 @@ async function until(check, label) {
       console.log('local', text, await state(), await p.evaluate(() => miaFeedback()));
     }
     await local('first@mia');
+    assert.equal(await get('monitor'), 'checked');
     if (process.env.LAB_SCREENSHOTS) await p.screenshot({ path: 'hybrid.png' });
     // Keep scroll, clicks and edits in order, including a rapid reversal.
     for (const dy of [47, 57, 23, 41, -30, -56, -11]) await p.mouse.wheel(0, dy);
@@ -90,6 +91,7 @@ async function until(check, label) {
     await until(async () => (await state()).value === 'test@', 'native typing');
     if (process.env.LAB_SCREENSHOTS) await p.screenshot({ path: 'native.png' });
     console.log('native animation and typing passed');
+    assert.equal(await get('monitor'), 'checked');
     await p.mouse.move(420, 425);
     await p.mouse.wheel(0, 5);
     await p.waitForTimeout(500);

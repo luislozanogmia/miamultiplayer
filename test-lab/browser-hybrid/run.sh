@@ -25,6 +25,9 @@ mkdir -p "$t/macos"
 cp -R ../../macos/src "$t/macos/"
 ln -s "$PWD/../../frontend" "$t/frontend"
 patch --batch --fuzz=0 "$t/macos/src/browser.cjs" < browser.patch
+mkdir "$t/reads"
+(cd reads && npm pack --offline --ignore-scripts --silent --pack-destination "$t" >/dev/null)
+tar -xzf "$t"/mia-lab-browser-reads-*.tgz -C "$t/reads" --strip-components=1
 node build.cjs
 touch "$XAUTHORITY"
 start_display(){
