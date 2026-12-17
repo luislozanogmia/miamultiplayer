@@ -227,6 +227,10 @@ const CLERK_CONFIG = resolveClerkConfig(desktopClerkEnvironment());
 const CLERK_ISSUER_ORIGIN = CLERK_CONFIG.issuerOrigin;
 const CLERK_OAUTH_CALLBACK_ORIGIN = CLERK_CONFIG.oauthCallbackOrigin;
 
+// A cloud machine has no graphics device. Chrome's software fallback there
+// crashes under page captures and, after three crashes, takes Mia down with it.
+if (process.platform === "linux" && !fs.existsSync("/dev/dri")) app.disableHardwareAcceleration();
+
 // Development and packaged launches deliberately share Mia's user-data
 // directory. Use Electron's process-wide lock so they cannot create competing
 // renderer/GPU trees against that same profile.
