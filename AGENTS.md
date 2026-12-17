@@ -96,29 +96,23 @@ app writes into the user's Mia workspace (`backend/miaos-workspace.js`).
   code; Electron doesn't ship Chrome's passkey UI. USB security keys don't
   work yet. All three come from one native Apple passkey integration.
 
-## Releases (macOS)
+## Official releases (Linux only)
 
-Official builds are signed with Mia's Developer ID, notarized, stapled,
-verified, and launch-tested by the maintainers. Unsigned is a failed build,
-never a lesser release. The essentials:
+Linux x86-64 is the only official release target. Mac and Windows installers
+remain in historical releases but receive no new builds or update feeds. Do
+not request Mac signing access or block a Linux release on Mac/Windows checks.
 
-1. Build from a clean `main` with every intended branch merged. Read
-   `git log v<last>..HEAD -- macos/scripts macos/src` for signing-relevant
-   changes.
-2. Test in dev mode: Mia's agent, a new bot, a model switch in a resumed chat,
-   Mia Router.
-3. Bump `macos/package.json` `version` and `CHANGELOG.md`. The updater never
-   reinstalls the same version.
-4. Build with `scripts/install-local-mac.sh` and `MIAOS_MAC_SIGN_IDENTITY`,
-   `MIAOS_MAC_NOTARY_PROFILE`, `MIAOS_MAC_PROVISIONING_PROFILE`.
-   `MIAOS_PACKAGE_ONLY=1` leaves the installed app alone so it can test the
-   over-the-air update. Needs ~8 GB free and no mounted `Mia` volume. The
-   installer refuses to package dev-mode provider credentials
-   (`~/.miaos/hermes/auth.json`).
-5. Publish a GitHub Release with `Mia-<ver>-arm64.dmg`, `.dmg.sha256`,
-   `Mia-<ver>-arm64-mac.zip`, `latest-mac.yml`, and `Mia-arm64.dmg`. Every
-   release must include `Mia-arm64.dmg`: the public download link
-   `https://github.com/luislozanogmia/miamultiplayer/releases/latest/download/Mia-arm64.dmg`
-   breaks without it.
-6. Confirm the installed app updates (log: `.../Mia/miaos-desktop.log`, UTC)
-   and retest chat, bots, and passkeys in it.
+1. Merge reviewed changes, then freeze the exact `main` commit for the release.
+2. Test the affected flows on Linux with an isolated profile. A container
+   startup alone does not prove signed-in interactive behavior.
+3. Bump the version in `macos/package.json` and update `CHANGELOG.md`. The
+   directory name is historical; this package version still controls Linux.
+4. Build a fresh Ubuntu `.deb` from the frozen commit using the pinned runtimes.
+   Verify package permissions, version, SHA-256, SPDX metadata, and that no
+   credentials or personal data entered the package.
+5. Obtain the independent Daybreak source and artifact review, then publish
+   only after the release gates and owner approval. Verify the public Linux
+   download, checksum, and installed app afterward.
+6. Before making a Linux-only release GitHub Latest, address old Mac/Windows
+   clients and website links that expect their platform update feeds or files
+   on Latest. A Linux prerelease can leave the previous Latest intact.

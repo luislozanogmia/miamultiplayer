@@ -22,7 +22,7 @@ Nothing personal is baked into this repo — every credential is created on your
 
 Product information is available at [miamultiplayer.com](https://miamultiplayer.com).
 The canonical source repository is
-[`luislozanogmia/mia_multiplayer`](https://github.com/luislozanogmia/mia_multiplayer).
+[`luislozanogmia/miamultiplayer`](https://github.com/luislozanogmia/miamultiplayer).
 
 ## Design decisions
 Mia follows a simple hierarchy: **Humans → Agents → Bots.**
@@ -37,10 +37,12 @@ Mia follows a simple hierarchy: **Humans → Agents → Bots.**
 - Mia owns each Bot's identity. We do not use the harness' built-in bot capability.
 - Bots do not have access to files, durable memory, prior sessions, password management, or general skills.
 
-## Platforms
-Mia currently supports:
-- macOS on Apple silicon through a signed and notarized DMG
-- Ubuntu on x86-64 through a standalone Debian package or local installation
+## Official releases
+Linux x86-64 (Ubuntu `.deb`) is Mia's only official release platform. Download
+the current Linux package and its SHA-256 file from [GitHub Releases](https://github.com/luislozanogmia/miamultiplayer/releases).
+Mac and Windows releases are discontinued; their older installers remain in the
+release archive but will not receive new versions or update feeds. Source code
+for those platforms remains in this repository.
 
 ## Source checkout and standalone releases
 The Git repository contains Mia's source code and packaging instructions. It does
@@ -48,8 +50,8 @@ not vendor Hermes Agent, Ghost CLI, or a Python runtime. When Mia is built from 
 fresh clone, the build workflow downloads the exact pinned dependency revisions
 directly from their canonical repositories.
 
-The finished macOS DMG and Ubuntu Debian package (`.deb`) bundle the curated,
-tested application runtime:
+The official Ubuntu Debian package (`.deb`) bundles the curated, tested
+application runtime:
 
 - Hermes Agent (current harness, we'll include codex and others in the next major release)
 - Ghost CLI's in-app browser connector (browser automation build by me)
@@ -58,8 +60,8 @@ tested application runtime:
 - Backend and frontend dependencies
 - Mia's bot, automation, browser, and local workspace modules
 
-Installing and starting Mia from the DMG or `.deb` does not download these
-components. Internet access is required only for capabilities that inherently use
+Installing and starting Mia from the `.deb` does not download these components.
+Internet access is required only for capabilities that inherently use
 the network, including online model providers, web browsing, and connected
 services.
 
@@ -74,46 +76,11 @@ artifacts.
 ## Repository structure
 - `backend/` — local API, persistence, model dispatch, bots, and automations
 - `frontend/` — Mia's application interface
-- `macos/` — Electron desktop shell and macOS/Ubuntu packaging
+- `macos/` — Electron desktop shell and packaging source (directory name retained)
 - `modules/` — bundled Mia capabilities
 - `scripts/` — clean-slate, installation, packaging, and verification workflows
 - `ops/` — optional service deployment resources
 - `test-lab/` — isolated interface test harness
-
-## macOS release build
-A macOS release build starts from a clean source checkout. During the build —not
-during end-user installation— it downloads the pinned dependencies and bundles
-them into Mia. It then signs the application, creates the DMG, notarizes it, and
-staples the notarization ticket.
-
-```bash
-export MIAOS_MAC_SIGN_IDENTITY="Developer ID Application: Luis Lozano (9F277BG847)"
-export MIAOS_MAC_NOTARY_PROFILE="miaos-notary"
-export MIAOS_MAC_PROVISIONING_PROFILE="/absolute/path/to/Mia_Developer_ID.provisionprofile"
-export MIA_GOOGLE_OAUTH_CLIENT_ID="<official Desktop OAuth client ID from the release environment>"
-# Also inject MIA_GOOGLE_OAUTH_CLIENT_SECRET from the maintainer's secret store.
-# Never paste credential values into source files or shell history.
-
-./scripts/clean_slate_mac.sh --apply
-./scripts/install-local-mac.sh
-```
-
-The resulting artifact is written to:
-
-```text
-macos/dist/Mia-<version>-arm64.dmg
-```
-
-For an unsigned local development build, omit the signing and notarization
-environment variables. Official builds receive `MIA_GOOGLE_OAUTH_CLIENT_ID`
-and `MIA_GOOGLE_OAUTH_CLIENT_SECRET` through the maintainer's approved 1Password
-launch/build wrapper. No actual registration values belong in this repository.
-The same inputs work in dev mode. Forks supply their own Google Desktop OAuth
-registration; builds without a client ID omit Google connection. Official builds
-fail closed if either value is missing. Google requires the client secret for
-our token exchange and refresh; it is extractable from a distributed desktop app
-and does not prove an app is an official release. User tokens are separate and
-stored using platform encryption, never included in the build.
 
 ## Ubuntu build and installation
 To create a fresh local Ubuntu installation from the pinned source revisions:
