@@ -333,6 +333,36 @@ test('HTTP bot create/read/edit enforces revisions and rename preserves direct f
   const renamedDirectory = fs.readdirSync(fixture.packages).find((name) => name.endsWith(`--${created.id}`));
   assert.match(renamedDirectory, /^renamed-over-http--/);
   assert.equal(fs.readFileSync(path.join(fixture.packages, renamedDirectory, 'AGENTS.md'), 'utf8'), '# Preserve across rename\n');
+
+  // Marketplace import uses the same authenticated create/update resource,
+  // with server-owned metadata and no scheduler enablement from the package.
+  const automationPackage = {
+    automations: [{ id: 'daily-check', name: 'Daily check', enabled: true, frequency: 'daily', time: '09:00', steps: ['run: scripts/check.py'] }],
+    automationFiles: [{ path: 'scripts/check.py', body: 'print("checked")\n' }],
+  };
+  response = await request('/api/bots', { method: 'POST', body: JSON.stringify({
+    name: 'Imported', instructions: 'Check.', model: created.model, automationPackage,
+    marketAutomationDigest: 'forged', marketAutomationIds: ['forged'], marketAutomationFiles: { 'scripts/check.py': 'forged' },
+  }) });
+  assert.equal(response.status, 201);
+  const importedId = (await response.json()).bot.id;
+  const imported = (await (await request(`/api/bots/${importedId}`)).json()).bot;
+  assert.equal(imported.automations[0].enabled, false);
+  assert.match(imported.automations[0].scriptPins[1].sha256, /^[a-f0-9]{64}$/);
+  assert.notEqual(imported.marketAutomationDigest, 'forged');
+  assert.equal(imported.automationPackage, undefined);
+  const oldHash = imported.automations[0].scriptPins[1].sha256;
+  automationPackage.automationFiles[0].body = 'print("updated")\n';
+  response = await request(`/api/bots/${imported.id}`, { method: 'PUT', body: JSON.stringify({
+    automationPackage, expectedInstructionsRevision: imported.instructionsRevision,
+    marketAutomationFiles: { 'scripts/check.py': 'forged' },
+  }) });
+  assert.equal(response.status, 200);
+  const updatedImport = (await response.json()).bot;
+  assert.notEqual(updatedImport.automations[0].scriptPins[1].sha256, oldHash);
+  assert.equal(updatedImport.automations[0].enabled, false);
+  assert.equal(updatedImport.instructions, 'Check.');
+
 });
 
 test('a failed archive write leaves the bot active and in place', (t) => {

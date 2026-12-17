@@ -4,6 +4,8 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const YAML = require('yaml');
+const marketplaceAutomations = require('./marketplace-automations');
+const automationScripts = require('./automation-script-steps');
 
 const BOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MANAGED_FILES = ['bot.yaml', 'AGENTS.md', 'automations.yaml'];
@@ -41,19 +43,7 @@ function effectiveInstructions(record) {
   return '';
 }
 
-function portableAutomation(value, index) {
-  const automation = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-  const result = {
-    id: String(automation.id || `automation-${index + 1}`),
-    name: String(automation.name || `Automation ${index + 1}`),
-    enabled: false,
-    frequency: String(automation.frequency || 'none'),
-  };
-  for (const key of ['prompt', 'intervalMinutes', 'time', 'day', 'weekdaysOnly', 'utcOffsetMinutes', 'model', 'modelProvider']) {
-    if (automation[key] !== undefined) result[key] = automation[key];
-  }
-  return result;
-}
+const portableAutomation = marketplaceAutomations.portableAutomation;
 
 function portableBot(record) {
   const result = {
@@ -164,6 +154,10 @@ function createBotPackageStore(rootDirectory) {
 
   function prepare(record, options = {}) {
     const id = safeBotId(record && record.id);
+    const previousPackageDigest = record.marketAutomationDigest;
+    const automationPackage = marketplaceAutomations.importAutomations(record);
+    const scriptFiles = automationPackage ? automationPackage.automationFiles : [];
+    const priorFiles = record.marketAutomationFiles || {};
     const oldDirectory = findDirectory(id);
     const current = oldDirectory ? readInstructions(record) : null;
     const preparedRevision = current && current.instructionRevision;
@@ -176,7 +170,7 @@ function createBotPackageStore(rootDirectory) {
       : current ? current.instructions : effectiveInstructions(record);
     if (!instructions.trim()) throw new BotPackageError('INVALID_INSTRUCTIONS', 'bot instructions are required', 400);
 
-    if (oldDirectory && !options.writeInstructions && oldDirectory === desiredDirectory(record)) {
+    if (oldDirectory && !automationPackage && !options.writeInstructions && oldDirectory === desiredDirectory(record)) {
       let manifest;
       let templates;
       try {
@@ -193,6 +187,26 @@ function createBotPackageStore(rootDirectory) {
       }
     }
 
+    function checkScriptTarget(directory, file) {
+      const parts = file.path.split('/');
+      let current = directory;
+      for (const part of parts) {
+        current = path.join(current, part);
+        if (!fs.existsSync(current) && !fs.lstatSync(current, { throwIfNoEntry: false })) continue;
+        const stat = fs.lstatSync(current);
+        if (stat.isSymbolicLink() || (current === path.join(directory, file.path) ? !stat.isFile() : !stat.isDirectory())) {
+          throw new BotPackageError('UNSAFE_PACKAGE_ENTRY', 'automation script path must use real directories and files', 400);
+        }
+      }
+      const targetFile = path.join(directory, file.path);
+      if (fs.existsSync(targetFile)) {
+        const expected = priorFiles[file.path];
+        if (!expected || marketplaceAutomations.hash(fs.readFileSync(targetFile)) !== expected) {
+          throw new BotPackageError('AUTOMATION_SCRIPT_CONFLICT', 'A local script would be overwritten. Review the script before updating.', 409);
+        }
+      }
+    }
+    if (oldDirectory) scriptFiles.forEach((file) => checkScriptTarget(oldDirectory, file));
     const staging = fs.mkdtempSync(path.join(root, `.staging-${id}-`));
     const target = desiredDirectory(record);
     const backup = path.join(root, `.backup-${id}-${crypto.randomUUID()}`);
@@ -201,12 +215,28 @@ function createBotPackageStore(rootDirectory) {
     const replaced = [];
     try {
       fs.mkdirSync(path.join(staging, 'assets'), { recursive: true, mode: 0o700 });
+      for (const file of scriptFiles) {
+        const scriptPath = path.join(staging, file.path);
+        fs.mkdirSync(path.dirname(scriptPath), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(scriptPath, file.body, { encoding: 'utf8', mode: 0o600 });
+      }
       writeManagedFile(staging, 'bot.yaml', YAML.stringify(portableBot(record)));
       writeManagedFile(staging, 'AGENTS.md', instructions);
       writeManagedFile(staging, 'automations.yaml', YAML.stringify({ schemaVersion: 1, templates: (record.automations || []).map(portableAutomation) }));
     } catch (error) {
       fs.rmSync(staging, { recursive: true, force: true });
       throw error instanceof BotPackageError ? error : new BotPackageError('PACKAGE_WRITE_FAILED', `could not prepare bot package ${id}: ${error.message}`);
+    }
+    function installScriptPins() {
+      if (!automationPackage) return;
+      record.marketAutomationFiles = { ...priorFiles };
+      scriptFiles.forEach((file) => { record.marketAutomationFiles[file.path] = marketplaceAutomations.hash(file.body); });
+      for (const automation of record.automations || []) {
+        if ((record.marketAutomationIds || []).includes(automation.id)) {
+          automationScripts.pinScriptSteps(automation, target, previousPackageDigest === record.marketAutomationDigest && automation.scriptPins ? automation : null);
+        }
+      }
+      delete record.automationPackage;
     }
     return {
       instructionRevision: instructionRevision(instructions),
@@ -224,6 +254,7 @@ function createBotPackageStore(rootDirectory) {
           if (!oldDirectory) {
             fs.renameSync(staging, target);
             created = true;
+            installScriptPins();
             return;
           }
           fs.mkdirSync(backup, { mode: 0o700 });
@@ -231,13 +262,19 @@ function createBotPackageStore(rootDirectory) {
             fs.renameSync(oldDirectory, target);
             moved = true;
           }
-          for (const name of MANAGED_FILES) {
+          scriptFiles.forEach((file) => checkScriptTarget(target, file));
+          for (const name of MANAGED_FILES.concat(scriptFiles.map((file) => file.path))) {
             const activeFile = path.join(target, name);
-            assertRegularFile(activeFile, name);
-            fs.renameSync(activeFile, path.join(backup, name));
+            fs.mkdirSync(path.dirname(activeFile), { recursive: true, mode: 0o700 });
+            if (fs.existsSync(activeFile)) {
+              assertRegularFile(activeFile, name);
+              fs.mkdirSync(path.dirname(path.join(backup, name)), { recursive: true, mode: 0o700 });
+              fs.renameSync(activeFile, path.join(backup, name));
+            }
             replaced.push(name);
             fs.renameSync(path.join(staging, name), activeFile);
           }
+          installScriptPins();
         } catch (error) {
           this.rollback();
           throw error instanceof BotPackageError ? error : new BotPackageError('PACKAGE_WRITE_FAILED', `could not install bot package ${id}: ${error.message}`);

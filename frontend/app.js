@@ -16716,6 +16716,7 @@
       return createLibrarySkills(latest.skills).then(function(skillIds){
         return api('/api/bots', {method:'POST', body:{name: String(latest.name || bot.name), instructions: instructions, model: model, status: 'running', departments: [],
           avatarColor: latest.avatar_color || bot.color || null, skills: skillIds,
+          ...(latest.automations !== undefined ? {automationPackage:{automations:latest.automations || [],automationFiles:latest.automationFiles || []}} : {}),
           marketSource: {teamId: teamId, botId: bot.id, version: Number(latest.version || bot.version || 0), folder: marketFolderOn(result.bot)}}});
       });
     }).then(function(res){
@@ -16811,6 +16812,7 @@
         return createLibrarySkills(latest.skills).then(function(skillIds){
           return api('/api/bots/' + encodeURIComponent(current.id), {method:'PUT', body:{
             instructions: String(latest.instructions), skills: skillIds,
+            ...(latest.automations !== undefined ? {automationPackage:{automations:latest.automations || [],automationFiles:latest.automationFiles || []}} : {}),
             expectedInstructionsRevision: current.instructionsRevision,
             marketSource: {teamId: teamId, botId: bot.id, version: version, folder: source.folder === true}
           }}).then(function(saved){
@@ -16868,7 +16870,13 @@
       if(res.status !== 200 || !res.data || !res.data.bot) throw new Error('manifest unavailable');
       var freshManifest = res.data;
       return createLibrarySkills(freshManifest.skills).then(function(skillIds){
-        return api('/api/bots', {method:'POST', body: Object.assign({}, freshManifest.bot, {model: model}, skillIds.length ? {skills: skillIds} : {})});
+        var template = Object.assign({}, freshManifest.bot);
+        delete template.automations;
+        delete template.automationFiles;
+        delete template.provider;
+        delete template.modelProvider;
+        var automationPackage = freshManifest.bot.automations !== undefined ? {automationPackage:{automations:freshManifest.bot.automations || [],automationFiles:freshManifest.bot.automationFiles || freshManifest.automationFiles || []}} : {};
+        return api('/api/bots', {method:'POST', body: Object.assign(template, {model: model}, automationPackage, skillIds.length ? {skills: skillIds} : {})});
       }).then(function(createRes){
         if(createRes.status !== 201 || !createRes.data || !createRes.data.bot){
           throw new Error(createRes.data && (createRes.data.message || createRes.data.error) || 'install failed');
@@ -18907,7 +18915,7 @@
 
   // What adding a bot to a company means, said before it happens.
   function hubShareNotice(name, team){
-    return 'You are bringing ' + name + ' to ' + team + '. Everyone who can use it sees its instructions and skills, so check they hold nothing personal. Automations and memories stay with you. Once shared, only a company admin can remove it.';
+    return 'You are bringing ' + name + ' to ' + team + '. Everyone who can use it sees its instructions, skills, paused automations and scripts, so check they hold nothing personal. Memories stay with you. Once shared, only a company admin can remove it.';
   }
   var hubCompanyTeams={key:'',teams:null};
   function cancelMentionConfirm(){

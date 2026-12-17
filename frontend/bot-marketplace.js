@@ -205,9 +205,9 @@
         meta: [summary.by ? 'by ' + summary.by : '', summary.version ? 'v' + summary.version : '', when(summary.at)].filter(Boolean).join(' · '),
         action: d.loading || d.error ? '' : companyCardAction(d.teamId, summary, true),
         instructions: d.loading ? null : text(latest.instructions), skills: Array.isArray(latest.skills) ? latest.skills : [],
-        automations: [], requires: [], error: d.error, owners: Array.isArray(full.owners) ? full.owners : [],
+        automations: Array.isArray(latest.automations) ? latest.automations : [], requires: [], error: d.error, owners: Array.isArray(full.owners) ? full.owners : [],
         updateNote: !d.loading && !d.error && copy && summary.version > Number(copy.marketSource.version || 0)
-          ? 'Updating replaces this local bot’s instructions and skills. Your chats stay here.' : ''};
+          ? 'Updating replaces this local bot’s instructions, skills, paused automations and scripts. Your chats stay here.' : ''};
     }
     return '<button type="button" class="bot-market-back" data-market-back>&larr; Back</button>' + botCard(view);
   }
