@@ -29,8 +29,22 @@ test('catalog installs package with own model, without publisher provider or raw
 test('company detail card uses the fetched definition automation list',()=>{
  const code=fs.readFileSync(require('node:path').join(__dirname,'../bot-marketplace.js'),'utf8');
  const start=code.indexOf('  function detailView('),end=code.indexOf('\n  }\n',start)+4;
- const automations=[{id:'brief',name:'Brief'}];let card;
- const env={state:{detail:{kind:'company',teamId:'team',id:'bot',data:{definition:{automations,instructions:'Work'}}},market:{team:{bots:[]}}},
+ const automations=[{id:'brief',name:'Brief'}],automationFiles=[{path:'scripts/brief.py',body:'print(1)'}];let card;
+ const env={state:{detail:{kind:'company',teamId:'team',id:'bot',data:{definition:{automations,automationFiles,instructions:'Work'}}},market:{team:{bots:[]}}},
  text:x=>String(x||''),localCopy:()=>null,marketBot:()=>({name:'Bot'}),companyCardAction:()=>'',when:()=>'',botCard:view=>{card=view;return 'card';}};
- vm.runInNewContext(code.slice(start,end),env);env.detailView();assert.equal(card.automations,automations);
+ vm.runInNewContext(code.slice(start,end),env);env.detailView();assert.equal(card.automations,automations);assert.equal(card.automationFiles,automationFiles);
+});
+test('company detail reveals automation steps and script source before download',()=>{
+ const code=fs.readFileSync(require('node:path').join(__dirname,'../bot-marketplace.js'),'utf8');
+ const start=code.indexOf('  function botCard('),end=code.indexOf('\n  }\n',start)+4;
+ const env={esc:value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'),
+  section:(title,body)=>`<section><h2>${title}</h2>${body}</section>`,skillsHtml:()=>'',FILE_ICON:'',fileKind:()=> 'Script',opts:{avatarHtml:()=>''}};
+ vm.runInNewContext(code.slice(start,end),env);
+ const html=env.botCard({name:'Bot',instructions:'Work',skills:[],automations:[{name:'Brief',steps:['run: scripts/brief.py']}],
+  automationFiles:[{path:'scripts/brief.py',body:'print("<private>")'}]});
+ assert.match(html,/run: scripts\/brief\.py/);
+ assert.match(html,/scripts\/brief\.py/);
+ assert.match(html,/print\("&lt;private&gt;"\)/);
+ assert.doesNotMatch(html,/print\("<private>"\)/);
+ assert.match(html,/schedules are paused/);
 });
