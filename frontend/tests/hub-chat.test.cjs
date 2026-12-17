@@ -184,7 +184,7 @@ test('sharing a bot always gives the team its own copy, with no linked choice',a
  appFunction('confirmMentionAdd',env)();await new Promise(r=>setImmediate(r));
  assert.deepEqual(shared,[['a','room','local',null]]);
  const notice=appFunction('hubShareNotice',{})('Coder','Company A');
- assert.match(notice,/bringing Coder to Company A/);assert.match(notice,/sees its instructions and skills/);assert.match(notice,/Automations and memories stay with you/);
+ assert.match(notice,/bringing Coder to Company A/);assert.match(notice,/sees its instructions, skills, paused automations and scripts/);assert.match(notice,/Memories stay with you/);
 });
 
 test('shared roster refreshes on the next four-second poll after another participant adds a bot',async()=>{

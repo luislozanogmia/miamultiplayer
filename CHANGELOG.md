@@ -9,6 +9,12 @@ install newer `.deb` packages manually.
 
 ## [Unreleased]
 
+## [0.3.19] — 2026-12-17
+
+### Added
+- Company marketplace bots can carry reusable automation templates and script files. Downloaded schedules start paused for review, and recipients connect their own apps before enabling them.
+- Marketplace details show each automation's steps and script source before download.
+
 ## [0.3.18] — 2026-12-17
 
 ### Fixed

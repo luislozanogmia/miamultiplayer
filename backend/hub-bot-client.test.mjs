@@ -7,7 +7,7 @@ import {join} from 'node:path';
 const require=createRequire(import.meta.url),Database=require('better-sqlite3');
 const {createHubBotClient,materializeSharedSkills}=require('./hub-bot-client');
 const owner='owner@example.test',teamId='a'.repeat(32),channelId='c'.repeat(32);
-function fixture(t,localOwner=owner,bundleSkills=()=>[]) {
+function fixture(t,localOwner=owner,bundleSkills=()=>[],bundleAutomations=()=>({automations:[],automationFiles:[]})) {
   const db=new Database(':memory:');t.after(()=>db.close());
   const dataDirectory=mkdtempSync(join(tmpdir(),'mia-hub-bindings-'));
   writeFileSync(join(dataDirectory,'hub-connection.json'),JSON.stringify({url:'https://hub.example.test'}));
@@ -16,7 +16,7 @@ function fixture(t,localOwner=owner,bundleSkills=()=>[]) {
   let identity={email:owner,subject:'user_owner',issuer:'https://clerk.mia-labs.com'};
   const bot={id:'local-private-id',name:'Helper',instructions:'Private instructions stay local',owner};
   let versionAnswer=null, shareAnswer=null, definition=null, placed=false;
-  const client=createHubBotClient({db,dataDirectory,isOwnerActive:()=>active,bundleSkills,
+  const client=createHubBotClient({db,dataDirectory,isOwnerActive:()=>active,bundleSkills,bundleAutomations,
     getAccountIdentity:()=>identity,
     getBot:(id,email)=>id===bot.id && email===localOwner?bot:null,listBots:email=>email===localOwner?[bot]:[],
     fetcher:async(url,options)=>{
@@ -250,4 +250,29 @@ test('Stop ends a channel bot\'s run on this computer and the channel sees it st
   assert.deepEqual(f.client.stop(owner,{replyId:f.input.replyId}),{stopped:true});
   await f.client.idle();
   assert.deepEqual(f.replies().map(c=>[c.body.status,c.body.body]).at(-1),['failed','Stopped.']);
+});
+
+
+test('sharing and publishing carry automation scripts, detect edits and removal',async t=>{
+  let pack={automations:[{id:'brief',name:'Brief',frequency:'daily',time:'09:00',enabled:false,steps:['run: scripts/brief.py']}],automationFiles:[{path:'scripts/brief.py',body:'print(1)'}]};
+  const f=fixture(t,owner,()=>[],()=>pack);
+  await f.client.share(owner,f.input,'fixture.token');
+  assert.deepEqual(posts(f)[0].body.automations,pack.automations);
+  assert.deepEqual(posts(f)[0].body.automationFiles,pack.automationFiles);
+  f.setDefinition({name:f.bot.name,instructions:f.bot.instructions,skills:[],...pack});
+  assert.deepEqual(await f.client.update(owner,f.input,'fixture.token'),{updated:[]});
+  f.setDefinition({name:f.bot.name,instructions:f.bot.instructions,skills:[],automations:pack.automations.map(a=>Object.fromEntries(Object.entries(a).reverse())),automationFiles:pack.automationFiles.map(a=>Object.fromEntries(Object.entries(a).reverse()))});
+  assert.deepEqual(await f.client.update(owner,f.input,'fixture.token'),{updated:[]},'Hub key order does not publish another version');
+  pack={...pack,automationFiles:[{path:'scripts/brief.py',body:'print(2)'}]};
+  await f.client.update(owner,f.input,'fixture.token');
+  assert.deepEqual(posts(f).at(-1).body.automationFiles,pack.automationFiles);
+  pack={automations:[],automationFiles:[]};
+  await f.client.update(owner,f.input,'fixture.token');
+  assert.deepEqual(posts(f).at(-1).body.automations,[]);
+  assert.deepEqual(posts(f).at(-1).body.automationFiles,[]);
+});
+test('a bundling failure never publishes a partial definition',async t=>{
+  const f=fixture(t,owner,()=>[],()=>{throw new Error('invalid_automation');});
+  await assert.rejects(f.client.share(owner,f.input,'fixture.token'),/invalid_automation/);
+  assert.equal(posts(f).length,0);
 });

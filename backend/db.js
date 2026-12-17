@@ -400,6 +400,7 @@ function cleanDocumentRecord(record) {
   const clean = { ...record };
   delete clean.instructionsRevision;
   delete clean.expectedInstructionsRevision;
+  delete clean.automationPackage;
   return clean;
 }
 

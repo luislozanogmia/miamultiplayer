@@ -6,6 +6,11 @@ const path=require('node:path');
 const {createHubBotJournal}=require('./hub-bot-journal');
 const {hubEndpoint}=require('./hub-client');
 const {CLERK_INSTANCES}=require('./clerk-config');
+// Definition serializers need not preserve object-key order.
+function portableJson(value) {
+  return JSON.stringify(value, (_key, item) => item && typeof item==='object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key=>[key,item[key]])) : item);
+}
 
 // The Hub stores at most 16,000 UTF-8 bytes per message. A longer reply is
 // cut at a character boundary rather than lost.
@@ -125,7 +130,7 @@ function stopError(code) {return Object.assign(new Error(code),{reason:code});}
 function logStop(event,code,jobId) {
   console.warn('[team-bot] '+event+': '+code+(jobId?' (run '+String(jobId).slice(0,8)+')':''));
 }
-function createHubBotClient({db,dataDirectory,getBot,listBots,bundleSkills=()=>[],isOwnerActive,getAccountIdentity,runBot,isHeld=()=>false,isClosing=()=>false,checkIntervalMs=15000,runTimeoutMs=10*60*1000,
+function createHubBotClient({db,dataDirectory,getBot,listBots,bundleSkills=()=>[],bundleAutomations=()=>({automations:[],automationFiles:[]}),isOwnerActive,getAccountIdentity,runBot,isHeld=()=>false,isClosing=()=>false,checkIntervalMs=15000,runTimeoutMs=10*60*1000,
   tokenWaitMs=30000,tokenPollMs=1000,retryDelayMs=2000,log=logStop,fetcher=fetch}) {
   const journal=createHubBotJournal(db);
   // Sign-in tokens are the person's, not a channel's, and last about a minute:
@@ -480,7 +485,7 @@ function createHubBotClient({db,dataDirectory,getBot,listBots,bundleSkills=()=>[
     },
     // Adding a bot to a channel puts it in the company's marketplace, where it
     // is live at once: nobody approves it. The company gets its own copy of
-    // the instructions and of its skills' text; automations and memories stay
+    // the instructions, skills, paused automations and scripts; memories stay
     // in Solo. A bot the company already has is only placed in the channel.
     async share(owner,input,token) {
       const scope=await context(owner,input,token);
@@ -492,13 +497,14 @@ function createHubBotClient({db,dataDirectory,getBot,listBots,bundleSkills=()=>[
           .catch(error=>{if(error.status===404) return null;throw error;});
         if(placed) {journal.bind(scope,bot,known);return {bot:placed.bot||{id:known,name:bot.name},placed:true};}
       }
+      const automationPackage=bundleAutomations(bot);
       const binding=journal.bind(scope,bot,known);
       // A copy from another company brings the skills its owner reviewed.
       const skills=sharedSkills(Array.isArray(input.skills)?input.skills:bundleSkills(bot));
       // Every company bot starts with a shared folder, where its memory lives.
       const result=await requestHub(scope.origin,token,'POST','/v1/teams/'+scope.teamId+'/market/bots',
         {id:binding.registration_id,name:bot.name,avatar_color:bot.avatarColor||'',instructions:bot.instructions || bot.role || bot.output || '',
-          skills,tags:[],channel_id:scope.channelId,access:shareAccess(input.access),share_folder:true},fetcher)
+          skills,...(automationPackage.automations.length?automationPackage:{}),tags:[],channel_id:scope.channelId,access:shareAccess(input.access),share_folder:true},fetcher)
         .catch(error=>{throw error.code!=='bot_storage_limit' && error.code!=='bot_name_taken' && (error.status===400 || error.status===413)?failure(413,'bot_too_large_for_team'):error;});
       if(!result.bot || result.bot.id!==binding.registration_id) throw failure(503,'hub_identity_mismatch');
       return {bot:result.bot};
@@ -523,12 +529,16 @@ function createHubBotClient({db,dataDirectory,getBot,listBots,bundleSkills=()=>[
       if(!current || !current.bot || !current.bot.can_publish || !current.definition) return {updated:[]};
       const instructions=bot.instructions || bot.role || bot.output || '',skills=sharedSkills(bundleSkills(bot));
       const was=current.definition;
+      const automationPackage=bundleAutomations(bot);
+      const includeAutomations=automationPackage.automations.length>0 || was.automations!==undefined;
       // A color-only change counts too: the company copy shows the same mote.
       const color=bot.avatarColor||was.avatar_color||'';
       if(was.name===bot.name && was.instructions===instructions && String(was.avatar_color||'')===color
-        && JSON.stringify(sharedSkills(was.skills))===JSON.stringify(skills)) return {updated:[]};
+        && JSON.stringify(sharedSkills(was.skills))===JSON.stringify(skills)
+        && (!includeAutomations || (portableJson(was.automations||[])===portableJson(automationPackage.automations)
+          && portableJson(was.automationFiles||[])===portableJson(automationPackage.automationFiles)))) return {updated:[]};
       const published=await requestHub(scope.origin,token,'POST',path+'/versions',
-        {name:bot.name,avatar_color:color,instructions,skills,tags:Array.isArray(was.tags)?was.tags:[]},fetcher);
+        {name:bot.name,avatar_color:color,instructions,skills,...(includeAutomations?automationPackage:{}),tags:Array.isArray(was.tags)?was.tags:[]},fetcher);
       return {updated:[{botId,version:published.version}]};
     },
     // The person asked a marketplace bot in a channel: their own Mia answers.

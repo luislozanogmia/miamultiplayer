@@ -196,7 +196,7 @@
         action: installed ? '<button type="button" class="bot-market-btn" data-market-open-local="' + esc(installed.id) + '">Open</button>'
           : '<button type="button" class="bot-market-btn primary" data-market-install="' + esc(d.id) + '"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Getting…' : 'Get') + '</button>',
         instructions: text(bot.instructions), skills: Array.isArray(manifest.skills) ? manifest.skills : [],
-        automations: Array.isArray(bot.automations) ? bot.automations : [],
+        automations: Array.isArray(bot.automations) ? bot.automations : [], automationFiles: Array.isArray(bot.automationFiles) ? bot.automationFiles : [],
         requires: requires};
     } else {
       var shelf = state.market[d.teamId] || {}, raw = (shelf.bots || []).filter(function(item){ return text(item.id) === d.id; })[0] || {};
@@ -205,9 +205,9 @@
         meta: [summary.by ? 'by ' + summary.by : '', summary.version ? 'v' + summary.version : '', when(summary.at)].filter(Boolean).join(' · '),
         action: d.loading || d.error ? '' : companyCardAction(d.teamId, summary, true),
         instructions: d.loading ? null : text(latest.instructions), skills: Array.isArray(latest.skills) ? latest.skills : [],
-        automations: [], requires: [], error: d.error, owners: Array.isArray(full.owners) ? full.owners : [],
+        automations: Array.isArray(latest.automations) ? latest.automations : [], automationFiles: Array.isArray(latest.automationFiles) ? latest.automationFiles : [], requires: [], error: d.error, owners: Array.isArray(full.owners) ? full.owners : [],
         updateNote: !d.loading && !d.error && copy && summary.version > Number(copy.marketSource.version || 0)
-          ? 'Updating replaces this local bot’s instructions and skills. Your chats stay here.' : ''};
+          ? 'Updating replaces this local bot’s instructions, skills, paused automations and scripts. Your chats stay here.' : ''};
     }
     return '<button type="button" class="bot-market-back" data-market-back>&larr; Back</button>' + botCard(view);
   }
@@ -221,7 +221,7 @@
       : view.instructions === null ? '<p class="bot-market-empty">Loading…</p>'
       : view.instructions ? '<pre class="bot-market-text">' + esc(view.instructions) + '</pre>' : '<p class="bot-market-empty">No instructions.</p>';
     var skills = view.skills === null ? '<p class="bot-market-empty">Loading…</p>' : skillsHtml(view.skills || []);
-    var requires = view.requires || [], automations = view.automations || [], owners = view.owners || [];
+    var requires = view.requires || [], automations = view.automations || [], automationFiles = view.automationFiles || [], owners = view.owners || [];
     return '<div class="bot-market-detail">'
       + '<div class="bot-market-detail-head"><span class="bot-market-avatar large">' + opts.avatarHtml(view.name, view.color) + '</span>'
       + '<div class="bot-market-copy"><h1 class="bot-market-detail-name">' + esc(view.name) + '</h1>'
@@ -231,9 +231,16 @@
       + (requires.length ? section('Needs', '<p class="bot-market-about-full">' + esc(requires.join(', ')) + '</p>') : '')
       + section('Instructions', instructions)
       + section('Skills', skills)
-      + (automations.length ? section('Automations', '<ul class="bot-market-list-plain">' + automations.map(function(item){
-          return '<li><strong>' + esc(item.name || 'Automation') + '</strong>' + (item.schedule || item.cron ? ' · ' + esc(item.schedule || item.cron) : '') + '</li>';
-        }).join('') + '</ul>') : '')
+      + (automations.length || automationFiles.length ? section('Automations', '<p class="bot-market-about-full">Downloaded schedules are paused until you review and enable them.</p>'
+        + (automations.length ? '<div class="bot-market-files">' + automations.map(function(item){
+          return '<details class="bot-market-file"><summary>' + FILE_ICON + '<span class="bot-market-file-name">' + esc(item.name || 'Automation') + '</span></summary>'
+            + '<pre class="bot-market-text">' + esc((Array.isArray(item.steps) ? item.steps : []).join('\n')) + '</pre></details>';
+        }).join('') + '</div>' : '')
+        + (automationFiles.length ? '<div class="bot-market-files">' + automationFiles.map(function(file){
+          return '<details class="bot-market-file"><summary>' + FILE_ICON + '<span class="bot-market-file-name">' + esc(file.path || 'Script') + '</span>'
+            + '<span class="bot-market-file-kind">' + esc(fileKind(file.path || '')) + '</span></summary>'
+            + '<pre class="bot-market-text">' + esc(file.body || '') + '</pre></details>';
+        }).join('') + '</div>' : '')) : '')
       + (owners.length ? section('Owners', '<p class="bot-market-about-full">' + esc(owners.map(function(o){ return o.name || o.email || o; }).join(', ')) + '</p>') : '')
       + '</div>';
   }

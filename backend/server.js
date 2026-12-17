@@ -48,6 +48,7 @@ const { provisionHermesWebSearchConfig } = require('./hermes-web-search-config')
 const { approvalCard } = require('./ask-before-do');
 const { copiesAllowed, validCopies, copiesNote, createBotCopies } = require('./bot-copy-turns');
 const botCopies = createBotCopies();
+const marketplaceAutomations = require('./marketplace-automations');
 const { localDateString } = require('./local-date');
 const { provisionHermesRuntimeProfiles, googleWorkspaceToolsConfigured, MCP_APP_PROFILES, botProfileFor } = require('./hermes-bot-profile');
 const botMcpRequests = require('./bot-mcp-requests');
@@ -1437,6 +1438,7 @@ app.use('/api/hub-bots', requireSessionAuth, require('./hub-bot-client').createH
   },
   listBots: (owner) => db.loadAll(conn, 'bots').filter(bot => sameOwner(bot, owner) && bot.status !== 'draft'),
   bundleSkills: (bot) => skillsLibrary.defaultLibrary.bundle(bot.skills),
+  bundleAutomations: (bot) => marketplaceAutomations.bundleAutomations(bot, cronSync.botPackageDirectoryFor(bot)),
   runBot: runSharedBotTurn,
   runTimeoutMs: NATIVE_DISPATCH_TIMEOUT_MS,
 }));
@@ -6929,6 +6931,7 @@ registerResource({
   beforeSave: (record, req, existing) => {
     // POST bodies can't smuggle these either — stamp/strip regardless of input.
     stripServerOwnedAgentFields(record);
+    for (const field of ['marketAutomationIds', 'marketAutomationDigest', 'marketAutomationFiles']) delete record[field];
     if (record.avatarColor !== undefined) record.avatarColor = normalizeAgentAvatarColor(record.avatarColor);
     record.owner = String(req.userEmail || '').toLowerCase();
     record.workspaceId = workspaceIdFromRequest(req);
@@ -6937,14 +6940,20 @@ registerResource({
     cronSync.migrateBotAutomations(record);
   },
   beforeUpdate: (record, existing, req) => {
+    for (const field of ['marketAutomationIds', 'marketAutomationDigest', 'marketAutomationFiles']) {
+      if (existing[field] === undefined) delete record[field];
+      else record[field] = existing[field];
+    }
     if (record.avatarColor !== undefined) record.avatarColor = normalizeAgentAvatarColor(record.avatarColor);
     if (record.model !== existing.model) stampBotModelProvider(record, req.userEmail);
     cronSync.migrateBotAutomations(record);
     stampAutomationWorkspaces(record, existing, req);
   },
   prepareUpdate: (record, existing, req) => {
-    if (!Object.prototype.hasOwnProperty.call(req.body || {}, 'instructions')) return null;
-    if (String(record.instructions) === String(existing.instructions)) return null;
+    const hasPackage = Object.prototype.hasOwnProperty.call(req.body || {}, 'automationPackage');
+    const changesInstructions = Object.prototype.hasOwnProperty.call(req.body || {}, 'instructions')
+      && String(record.instructions) !== String(existing.instructions);
+    if (!hasPackage && !changesInstructions) return null;
     if (!req.body || !req.body.expectedInstructionsRevision) {
       const error = new Error('Reload the bot before saving instructions.');
       error.code = 'INSTRUCTIONS_REVISION_REQUIRED';
@@ -6952,7 +6961,7 @@ registerResource({
       throw error;
     }
     return db.prepareBotPackageUpdate(conn, record, {
-      writeInstructions: true,
+      writeInstructions: changesInstructions,
       instructions: record.instructions,
       expectedRevision: req.body && req.body.expectedInstructionsRevision,
     });
@@ -7036,6 +7045,10 @@ registerResource({
         return `a bot can carry up to ${skillsLibrary.MAX_BOT_SKILLS} different skills`;
       }
       if (body.skills.some((id) => !skillsLibrary.defaultLibrary.read(id))) return 'a skill is no longer in the library';
+    }
+    if (body.automationPackage !== undefined) {
+      try { marketplaceAutomations.validatePackage(body.automationPackage); }
+      catch (error) { return error.message; }
     }
     const automations = body.automations !== undefined
       ? body.automations
