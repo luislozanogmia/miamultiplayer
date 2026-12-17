@@ -1,7 +1,7 @@
 # Windows desktop build for the Mia app.
 #
-# Heavy build: runs only on manual dispatch or on release tags matching
-# v*-win (e.g. v0.2.8-win). It does NOT run on ordinary pushes.
+# Legacy test build, available only by manual dispatch. Official releases are
+# Linux-only; release tags must not trigger a Windows package.
 #
 # ── Provisioning contract (GITHUB_ENV) ──────────────────────────────────────
 # The two provisioning scripts below MUST append their output locations to
@@ -28,9 +28,6 @@ permissions:
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*-win"
 
 # Cancel superseded runs of the same ref (a re-dispatch or force-pushed tag).
 concurrency:
