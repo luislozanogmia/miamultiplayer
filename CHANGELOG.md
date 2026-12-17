@@ -4,10 +4,16 @@ All notable changes to Mia are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [semver](https://semver.org/) (`major.minor.patch`).
 
-Entries under **Unreleased** ship with the next release and reach users
-automatically through the in-app updater.
+Entries under **Unreleased** ship with the next Linux package. Linux users
+install newer `.deb` packages manually.
 
 ## [Unreleased]
+
+## [0.3.18] — 2026-12-17
+
+### Fixed
+- On Linux hosts without a graphics device (`/dev/dri`), Mia starts with
+  hardware acceleration disabled so browser page captures use software drawing.
 
 ## [0.3.17] — 2026-12-16
 

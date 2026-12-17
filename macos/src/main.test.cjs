@@ -1,11 +1,14 @@
 "use strict";
 
 const test = require("node:test");
+const { after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const Module = require("node:module");
 const os = require("node:os");
 const path = require("node:path");
+const testDataRoots = [];
+after(() => { for (const root of testDataRoots) fs.rmSync(root, { recursive: true, force: true }); });
 
 test("desktop shell keeps Mia's packaged name and isolates opt-in diagnostic Keychain access", () => {
   const source = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
@@ -417,7 +420,9 @@ test("all privileged main-window IPC checks include renderer URL validation", ()
   }
 });
 
-function loadMain(environment = {}) {
+function loadMain(environment = {}, { graphicsDeviceExists } = {}) {
+  const testDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "miaos-main-test-"));
+  testDataRoots.push(testDataRoot);
   const previousEnvironment = new Map();
   for (const [name, value] of Object.entries(environment)) {
     previousEnvironment.set(name, process.env[name]);
@@ -426,9 +431,10 @@ function loadMain(environment = {}) {
   const electron = {
     app: {
       setName(value) { this.name = value; },
-      requestSingleInstanceLock() { return true; },
+      requestSingleInstanceLock() { (this.startupCalls ||= []).push("single-instance-lock"); return true; },
+      disableHardwareAcceleration() { (this.startupCalls ||= []).push("disable-hardware-acceleration"); },
       quit() {},
-      getPath() { return "/tmp/miaos-main-test"; },
+      getPath() { return testDataRoot; },
       whenReady() { return { then() {} }; },
       on() {},
       dock: null,
@@ -464,6 +470,9 @@ function loadMain(environment = {}) {
   const load = Module._load;
   Module._load = function(request, parent, isMain) {
     if (request === "electron") return electron;
+    if (request === "node:fs" && parent?.filename === path.join(__dirname, "main.cjs") && typeof graphicsDeviceExists === "boolean") {
+      return { ...fs, existsSync(target) { return target === "/dev/dri" ? graphicsDeviceExists : fs.existsSync(target); } };
+    }
     return load.call(this, request, parent, isMain);
   };
   try {
@@ -477,6 +486,16 @@ function loadMain(environment = {}) {
     }
   }
 }
+
+test("Linux without a graphics device disables acceleration before starting Electron", { skip: process.platform !== "linux" }, () => {
+  const main = loadMain({}, { graphicsDeviceExists: false });
+  assert.deepEqual(main.__electron.app.startupCalls, ["disable-hardware-acceleration", "single-instance-lock"]);
+});
+
+test("Linux with a graphics device keeps acceleration enabled", { skip: process.platform !== "linux" }, () => {
+  const main = loadMain({}, { graphicsDeviceExists: true });
+  assert.deepEqual(main.__electron.app.startupCalls, ["single-instance-lock"]);
+});
 
 test("Development menu controls the single Mia-owned runtime", async () => {
   const main = loadMain();
