@@ -9,11 +9,6 @@ install newer `.deb` packages manually.
 
 ## [Unreleased]
 
-## [0.3.20] — 2026-12-17
-
-### Added
-- The Linux desktop app introduces Mia Multiplayer on the web through Mia Platform once per local profile, with a link to Teams pricing.
-
 ## [0.3.19] — 2026-12-17
 
 ### Added
