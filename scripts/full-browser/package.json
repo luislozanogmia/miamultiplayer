@@ -12,6 +12,8 @@
     "start": "bash start.sh",
     "test": "node --test *.test.cjs",
     "fixture": "node fixture.cjs",
-    "verify": "node verify.cjs"
+    "verify": "node verify.cjs",
+    "frames": "bash frames/run.sh",
+    "report": "node frames/report.cjs && node frames/compare.cjs"
   }
 }
