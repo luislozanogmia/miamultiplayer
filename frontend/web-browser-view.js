@@ -13,14 +13,27 @@
   if (!screen || !overlay) return;
 
   var api = function (path, body) {
-    return fetch('/api/browser-view' + path, body ? {
-      method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body),
-    } : { credentials: 'include', headers: { Accept: 'application/json' } }).then(function (res) {
-      return res.json().then(function (data) { if (!res.ok) throw new Error(data && data.error || 'Mia browser is not available.'); return data; });
+    return fetch(
+      '/api/browser-view' + path,
+      body
+        ? {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify(body),
+          }
+        : { credentials: 'include', headers: { Accept: 'application/json' } },
+    ).then(function (res) {
+      return res.json().then(function (data) {
+        if (!res.ok) throw new Error((data && data.error) || 'Mia browser is not available.');
+        return data;
+      });
     });
   };
 
-  var open = false, seq = 0, frame = null, state = { tabs: [], activeId: null }, loopToken = 0;
+  var frame = null,
+    state = { tabs: [], activeId: null },
+    loopToken = 0;
   // This page's id, so the page is laid out at the size of the viewer in use.
   var client = Math.random().toString(36).slice(2, 12);
   var view = document.createElement('div');
@@ -28,46 +41,25 @@
   view.tabIndex = 0;
   view.setAttribute('role', 'application');
   view.setAttribute('aria-label', 'Web page');
-  var img = document.createElement('img');
-  img.alt = ''; img.draggable = false; img.hidden = true;
-  // Mirror mode: the page itself, drawn here by Mia's player (mirror.html).
-  // Only Mia's own code runs in the player; rrweb draws the copied site into
-  // an inner frame the browser keeps scripts out of, so no site code runs.
-  // Same-origin is needed for rrweb to reach that inner frame. Pictures are
-  // the fallback.
-  var player = document.createElement('iframe');
-  player.className = 'web-browser-view-mirror';
-  player.setAttribute('sandbox', 'allow-scripts allow-same-origin');
-  player.setAttribute('title', 'Web page');
-  player.src = '/mirror.html';
-  // Takes the pointer and keys for the copy, which only displays.
-  var shield = document.createElement('div');
-  shield.className = 'web-browser-view-shield';
+  var img = document.createElement('canvas');
+  img.setAttribute('aria-label', 'Chromium browser pixels');
   var note = document.createElement('div');
   note.className = 'web-browser-view-note';
   note.textContent = 'Connecting to Mia’s browser…';
-  view.append(img, player, shield, note);
-  var mode = 'mirror', mirrorSeq = 0, playerReady = false, pending = [], mirrorShown = { scale: 1, width: 0, height: 0 }, mirrorFailures = 0;
-  window.addEventListener('message', function (event) {
-    if (event.source !== player.contentWindow || !event.data) return;
-    if (event.data.type === 'mia-mirror-ready') {
-      playerReady = true;
-      pending.splice(0).forEach(function (message) { player.contentWindow.postMessage(message, '*'); });
-    }
-    if (event.data.type === 'mia-mirror-error') console.warn('Mia page mirror:', event.data.message);
-    if (event.data.type === 'mia-mirror-scale') mirrorShown = { scale: event.data.scale || 1, width: event.data.width, height: event.data.height };
-  });
-  function toPlayer(message) {
-    if (playerReady) player.contentWindow.postMessage(message, '*');
-    else pending.push(message);
-  }
+  view.append(img, note);
   screen.append(view);
   var strip = document.createElement('div');
   strip.className = 'web-browser-view-tabs';
   strip.setAttribute('role', 'tablist');
   if (tabsRow) tabsRow.insertBefore(strip, document.getElementById('localBrowserCloseBtn'));
 
-  function active() { return (state.tabs || []).filter(function (t) { return t.id === state.activeId; })[0] || null; }
+  function active() {
+    return (
+      (state.tabs || []).filter(function (t) {
+        return t.id === state.activeId;
+      })[0] || null
+    );
+  }
 
   function renderTabs() {
     strip.replaceChildren();
@@ -80,200 +72,382 @@
       label.type = 'button';
       label.textContent = t.title || t.url || 'New tab';
       label.title = t.url || '';
-      label.onclick = function () { api('/command', { action: 'select', id: t.id }).then(refreshState); };
+      label.onclick = function () {
+        command('select', { id: t.id });
+      };
       var close = document.createElement('button');
-      close.type = 'button'; close.className = 'close'; close.textContent = '×';
+      close.type = 'button';
+      close.className = 'close';
+      close.textContent = '×';
       close.setAttribute('aria-label', 'Close tab');
-      close.onclick = function () { api('/command', { action: 'close', id: t.id }).then(refreshState); };
+      close.onclick = function () {
+        command('close', { id: t.id });
+      };
       tab.append(label, close);
       strip.append(tab);
     });
     var add = document.createElement('button');
-    add.type = 'button'; add.className = 'web-browser-view-add'; add.textContent = '+';
+    add.type = 'button';
+    add.className = 'web-browser-view-add';
+    add.textContent = '+';
     add.setAttribute('aria-label', 'New tab');
-    add.onclick = function () { api('/command', { action: 'new' }).then(refreshState); };
+    add.onclick = function () {
+      command('new');
+    };
     strip.append(add);
     var tab = active();
-    if (urlInput && document.activeElement !== urlInput) urlInput.value = tab && tab.url || '';
+    if (urlInput && document.activeElement !== urlInput) urlInput.value = (tab && tab.url) || '';
   }
 
   function refreshState() {
-    return api('/state').then(function (next) { state = next || state; renderTabs(); }).catch(function () {});
+    return api('/state')
+      .then(function (next) {
+        state = next || state;
+        renderTabs();
+      })
+      .catch(function () {});
   }
 
-  // One live connection: page changes are pushed as they happen, and input
-  // goes out on the same line. If it can't open or drops, long polling
-  // (mirrorLoop) takes over.
-  var socket = null;
-  function sendSize() {
-    if (!socket || socket.readyState !== 1) return;
-    var box = view.getBoundingClientRect();
-    socket.send(JSON.stringify({ type: 'size', width: Math.round(box.width), height: Math.round(box.height) }));
+  let socket,
+    request,
+    retry,
+    stateTimer,
+    wanted = false,
+    running = false;
+  let painting = Promise.resolve(),
+    sequence = 0,
+    pending = 0;
+  const ctx = img.getContext('2d', { alpha: false });
+  function resetPixels() {
+    sequence = 0;
+    frame = null;
+    ctx.clearRect(0, 0, img.width, img.height);
   }
-  function openSocket(token) {
-    if (!open || token !== loopToken || mode !== 'mirror') return;
-    var url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/browser-view/socket?client=' + client;
-    var live = false;
-    try { socket = new WebSocket(url); } catch (_) { socket = null; mirrorLoop(token); return; }
-    socket.onopen = function () { live = true; sendSize(); };
-    socket.onmessage = function (event) {
+  function size() {
+    const box = view.getBoundingClientRect();
+    return { type: 'size', width: Math.round(box.width), height: Math.round(box.height) };
+  }
+  function resize() {
+    if (socket?.readyState === 1) socket.send(JSON.stringify(size()));
+  }
+  new ResizeObserver(resize).observe(view);
+  async function paint(meta, blob, token) {
+    if (token !== loopToken) return;
+    if (meta.base !== undefined && (meta.base !== sequence || meta.tabId !== frame?.tabId))
+      throw Error('Lost frame');
+    if (meta.unchanged) {
+      sequence = meta.seq;
+      return;
+    }
+    const bitmap = await createImageBitmap(blob);
+    try {
       if (token !== loopToken) return;
-      var data; try { data = JSON.parse(event.data); } catch (_) { return; }
-      if (data.type === 'mirror') {
-        toPlayer({ type: 'mia-mirror', reset: !!data.reset, events: data.events || [] });
-        if ((data.events || []).length) note.hidden = true;
-        mirrorSeq = data.seq || mirrorSeq;
-      } else if (data.type === 'changed') refreshState();
+      if (!meta.rect) {
+        if (img.width !== bitmap.width) img.width = bitmap.width;
+        if (img.height !== bitmap.height) img.height = bitmap.height;
+      }
+      if (meta.copy) {
+        const { from, to, height } = meta.copy;
+        ctx.drawImage(img, 0, from, img.width, height, 0, to, img.width, height);
+      }
+      ctx.drawImage(bitmap, meta.rect?.x || 0, meta.rect?.y || 0);
+      frame = meta;
+      sequence = meta.seq;
+      note.hidden = true;
+    } finally {
+      bitmap.close();
+    }
+  }
+  function connect(token) {
+    const url = new URL('/api/browser-view/socket', location.href);
+    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = (socket = new WebSocket(url));
+    ws.binaryType = 'arraybuffer';
+    let connected = false;
+    ws.onopen = () => {
+      if (token !== loopToken) return ws.close();
+      connected = true;
+      resize();
     };
-    socket.onclose = function () {
+    ws.onmessage = ({ data }) => {
+      if (token !== loopToken) return;
+      if (data === 'changed') {
+        refreshState();
+        return;
+      }
+      if (++pending > 12) {
+        ws.close();
+        return;
+      }
+      painting = painting
+        .then(async () => {
+          if (token !== loopToken) return;
+          const n = new DataView(data).getUint32(0);
+          const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, n)));
+          await paint(meta, new Blob([data.slice(4 + n)], { type: 'image/png' }), token);
+        })
+        .catch(() => ws.close())
+        .finally(() => {
+          if (token === loopToken) pending--;
+        });
+    };
+    ws.onclose = () => {
+      if (token !== loopToken) return;
       socket = null;
-      if (!open || token !== loopToken) return;
-      // Dropped after working: reconnect. Never opened: poll instead.
-      if (live) setTimeout(function () { openSocket(token); }, 500); else mirrorLoop(token);
+      if (!connected) return poll(token);
+      resetPixels();
+      note.hidden = false;
+      note.textContent = 'Reconnecting…';
+      const next = ++loopToken;
+      pending = 0;
+      retry = setTimeout(() => connect(next), 400);
     };
   }
-  if (window.ResizeObserver) new ResizeObserver(sendSize).observe(view);
-
-  // Page changes arrive by long poll: the backend waits up to a second.
-  function mirrorLoop(token) {
-    if (!open || token !== loopToken || mode !== 'mirror') return;
-    var box = view.getBoundingClientRect();
-    api('/mirror?after=' + mirrorSeq + '&w=' + Math.round(box.width) + '&h=' + Math.round(box.height) + '&client=' + client).then(function (next) {
-      if (token !== loopToken) return;
-      mirrorFailures = 0;
-      if (next && (next.events.length || next.reset)) {
-        toPlayer({ type: 'mia-mirror', reset: !!next.reset, events: next.events });
-        if (next.events.length) note.hidden = true;
+  // Proxies without WebSocket upgrades still show the same Chromium pixels.
+  async function poll(token) {
+    while (token === loopToken) {
+      try {
+        const { width, height } = size();
+        request = new AbortController();
+        const response = await fetch(
+          '/api/browser-view/frame?' +
+            new URLSearchParams({
+              after: sequence,
+              w: width,
+              h: height,
+              client,
+            }),
+          { credentials: 'include', signal: request.signal, cache: 'no-store' },
+        );
+        if (!response.ok) throw Error('Browser unavailable');
+        const { data, ...meta } = await response.json();
+        if (data)
+          await paint(
+            meta,
+            new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], { type: 'image/png' }),
+            token,
+          );
+      } catch {
+        if (token !== loopToken) return;
+        note.hidden = false;
+        note.textContent = 'Waiting for Mia’s browser…';
+        await new Promise((resolve) => setTimeout(resolve, 1500));
       }
-      if (next) mirrorSeq = next.seq;
-      mirrorLoop(token);
-    }).catch(function () {
-      if (token !== loopToken) return;
-      // Mirroring isn't available here (or this page won't copy): pictures.
-      if (++mirrorFailures >= 3) { useFrames(token); return; }
-      setTimeout(function () { mirrorLoop(token); }, 1000);
-    });
+    }
   }
-  function useFrames(token) {
-    mode = 'frames'; player.hidden = true; img.hidden = false;
-    frameLoop(token);
-  }
-
-  // Frames arrive by long poll: the backend waits until the page changes.
-  function frameLoop(token) {
-    if (!open || token !== loopToken) return;
-    var box = view.getBoundingClientRect();
-    api('/frame?after=' + seq + '&w=' + Math.round(box.width) + '&h=' + Math.round(box.height) + '&client=' + client).then(function (next) {
-      if (token !== loopToken) return;
-      if (next && next.data) {
-        frame = next; seq = next.seq;
-        img.src = 'data:image/jpeg;base64,' + next.data;
-        note.hidden = true;
-      } else if (next && !next.data && !(state.tabs || []).length) {
-        note.hidden = false; note.textContent = 'No tab open. Type an address above.';
-      }
-      frameLoop(token);
-    }).catch(function (error) {
-      note.hidden = false; note.textContent = error.message;
-      setTimeout(function () { frameLoop(token); }, 2000);
-    });
-  }
-  var stateTimer = null;
-  function setOpen(visible) {
-    if (visible === open) return;
-    open = visible;
+  function syncVisibility() {
+    const next = wanted && !document.hidden && !overlay.hidden;
+    if (next === running) return;
+    running = next;
     loopToken++;
+    clearTimeout(retry);
     clearInterval(stateTimer);
-    if (socket) { try { socket.close(); } catch (_) { /* already closed */ } socket = null; }
-    if (!open) return;
-    ['localBrowserBlocked', 'localBrowserEmpty'].forEach(function (id) { var node = document.getElementById(id); if (node) node.hidden = true; });
+    request?.abort();
+    socket?.close();
+    socket = null;
+    pending = 0;
+    pressed = false;
+    resetPixels();
+    if (!running) return;
+    ['localBrowserBlocked', 'localBrowserEmpty'].forEach((id) => {
+      const node = document.getElementById(id);
+      if (node) node.hidden = true;
+    });
+    note.textContent = 'Connecting to Mia’s browser…';
+    note.hidden = false;
     refreshState();
     stateTimer = setInterval(refreshState, 1500);
-    mirrorSeq = 0;
-    if (mode === 'mirror') openSocket(loopToken); else frameLoop(loopToken);
-    setTimeout(function () { view.focus({ preventScroll: true }); }, 0);
+    connect(loopToken);
+    view.focus({ preventScroll: true });
   }
-
+  function setOpen(visible) {
+    wanted = visible;
+    syncVisibility();
+  }
+  document.addEventListener('visibilitychange', syncVisibility);
+  new MutationObserver(syncVisibility).observe(overlay, { attributes: true, attributeFilter: ['hidden'] });
+  window.addEventListener('pagehide', () => {
+    const resume = wanted;
+    setOpen(false);
+    wanted = resume;
+  });
+  window.addEventListener('pageshow', syncVisibility);
+  let queue = Promise.resolve();
+  function transmit(message) {
+    if (socket?.readyState === 1) {
+      socket.send(JSON.stringify(message));
+      return;
+    }
+    const token = loopToken;
+    queue = queue
+      .then(() => {
+        if (token !== loopToken) return;
+        return message.type === 'input'
+          ? api('/input', message.input)
+          : api('/command', message).then(refreshState);
+      })
+      .catch(() => {});
+  }
+  function command(action, extra = {}) {
+    transmit({ type: 'command', action, ...extra });
+  }
   // Where on the page (in page pixels) a point on the shown frame is. The
   // frame keeps its shape inside the panel (object-fit: contain).
   function pagePoint(event) {
-    if (mode === 'mirror') {
-      // The player draws the page from the panel's top-left at mirrorShown.scale.
-      var area = view.getBoundingClientRect(), s = mirrorShown.scale || 1;
-      var mx = (event.clientX - area.left) / s, my = (event.clientY - area.top) / s;
-      if (mx < 0 || my < 0) return null;
-      // Past the copy's edge still reaches the page, at its edge.
-      if (mirrorShown.width) mx = Math.min(mx, mirrorShown.width - 1);
-      if (mirrorShown.height) my = Math.min(my, mirrorShown.height - 1);
-      return { x: Math.round(mx), y: Math.round(my) };
-    }
     if (!frame || !frame.width) return null;
     var box = img.getBoundingClientRect();
     var scale = Math.min(box.width / frame.width, box.height / frame.height);
-    var left = box.left + (box.width - frame.width * scale) / 2, top = box.top + (box.height - frame.height * scale) / 2;
-    var x = (event.clientX - left) / scale, y = (event.clientY - top) / scale;
+    var left = box.left + (box.width - frame.width * scale) / 2,
+      top = box.top + (box.height - frame.height * scale) / 2;
+    var x = (event.clientX - left) / scale,
+      y = (event.clientY - top) / scale;
     if (x < 0 || y < 0 || x > frame.width || y > frame.height) return null;
     return { x: Math.round(x), y: Math.round(y) };
   }
   var send = function (body) {
-    body.client = client;
-    if (socket && socket.readyState === 1) { socket.send(JSON.stringify({ type: 'input', input: body })); return Promise.resolve(); }
-    return api('/input', body).catch(function () {});
+    if (!running || !frame) return;
+    transmit({ type: 'input', input: { ...body, client, tabId: frame.tabId, documentId: frame.documentId } });
   };
-  var pressed = false, lastMove = 0;
+  var pressed = false,
+    lastMove = 0;
   view.addEventListener('mousedown', function (event) {
-    var p = pagePoint(event); if (!p || event.button !== 0) return;
-    event.preventDefault(); view.focus({ preventScroll: true });
-    pressed = true; send({ type: 'down', x: p.x, y: p.y });
+    var p = pagePoint(event);
+    if (!p || event.button !== 0) return;
+    event.preventDefault();
+    view.focus({ preventScroll: true });
+    pressed = true;
+    send({ type: 'down', x: p.x, y: p.y });
   });
   window.addEventListener('mouseup', function (event) {
-    if (!pressed) return; pressed = false;
+    if (!pressed) return;
+    pressed = false;
     var p = pagePoint(event) || { x: 0, y: 0 };
     send({ type: 'up', x: p.x, y: p.y });
   });
   view.addEventListener('mousemove', function (event) {
-    var now = Date.now(); if (now - lastMove < 80) return; lastMove = now;
-    var p = pagePoint(event); if (p) send({ type: 'move', x: p.x, y: p.y });
+    var now = Date.now();
+    if (now - lastMove < 16) return;
+    lastMove = now;
+    var p = pagePoint(event);
+    if (p) send({ type: 'move', x: p.x, y: p.y });
   });
-  var wheel = { dx: 0, dy: 0, timer: null, x: 0, y: 0 };
-  view.addEventListener('wheel', function (event) {
-    var p = pagePoint(event); if (!p) return;
-    event.preventDefault();
-    wheel.dx += event.deltaX; wheel.dy += event.deltaY; wheel.x = p.x; wheel.y = p.y;
-    if (wheel.timer) return;
-    wheel.timer = setTimeout(function () {
-      send({ type: 'wheel', x: wheel.x, y: wheel.y, dx: wheel.dx, dy: wheel.dy });
-      wheel.dx = wheel.dy = 0; wheel.timer = null;
-    }, 50);
-  }, { passive: false });
-  var KEYS = { Enter: 1, Backspace: 1, Tab: 1, Escape: 1, Delete: 1, ArrowLeft: 1, ArrowRight: 1, ArrowUp: 1, ArrowDown: 1, Home: 1, End: 1, PageUp: 1, PageDown: 1 };
+  view.addEventListener(
+    'wheel',
+    function (event) {
+      const p = pagePoint(event);
+      if (!p) return;
+      event.preventDefault();
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? frame.height : 1;
+      send({ type: 'wheel', ...p, dx: event.deltaX * unit, dy: event.deltaY * unit });
+    },
+    { passive: false },
+  );
+  var KEYS = {
+    Enter: 1,
+    Backspace: 1,
+    Tab: 1,
+    Escape: 1,
+    Delete: 1,
+    ArrowLeft: 1,
+    ArrowRight: 1,
+    ArrowUp: 1,
+    ArrowDown: 1,
+    Home: 1,
+    End: 1,
+    PageUp: 1,
+    PageDown: 1,
+  };
   view.addEventListener('keydown', function (event) {
+    if (event.isComposing) return;
+    if (
+      event.key.length === 1 &&
+      (event.getModifierState('AltGraph') ||
+        (event.altKey && !event.metaKey && (!event.ctrlKey || event.key === '@')))
+    ) {
+      event.preventDefault();
+      send({ type: 'text', text: event.key });
+      return;
+    }
     var mods = [];
-    if (event.shiftKey) mods.push('shift'); if (event.ctrlKey) mods.push('control'); if (event.altKey) mods.push('alt'); if (event.metaKey) mods.push('meta');
+    if (event.shiftKey) mods.push('shift');
+    if (event.ctrlKey) mods.push('control');
+    if (event.altKey) mods.push('alt');
+    if (event.metaKey) mods.push('meta');
     var command = event.ctrlKey || event.metaKey;
+    if (event.metaKey && /^Arrow/.test(event.key)) {
+      event.preventDefault();
+      send({
+        type: 'key',
+        key: ['ArrowLeft', 'ArrowUp'].includes(event.key) ? 'Home' : 'End',
+        modifiers: [
+          ...(event.shiftKey ? ['shift'] : []),
+          ...(['ArrowUp', 'ArrowDown'].includes(event.key) ? ['control'] : []),
+        ],
+      });
+      return;
+    }
+    if (event.altKey && /^(ArrowLeft|ArrowRight|Backspace|Delete)$/.test(event.key))
+      mods = event.shiftKey ? ['shift', 'control'] : ['control'];
     // Pasting goes through the paste event, which can read the clipboard.
     if (command && event.key.toLowerCase() === 'v') return;
-    if (KEYS[event.key]) { event.preventDefault(); send({ type: 'key', key: event.key, modifiers: mods }); return; }
-    if (command && /^[a-z0-9]$/i.test(event.key)) { event.preventDefault(); send({ type: 'key', key: event.key.toLowerCase(), modifiers: mods.map(function (m) { return m === 'meta' ? 'control' : m; }) }); return; }
-    if (event.key.length === 1 && !command) { event.preventDefault(); send({ type: 'text', text: event.key }); }
+    if (KEYS[event.key]) {
+      event.preventDefault();
+      send({ type: 'key', key: event.key, modifiers: mods });
+      return;
+    }
+    if (command && /^[a-z0-9]$/i.test(event.key)) {
+      event.preventDefault();
+      send({
+        type: 'key',
+        key: event.key.toLowerCase(),
+        modifiers: mods.map(function (m) {
+          return m === 'meta' ? 'control' : m;
+        }),
+      });
+      return;
+    }
+    if (event.key.length === 1 && !command) {
+      event.preventDefault();
+      send({ type: 'text', text: event.key });
+    }
   });
   view.addEventListener('paste', function (event) {
     var text = event.clipboardData && event.clipboardData.getData('text/plain');
-    if (text) { event.preventDefault(); send({ type: 'text', text: text }); }
+    if (text) {
+      event.preventDefault();
+      send({ type: 'text', text: text });
+    }
   });
 
   window.miaNativeBrowser = {
-    render: function (visible) { setOpen(!!visible); },
+    render: function (visible) {
+      setOpen(!!visible);
+    },
     refresh: refreshState,
-    navigate: function (target) { api('/command', { action: 'navigate', value: String(target || '') }).then(refreshState); view.focus({ preventScroll: true }); return true; },
-    openTab: function (url) { api('/command', { action: 'new' }).then(function () { return api('/command', { action: 'navigate', value: String(url || '') }); }).then(refreshState); },
-    action: function (name) { if (name === 'back' || name === 'forward' || name === 'reload') api('/command', { action: name }); },
+    navigate: function (target) {
+      command('navigate', { value: String(target || '') });
+      view.focus({ preventScroll: true });
+      return true;
+    },
+    openTab: function (url) {
+      command('new');
+      command('navigate', { value: String(url || '') });
+    },
+    action: function (name) {
+      if (name === 'back' || name === 'forward' || name === 'reload') command(name);
+    },
     menuAction: function () {},
     coverForSuggestions: function () {},
-    counts: function () { return { tabs: (state.tabs || []).length, groups: 0 }; },
-    currentPage: function () { var tab = active(); return tab ? { url: tab.url, title: tab.title } : null; },
+    counts: function () {
+      return { tabs: (state.tabs || []).length, groups: 0 };
+    },
+    currentPage: function () {
+      var tab = active();
+      return tab ? { url: tab.url, title: tab.title } : null;
+    },
   };
   ['localBrowserBackBtn', 'localBrowserForwardBtn', 'localBrowserReloadBtn'].forEach(function (id) {
-    var button = document.getElementById(id); if (button) button.disabled = false;
+    var button = document.getElementById(id);
+    if (button) button.disabled = false;
   });
 })();

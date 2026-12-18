@@ -230,6 +230,11 @@ const CLERK_OAUTH_CALLBACK_ORIGIN = CLERK_CONFIG.oauthCallbackOrigin;
 // A cloud machine has no graphics device. Chrome's software fallback there
 // crashes under page captures and, after three crashes, takes Mia down with it.
 if (process.platform === "linux" && !fs.existsSync("/dev/dri")) app.disableHardwareAcceleration();
+// Virtual displays can expose a display controller without a rendering device.
+// Avoid sending multiple interpolated frames for each remote wheel event.
+if (process.platform === "linux" && (process.env.MIA_FULL_BROWSER_DIR || !fs.existsSync("/dev/dri/renderD128"))) {
+  app.commandLine.appendSwitch("disable-smooth-scrolling");
+}
 
 // Development and packaged launches deliberately share Mia's user-data
 // directory. Use Electron's process-wide lock so they cannot create competing
@@ -2215,8 +2220,6 @@ function createWindow() {
     desktopLog,
     {
       statePath: path.join(app.getPath("userData"), "miaos-browser-state.json"),
-      // Records the page shown in Mia on the web (frontend/vendor/rrweb).
-      mirrorScriptPath: path.join(ENGINEERING_ROOT, "frontend", "vendor", "rrweb", "rrweb.umd.min.js"),
       safeStorage,
       workspaceRoot: miaosWorkspacePath(),
       // `app:name` in the address bar or from a bot: the person's own app folders, then the company apps installed here.
@@ -2239,6 +2242,7 @@ function createWindow() {
     },
   );
   const windowNativeBrowser = nativeBrowser;
+  require("./display-wheel.cjs").attachDisplayWheel(window, process.env.MIA_FULL_BROWSER_DIR);
   // Apps in the page's pane (app-sandbox.cjs). A reload of Mia's own page
   // forgets its tabs, so the apps they showed close with it.
   const windowAppPanes = appPanes = createAppPanes({

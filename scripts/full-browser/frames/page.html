@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8"><title>Mia • frame timing</title>
+<style>
+  *{margin:0;box-sizing:border-box;font:14px/20px system-ui}
+  body{background:#fff;min-width:635px}
+  header,aside,canvas,input,button{position:fixed;z-index:1}
+  header{left:0;top:0;width:48px;height:12px;background:linear-gradient(90deg,#11d59b 50%,#d72f45 50%)}
+  input{left:10px;top:20px;width:620px;height:28px;font:14px/28px monospace;letter-spacing:calc(10px - 1ch);border:none;outline:none;caret-color:transparent}
+  button{top:58px;left:10px;width:100px} #play{left:125px}
+  aside,main{top:100px;width:300px;height:300px}
+  aside{left:10px;overflow:auto}
+  main{position:absolute;left:330px}
+  .row{height:20px;white-space:nowrap;padding-left:24px}
+  canvas{left:10px;top:420px}
+</style>
+<header></header><input autocomplete="off" spellcheck="false" placeholder=""><button id="reset">Reset</button><button id="play">Animate</button>
+<aside></aside><main></main><canvas width="600" height="180"></canvas>
+<script>
+  const rows=Array.from({length:190},(_,i)=>
+    '<div class="row" style="background:linear-gradient(90deg,rgb('+i+',157,53) 20px,'+(i%2?'#eee':'white')+' 20px)">Browser rendering • row '+i+'</div>').join('');
+  const list=document.querySelector('aside'),input=document.querySelector('input'),ctx=document.querySelector('canvas').getContext('2d');
+  list.innerHTML=document.querySelector('main').innerHTML=rows;
+  let raf;
+  function draw(i){
+    ctx.fillStyle='#101010';ctx.fillRect(0,0,600,180);
+    for(let j=0;j<90;j++){
+      ctx.fillStyle=j%2?'#fc7922':'#ffb527';
+      ctx.fillRect((i*4+j*13)%590,90+58*Math.sin(j*.12+i*.09),7,7);
+    }
+    ctx.fillStyle='rgb('+i+',157,53)';ctx.fillRect(0,0,20,180);
+  }
+  draw(0);
+  document.querySelector('#reset').onclick=()=>{cancelAnimationFrame(raf);draw(0);scrollTo(0,0);list.scrollTop=0;input.value=''};
+  document.querySelector('#play').onclick=()=>{
+    cancelAnimationFrame(raf);
+    let i=0;function tick(){draw(++i);if(i<180)raf=requestAnimationFrame(tick)}
+    raf=requestAnimationFrame(tick);
+  };
+</script>
