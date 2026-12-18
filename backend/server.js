@@ -6271,6 +6271,10 @@ app.post('/api/bots/archived/:id/restore', requireAuth, async (req, res) => {
 // chat. Each change rewrites Mia's profiles and restarts her gateway.
 const mcpApps = require('./mcp-apps');
 const automationAppGrants = require('./automation-app-grants');
+const memberDispatch = require('./member-dispatch');
+function linkedGrantApps() {
+  return MIAOS_AGENT_SEARCH_ONLY ? [] : memberDispatch.choices(mcpApps.linkedApps());
+}
 // A user-added app ID is a slug; this reserved non-slug ID cannot collide.
 const GOOGLE_AUTOMATION_APP_ID = '@google-workspace';
 function googleAutomationGrantApp() {
@@ -6284,7 +6288,7 @@ function googleAutomationGrantApp() {
 }
 function automationGrantCatalog() {
   const google = googleAutomationGrantApp();
-  return google ? [...mcpApps.defaultStore.list(), google] : mcpApps.defaultStore.list();
+  return [...mcpApps.defaultStore.list(), ...(google ? [google] : []), ...linkedGrantApps()];
 }
 async function availableAutomationGrantApps(owner) {
   const ready = listedMcpApps().filter((app) => !app.offered && (app.status === 'ready' || app.status === 'signed_in'));
@@ -6296,6 +6300,7 @@ async function availableAutomationGrantApps(owner) {
       if (status.connected && status.connectionRevision === google.connectionRevision) ready.push(google);
     } catch (_) { /* no Google choice while disconnected */ }
   }
+  ready.push(...linkedGrantApps());
   return ready.map((app) => ({ id: app.id, name: app.name }));
 }
 async function pauseBotIfAppGrantChanged(existing, updated) {
@@ -6462,8 +6467,9 @@ function botMcpAppsFor(bot, askerEmail) {
 function scheduledAppGrantStatus(bot, automation) {
   if (!sameOwner(bot, DEFAULT_OWNER)) return 'valid';
   const catalog = automationGrantCatalog();
-  if (!catalog.length) return 'valid';
-  return automationAppGrants.read(conn, bot, automation, catalog).status;
+  const status = automationAppGrants.read(conn, bot, automation, catalog).status;
+  if (!catalog.length && status === 'missing') return 'valid';
+  return status;
 }
 cronSync.setScheduledMcpAppsPolicy({
   approvalStatus: scheduledAppGrantStatus,
@@ -6481,14 +6487,34 @@ cronSync.setScheduledMcpAppsPolicy({
     const grant = automationAppGrants.read(conn, bot, automation, automationGrantCatalog());
     if (grant.status !== 'valid') return [];
     const ready = new Set(listedMcpApps().filter((app) => app.status === 'ready' || app.status === 'signed_in').map((app) => app.id));
-    return grant.apps.filter((app) => app.id === GOOGLE_AUTOMATION_APP_ID
-      ? !!googleAutomationGrantApp() : ready.has(app.id)).map((app) =>
-      app.id === GOOGLE_AUTOMATION_APP_ID ? 'google' : mcpApps.serverName(app.id));
+    const team = new Map(linkedGrantApps().map(app => [app.id, app.server]));
+    return grant.apps.filter((app) => team.has(app.id) || (app.id === GOOGLE_AUTOMATION_APP_ID
+      ? !!googleAutomationGrantApp() : ready.has(app.id))).map((app) =>
+      team.get(app.id) || (app.id === GOOGLE_AUTOMATION_APP_ID ? 'google' : mcpApps.serverName(app.id)));
   },
   servers: () => ({ ...mcpApps.hermesMcpServerObjects(mcpApps.defaultStore.list()),
+    ...Object.fromEntries(linkedGrantApps().map(app => [app.server, true])),
     ...(googleAutomationGrantApp() ? { google: true } : {}) }),
   serverPrefix: mcpApps.SERVER_PREFIX,
 });
+// The existing bot-app profile already has each linked stdio bridge.
+// Watch only owner-approved jobs. The signal never supplies a bot or prompt.
+if (process.env.MIA_LINKED_APPS && !MIAOS_AGENT_SEARCH_ONLY) {
+  const dispatch = memberDispatch.dispatcher({
+    current() {
+      const links = linkedGrantApps();
+      if (!links.length) return [];
+      const rows = conn.prepare("SELECT DISTINCT bot_id FROM automation_app_grants WHERE owner_email=? AND apps_json LIKE '%@wake:%'")
+        .all(String(DEFAULT_OWNER).trim().toLowerCase());
+      const bots = rows.map(row => db.loadOne(conn, 'bots', row.bot_id))
+        .filter(bot => bot && sameOwner(bot, DEFAULT_OWNER));
+      return memberDispatch.approvedWorkers(bots, (bot, automation) =>
+        automationAppGrants.read(conn, bot, automation, links));
+    },
+    run: cronSync.runBotAutomationNow,
+  });
+  setInterval(dispatch.tick, 5000).unref();
+}
 app.get('/api/mcp-apps', requireAuth, mcpAppRoute(async () => ({ apps: listedMcpApps() })));
 app.post('/api/mcp-apps/:id/oauth-client', requireInteractiveAuth, requireMcpAppOwner, mcpAppRoute(async (req) => {
   return mcpOAuthClients.save(String(req.params.id || ''), req.body || {});
@@ -6737,6 +6763,9 @@ app.put('/api/bots/:id/automations/:automationId/app-grant', requireInteractiveA
   if (!Array.isArray(appIds) || appIds.length > 30 || new Set(appIds).size !== appIds.length
     || appIds.some((id) => typeof id !== 'string' || !ready.has(id) || !catalog.some((app) => app.id === id))) {
     return res.status(400).json({ error: 'invalid_app_selection' });
+  }
+  if (!memberDispatch.validSelection(appIds)) {
+    return res.status(400).json({ error: 'isolated_wake_required', message: 'An app-triggered automation may use only its triggering app.' });
   }
   try {
     // Pause the old toolset before changing the approval. If reconciliation
