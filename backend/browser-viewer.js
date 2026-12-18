@@ -60,17 +60,18 @@ function createBrowserViewer({
     const routes = express.Router();
     const send = (res, promise) => promise.then((value) => res.json(value || {}), (error) => res.status(error.status || 500).json({ error: error.message }));
     routes.get('/available', requireAuth, (_req, res) => res.json({ available: available() }));
-    routes.get('/state', requireAuth, (_req, res) => send(res, call('state')));
-    // Waits up to ~1.5 s in the shell for a frame newer than `after`.
-    routes.get('/frame', requireAuth, (req, res) => send(res, call('frame', {
+    routes.get('/state', requireInteractiveAuth, (_req, res) => send(res, call('state')));
+    // Waits up to 250 ms in the shell for a frame newer than `after`.
+    routes.get('/frame', requireInteractiveAuth, (req, res) => send(res, call('frame', {
       after: Number(req.query.after) || 0, width: Number(req.query.w) || 0, height: Number(req.query.h) || 0,
       client: String(req.query.client || '').slice(0, 64),
     }, 4000)));
     routes.post('/input', requireInteractiveAuth, express.json({ limit: '16kb' }), (req, res) => {
       const body = req.body || {};
+      if (!Number.isSafeInteger(body.tabId) || !Number.isSafeInteger(body.documentId)) return res.status(400).json({ error: 'missing browser frame' });
       if (!INPUTS.has(body.type)) return res.status(400).json({ error: 'unknown input' });
       return send(res, call('input', {
-        type: body.type, x: Number(body.x) || 0, y: Number(body.y) || 0, dx: Number(body.dx) || 0, dy: Number(body.dy) || 0,
+        tabId: body.tabId, documentId: body.documentId, type: body.type, x: Number(body.x) || 0, y: Number(body.y) || 0, dx: Number(body.dx) || 0, dy: Number(body.dy) || 0,
         text: typeof body.text === 'string' ? body.text.slice(0, 2000) : '', key: typeof body.key === 'string' ? body.key.slice(0, 40) : '',
         modifiers: Array.isArray(body.modifiers) ? body.modifiers.slice(0, 4).map(String) : [],
         client: typeof body.client === 'string' ? body.client.slice(0, 64) : '',
@@ -84,7 +85,12 @@ function createBrowserViewer({
     return routes;
   }
 
-  return { available, call, router };
+  function attachSocket(server, { authenticate }) {
+    return require('./browser-pixel-socket').attach(server, {
+      authenticate, call, available, inputs: INPUTS, commands: COMMANDS,
+    });
+  }
+  return { available, call, router, attachSocket };
 }
 
 module.exports = { createBrowserViewer };

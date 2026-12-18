@@ -9,6 +9,10 @@ install newer `.deb` packages manually.
 
 ## [Unreleased]
 
+### Changed
+- The web browser panel streams the active Chromium tab. It sends changed regions, reuses matching rows during scrolling, and stops streaming when the panel is hidden.
+- Browser automation can request incremental page reads scoped to its session and tab.
+
 ## [0.3.19] — 2026-12-17
 
 ### Added

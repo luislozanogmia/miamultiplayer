@@ -230,6 +230,11 @@ const CLERK_OAUTH_CALLBACK_ORIGIN = CLERK_CONFIG.oauthCallbackOrigin;
 // A cloud machine has no graphics device. Chrome's software fallback there
 // crashes under page captures and, after three crashes, takes Mia down with it.
 if (process.platform === "linux" && !fs.existsSync("/dev/dri")) app.disableHardwareAcceleration();
+// Virtual displays can expose a display controller without a rendering device.
+// Avoid sending multiple interpolated frames for each remote wheel event.
+if (process.platform === "linux" && !fs.existsSync("/dev/dri/renderD128")) {
+  app.commandLine.appendSwitch("disable-smooth-scrolling");
+}
 
 // Development and packaged launches deliberately share Mia's user-data
 // directory. Use Electron's process-wide lock so they cannot create competing

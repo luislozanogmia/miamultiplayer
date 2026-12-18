@@ -1357,7 +1357,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     // shown also moves off the window, keeping its size so its page keeps its
     // layout and can still be captured. Clicks then only reach the tab in front.
     const hide = (tab, size) => {
-      tab.view.setVisible(false);
+      tab.view.setVisible(tab.id === viewer.tabId && tab.id === activeId);
       tab.view.setBounds({ x: -(size.width + OFFSCREEN_GAP), y: 0, width: size.width, height: size.height });
     };
     const fullscreenTab = tabs.get(fullscreenId);
@@ -1953,7 +1953,18 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
   // clicks and keys come back as real input. Only the backend reaches this,
   // with its own token (main.cjs); bots never do. A viewer that stops asking
   // ends the screencast.
-  const VIEWER_IDLE_MS = 15000;
+  const VIEWER_IDLE_MS = 5000;
+  const pixels = require('./browser-pixels.cjs').createEncoder(nativeImage);
+  const readChanges = require('./browser-reads/index.cjs')();
+  let scrollHint = 0;
+  let viewing = 0;
+  function invalidateFrame() {
+    pixels.reset();
+    scrollHint = 0;
+    viewer.frame = null;
+    for (const wake of viewer.waiters) wake();
+    viewer.waiters.clear();
+  }
   const viewer = { tabId: null, wc: null, frame: null, seq: 0, waiters: new Set(), lastSeen: 0, idleTimer: null, onMessage: null, size: null, applied: "", clients: new Map() };
   // Several web pages can watch at once. The page lays out at the size of the
   // one the person last clicked or typed in (else the one that asked last),
@@ -1977,13 +1988,20 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
   }
   function viewerStop() {
     const wc = viewer.wc;
+    viewing++;
+    invalidateFrame();
+    if (wc && !wc.isDestroyed()) {
+      wc.setBackgroundThrottling?.(viewer.throttling);
+      wc.removeListener('did-start-navigation', viewer.onNavigation);
+      if (viewer.onMessage) wc.debugger.removeListener("message", viewer.onMessage);
+    }
     if (wc && !wc.isDestroyed() && wc.debugger.isAttached()) {
       wc.debugger.sendCommand("Page.stopScreencast").catch(() => {});
       wc.debugger.sendCommand("Emulation.clearDeviceMetricsOverride").catch(() => {});
-      if (viewer.onMessage) wc.debugger.removeListener("message", viewer.onMessage);
       try { wc.debugger.detach(); } catch (_) { /* already gone */ }
     }
     Object.assign(viewer, { tabId: null, wc: null, frame: null, onMessage: null, applied: "" });
+    if (wc) layout();
   }
   async function viewerFollowFront() {
     const tab = active();
@@ -1993,45 +2011,55 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
     const wc = tab.view.webContents;
     if (wc.isDestroyed() || wc.debugger.isAttached() || tab.capturePending) return;
     wc.debugger.attach("1.3");
+    const generation = viewing;
+    viewer.onNavigation = (_event, _url, inPlace, main) => {
+      if (main) invalidateFrame();
+    };
+    wc.on('did-start-navigation', viewer.onNavigation);
     viewer.onMessage = (_event, method, params) => {
       if (method !== "Page.screencastFrame" || !params) return;
       wc.debugger.sendCommand("Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {});
+      if (generation !== viewing || activeId !== tab.id || wc !== viewer.wc || wc.isLoadingMainFrame()) return;
       const meta = params.metadata || {};
       const shown = viewer.applied && viewer.size ? viewer.size : { width: meta.deviceWidth, height: meta.deviceHeight };
-      viewer.frame = { data: params.data, width: Math.round(shown.width || 0), height: Math.round(shown.height || 0), tabId: tab.id };
+      viewer.frame = { scrollY: meta.scrollOffsetY, documentId: tab.sequence, data: params.data, width: Math.round(shown.width || 0), height: Math.round(shown.height || 0), tabId: tab.id };
       viewer.seq += 1;
       for (const wake of viewer.waiters) wake();
       viewer.waiters.clear();
     };
     wc.debugger.on("message", viewer.onMessage);
-    Object.assign(viewer, { tabId: tab.id, wc, casting: false });
-    await viewerStartCast();
+    Object.assign(viewer, { tabId: tab.id, wc, casting: false, throttling: wc.getBackgroundThrottling?.() ?? true });
+    // Keep the offscreen surface compositing only while somebody watches.
+    wc.setBackgroundThrottling?.(false);
+    layout();
   }
   // Pictures of the tab in front, streamed while a web viewer is open.
   async function viewerStartCast() {
     if (!viewer.wc || viewer.casting || viewer.wc.isDestroyed()) return;
     viewer.casting = true;
-    await viewer.wc.debugger.sendCommand("Page.startScreencast", { format: "jpeg", quality: 70, maxWidth: 1600, maxHeight: 1600, everyNthFrame: 1 }).catch(() => { viewer.casting = false; });
+    await viewer.wc.debugger.sendCommand("Page.startScreencast", { format: "png", maxWidth: 1920, maxHeight: 1200, everyNthFrame: 1 }).catch(() => { viewer.casting = false; });
   }
   async function viewerCapture() {
-    const wc = viewer.wc;
-    if (!wc || wc.isDestroyed() || !wc.debugger.isAttached()) return;
+    const wc = viewer.wc, generation = viewing, seq = viewer.seq, documentId = active()?.sequence;
+    if (!wc || wc.isDestroyed() || !wc.debugger.isAttached() || wc.isLoadingMainFrame()) return;
     try {
       const metrics = await wc.debugger.sendCommand("Page.getLayoutMetrics");
       const size = (metrics && (metrics.cssLayoutViewport || metrics.layoutViewport)) || {};
-      const shot = await wc.debugger.sendCommand("Page.captureScreenshot", { format: "jpeg", quality: 70, captureBeyondViewport: false, fromSurface: true });
+      const shot = await wc.debugger.sendCommand("Page.captureScreenshot", { format: "png", captureBeyondViewport: false, fromSurface: true });
+      if (documentId !== active()?.sequence || viewer.wc !== wc || generation !== viewing || seq !== viewer.seq || viewer.tabId !== activeId || wc.isLoadingMainFrame()) return;
       if (!shot || typeof shot.data !== "string") return;
       if (viewer.frame && viewer.frame.data === shot.data) return;
       // Clicks map onto the whole picture, scrollbar included, so the frame's
       // size is the laid-out window size, not the content area inside it.
       const shown = viewer.applied && viewer.size ? viewer.size : { width: size.clientWidth, height: size.clientHeight };
-      viewer.frame = { data: shot.data, width: Math.round(shown.width || 0), height: Math.round(shown.height || 0), tabId: viewer.tabId };
+      viewer.frame = { documentId, data: shot.data, width: Math.round(shown.width || 0), height: Math.round(shown.height || 0), tabId: viewer.tabId };
       viewer.seq += 1;
     } catch (_) { /* the tab changed or closed mid-capture */ }
   }
   async function viewerApplySize() {
     const wanted = viewer.size ? `${viewer.size.width}x${viewer.size.height}` : "";
     if (!viewer.wc || !wanted || viewer.applied === wanted) return;
+    invalidateFrame();
     viewer.applied = wanted;
     await viewer.wc.debugger.sendCommand("Emulation.setDeviceMetricsOverride", { width: viewer.size.width, height: viewer.size.height, deviceScaleFactor: 0, mobile: false }).catch(() => { viewer.applied = ""; });
   }
@@ -2043,32 +2071,46 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
   }
   const VIEWER_KEYS = new Set(["Enter", "Backspace", "Tab", "Escape", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Space"]);
   async function viewerCall(method, params = {}) {
-    viewerTouch();
+    if (method === "release") {
+      viewer.clients.delete(String(params.client || "").slice(0,64));
+      if (!viewer.clients.size) viewerStop();
+      return {ok:true};
+    }
     if (method === "state") {
       const now = state();
       return { inputs: viewer.inputs || 0, lastInput: viewer.lastInput || null, activeId: now.activeId, tabs: now.tabs.map(tab => ({ id: tab.id, title: tab.title, url: tab.url, favicon: tab.favicon, loading: tab.loading, groupId: tab.groupId, private: !!tab.private })), groups: now.groups };
     }
     if (method === "frame") {
+      viewerTouch();
       // The page lays itself out at the web panel's size, like a window.
       viewerSizeFor(params.client, Math.round(Number(params.width) || 0), Math.round(Number(params.height) || 0));
       await viewerFollowFront();
-      await viewerStartCast();
       await viewerApplySize();
+      await viewerStartCast();
       const after = Number(params.after) || 0;
-      if (viewer.seq <= after) {
+      if (viewer.frame && viewer.frame.documentId !== active()?.sequence) invalidateFrame();
+      if (!viewer.frame || viewer.seq <= after) {
         await new Promise(resolve => {
-          const wake = () => resolve();
+          const wake = () => { clearTimeout(timer); viewer.waiters.delete(wake); resolve(); };
+          const timer = setTimeout(wake, 250);
+          timer.unref?.();
           viewer.waiters.add(wake);
-          setTimeout(() => { viewer.waiters.delete(wake); resolve(); }, 250).unref?.();
         });
       }
       // A tab not on the desktop's screen paints no screencast frames, so
       // capture it directly; only a changed picture counts as a new frame.
-      if (viewer.seq <= after) await viewerCapture();
-      return viewer.frame && viewer.tabId === activeId ? { seq: viewer.seq, ...viewer.frame } : { seq: viewer.seq, data: null };
+      if (!viewer.frame && viewer.tabId === activeId) await viewerCapture();
+      if (!viewer.frame || viewer.tabId !== activeId || viewer.seq === after)
+        return { seq: viewer.seq, data:null, tabId:activeId };
+      const full = {seq: viewer.seq, ...viewer.frame};
+      if (!params.delta) return full;
+      const hint = scrollHint;
+      scrollHint = 0;
+      return pixels.encode(full,after,hint);
     }
     const tab = active();
     if (method === "input") {
+      if (!tab || params.tabId !== activeId || params.documentId !== tab.sequence || tab.view.webContents.isLoadingMainFrame()) return { ok: false };
       const senderId = String(params.client || "").slice(0, 64) || "default";
       const sender = viewer.clients.get(senderId) || { seen: Date.now() };
       sender.input = Date.now();
@@ -2090,6 +2132,7 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
       } else if (type === "move") {
         wc.sendInputEvent({ type: "mouseMove", x, y });
       } else if (type === "wheel") {
+        scrollHint += Number(params.dy) || 0;
         wc.sendInputEvent({ type: "mouseWheel", x, y, deltaX: -(Number(params.dx) || 0), deltaY: -(Number(params.dy) || 0) });
       } else if (type === "text") {
         const text = String(params.text || "").slice(0, 2000);
@@ -2225,7 +2268,7 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
     return text.length > maximum ? text.slice(0, maximum) : text;
   }
 
-  async function protocolRead(tab, params) {
+  async function protocolRead(tab, params, identity) {
     const maxChars = boundedInteger(params.max_chars, 4000, 1, MAX_PROTOCOL_PAGE_TEXT);
     const selector = params.selector === undefined ? null : String(params.selector).trim();
     if (selector && selector.length > MAX_PROTOCOL_SELECTOR) {
@@ -2254,6 +2297,10 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
           if (store?.get(actorId)?.id === ${JSON.stringify(previousSnapshot.id)}) store.delete(actorId);
         })()`, true); // Do not erase a newer concurrently completed vacuum.
       }
+      if (params.mode === "changes") {
+        return readChanges({ tab, params, identity, execute: readOnlyScript, error: protocolError });
+      }
+      if (params.mode !== undefined && params.mode !== "full") return Promise.reject(protocolError("INVALID_MODE", "Unsupported read mode."));
       result = await protocolScript(tab, script);
     } catch (error) {
       throw protocolError("BROWSER_ERROR", error.message);
@@ -2991,6 +3038,7 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
         active_url: current ? current.url : "",
         active_title: current ? (current.title || current.url || "New tab") : "",
       };
+      status.capabilities = ["read_changes_v1"];
       if (actor) status.your_tabs = ownedTabs.length;
       else Object.assign(status, workspaceFields());
       return status;
@@ -3127,7 +3175,7 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
     if (method === "read") {
       await waitForProtocolPage(tab, "none");
       if (actor && !botOwnsTab(actor, tab)) throw protocolError("TAB_NOT_FOUND", "This tab is no longer assigned to this bot.");
-      return protocolRead(tab, params);
+      return protocolRead(tab, params, [params.actor_id, actor?.botId, actorSession]);
     }
     if (method === "vacuum") {
       if (params.url) {
