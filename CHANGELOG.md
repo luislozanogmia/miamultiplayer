@@ -9,9 +9,12 @@ install newer `.deb` packages manually.
 
 ## [Unreleased]
 
+## [0.3.20] — 2026-12-18
+
 ### Changed
 - The web browser panel streams the active Chromium tab. It sends changed regions, reuses matching rows during scrolling, and stops streaming when the panel is hidden.
 - Browser automation can request incremental page reads scoped to its session and tab.
+- On a dedicated single-owner Linux VM, an opt-in launcher can show and control the full Mia desktop from one selected device on the owner's Tailscale network. The launcher is run separately from the Linux package; installing the package does not enable remote desktop access.
 
 ## [0.3.19] — 2026-12-17
 
