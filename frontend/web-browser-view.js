@@ -29,38 +29,11 @@
   view.setAttribute('role', 'application');
   view.setAttribute('aria-label', 'Web page');
   var img = document.createElement('img');
-  img.alt = ''; img.draggable = false; img.hidden = true;
-  // Mirror mode: the page itself, drawn here by Mia's player (mirror.html).
-  // Only Mia's own code runs in the player; rrweb draws the copied site into
-  // an inner frame the browser keeps scripts out of, so no site code runs.
-  // Same-origin is needed for rrweb to reach that inner frame. Pictures are
-  // the fallback.
-  var player = document.createElement('iframe');
-  player.className = 'web-browser-view-mirror';
-  player.setAttribute('sandbox', 'allow-scripts allow-same-origin');
-  player.setAttribute('title', 'Web page');
-  player.src = '/mirror.html';
-  // Takes the pointer and keys for the copy, which only displays.
-  var shield = document.createElement('div');
-  shield.className = 'web-browser-view-shield';
+  img.alt = ''; img.draggable = false;
   var note = document.createElement('div');
   note.className = 'web-browser-view-note';
   note.textContent = 'Connecting to Mia’s browser…';
-  view.append(img, player, shield, note);
-  var mode = 'mirror', mirrorSeq = 0, playerReady = false, pending = [], mirrorShown = { scale: 1, width: 0, height: 0 }, mirrorFailures = 0;
-  window.addEventListener('message', function (event) {
-    if (event.source !== player.contentWindow || !event.data) return;
-    if (event.data.type === 'mia-mirror-ready') {
-      playerReady = true;
-      pending.splice(0).forEach(function (message) { player.contentWindow.postMessage(message, '*'); });
-    }
-    if (event.data.type === 'mia-mirror-error') console.warn('Mia page mirror:', event.data.message);
-    if (event.data.type === 'mia-mirror-scale') mirrorShown = { scale: event.data.scale || 1, width: event.data.width, height: event.data.height };
-  });
-  function toPlayer(message) {
-    if (playerReady) player.contentWindow.postMessage(message, '*');
-    else pending.push(message);
-  }
+  view.append(img, note);
   screen.append(view);
   var strip = document.createElement('div');
   strip.className = 'web-browser-view-tabs';
@@ -101,64 +74,6 @@
     return api('/state').then(function (next) { state = next || state; renderTabs(); }).catch(function () {});
   }
 
-  // One live connection: page changes are pushed as they happen, and input
-  // goes out on the same line. If it can't open or drops, long polling
-  // (mirrorLoop) takes over.
-  var socket = null;
-  function sendSize() {
-    if (!socket || socket.readyState !== 1) return;
-    var box = view.getBoundingClientRect();
-    socket.send(JSON.stringify({ type: 'size', width: Math.round(box.width), height: Math.round(box.height) }));
-  }
-  function openSocket(token) {
-    if (!open || token !== loopToken || mode !== 'mirror') return;
-    var url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/browser-view/socket?client=' + client;
-    var live = false;
-    try { socket = new WebSocket(url); } catch (_) { socket = null; mirrorLoop(token); return; }
-    socket.onopen = function () { live = true; sendSize(); };
-    socket.onmessage = function (event) {
-      if (token !== loopToken) return;
-      var data; try { data = JSON.parse(event.data); } catch (_) { return; }
-      if (data.type === 'mirror') {
-        toPlayer({ type: 'mia-mirror', reset: !!data.reset, events: data.events || [] });
-        if ((data.events || []).length) note.hidden = true;
-        mirrorSeq = data.seq || mirrorSeq;
-      } else if (data.type === 'changed') refreshState();
-    };
-    socket.onclose = function () {
-      socket = null;
-      if (!open || token !== loopToken) return;
-      // Dropped after working: reconnect. Never opened: poll instead.
-      if (live) setTimeout(function () { openSocket(token); }, 500); else mirrorLoop(token);
-    };
-  }
-  if (window.ResizeObserver) new ResizeObserver(sendSize).observe(view);
-
-  // Page changes arrive by long poll: the backend waits up to a second.
-  function mirrorLoop(token) {
-    if (!open || token !== loopToken || mode !== 'mirror') return;
-    var box = view.getBoundingClientRect();
-    api('/mirror?after=' + mirrorSeq + '&w=' + Math.round(box.width) + '&h=' + Math.round(box.height) + '&client=' + client).then(function (next) {
-      if (token !== loopToken) return;
-      mirrorFailures = 0;
-      if (next && (next.events.length || next.reset)) {
-        toPlayer({ type: 'mia-mirror', reset: !!next.reset, events: next.events });
-        if (next.events.length) note.hidden = true;
-      }
-      if (next) mirrorSeq = next.seq;
-      mirrorLoop(token);
-    }).catch(function () {
-      if (token !== loopToken) return;
-      // Mirroring isn't available here (or this page won't copy): pictures.
-      if (++mirrorFailures >= 3) { useFrames(token); return; }
-      setTimeout(function () { mirrorLoop(token); }, 1000);
-    });
-  }
-  function useFrames(token) {
-    mode = 'frames'; player.hidden = true; img.hidden = false;
-    frameLoop(token);
-  }
-
   // Frames arrive by long poll: the backend waits until the page changes.
   function frameLoop(token) {
     if (!open || token !== loopToken) return;
@@ -184,29 +99,17 @@
     open = visible;
     loopToken++;
     clearInterval(stateTimer);
-    if (socket) { try { socket.close(); } catch (_) { /* already closed */ } socket = null; }
     if (!open) return;
     ['localBrowserBlocked', 'localBrowserEmpty'].forEach(function (id) { var node = document.getElementById(id); if (node) node.hidden = true; });
     refreshState();
     stateTimer = setInterval(refreshState, 1500);
-    mirrorSeq = 0;
-    if (mode === 'mirror') openSocket(loopToken); else frameLoop(loopToken);
+    frameLoop(loopToken);
     setTimeout(function () { view.focus({ preventScroll: true }); }, 0);
   }
 
   // Where on the page (in page pixels) a point on the shown frame is. The
   // frame keeps its shape inside the panel (object-fit: contain).
   function pagePoint(event) {
-    if (mode === 'mirror') {
-      // The player draws the page from the panel's top-left at mirrorShown.scale.
-      var area = view.getBoundingClientRect(), s = mirrorShown.scale || 1;
-      var mx = (event.clientX - area.left) / s, my = (event.clientY - area.top) / s;
-      if (mx < 0 || my < 0) return null;
-      // Past the copy's edge still reaches the page, at its edge.
-      if (mirrorShown.width) mx = Math.min(mx, mirrorShown.width - 1);
-      if (mirrorShown.height) my = Math.min(my, mirrorShown.height - 1);
-      return { x: Math.round(mx), y: Math.round(my) };
-    }
     if (!frame || !frame.width) return null;
     var box = img.getBoundingClientRect();
     var scale = Math.min(box.width / frame.width, box.height / frame.height);
@@ -217,7 +120,6 @@
   }
   var send = function (body) {
     body.client = client;
-    if (socket && socket.readyState === 1) { socket.send(JSON.stringify({ type: 'input', input: body })); return Promise.resolve(); }
     return api('/input', body).catch(function () {});
   };
   var pressed = false, lastMove = 0;

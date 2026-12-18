@@ -1984,10 +1984,8 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
       try { wc.debugger.detach(); } catch (_) { /* already gone */ }
     }
     Object.assign(viewer, { tabId: null, wc: null, frame: null, onMessage: null, applied: "" });
-    if (mirror.wc && !mirror.wc.isDestroyed()) mirrorRun(mirror.wc, MIRROR_STOP).catch(() => {});
-    Object.assign(mirror, { tabId: null, wc: null });
   }
-  async function viewerFollowFront({ screencast = true } = {}) {
+  async function viewerFollowFront() {
     const tab = active();
     if (!tab) { viewerStop(); return; }
     if (viewer.tabId === tab.id && viewer.wc === tab.view.webContents && !viewer.wc.isDestroyed()) return;
@@ -2007,10 +2005,9 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
     };
     wc.debugger.on("message", viewer.onMessage);
     Object.assign(viewer, { tabId: tab.id, wc, casting: false });
-    if (screencast) await viewerStartCast();
+    await viewerStartCast();
   }
-  // Pictures only for the picture viewer; mirroring needs none, which keeps
-  // a machine without a GPU from rendering frames nobody looks at.
+  // Pictures of the tab in front, streamed while a web viewer is open.
   async function viewerStartCast() {
     if (!viewer.wc || viewer.casting || viewer.wc.isDestroyed()) return;
     viewer.casting = true;
@@ -2044,79 +2041,6 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
     viewer.idleTimer = setTimeout(() => { if (Date.now() - viewer.lastSeen >= VIEWER_IDLE_MS) viewerStop(); }, VIEWER_IDLE_MS + 100);
     viewer.idleTimer.unref?.();
   }
-  // Mirroring: instead of pictures, the web page gets the tab's page itself
-  // (rrweb: a full copy, then each change) and draws it locally, so text is
-  // sharp and changes are small. The recorder runs in its own isolated world
-  // of the tab in front only; a tab left behind stops recording.
-  const MIRROR_WORLD = 1201;
-  let mirrorScript = null;
-  const mirror = { tabId: null, wc: null, events: [], seq: 0, base: 0, polling: null };
-  function mirrorSource() {
-    if (mirrorScript === null) {
-      try { mirrorScript = fs.readFileSync(String(options.mirrorScriptPath || ""), "utf8"); } catch (_) { mirrorScript = ""; }
-    }
-    return mirrorScript;
-  }
-  const MIRROR_START = `(() => {
-    if (window.__miaMirror) return "running";
-    const box = { events: [], stop: null };
-    window.__miaMirror = box;
-    box.stop = rrweb.record({
-      emit(event) { box.events.push(event); if (box.events.length > 5000) box.events.splice(0, box.events.length - 5000); },
-      sampling: { mousemove: false, scroll: 50, input: "last" },
-      inlineStylesheet: true, recordCanvas: false, collectFonts: false,
-      maskInputOptions: { password: true },
-    });
-    return "started";
-  })()`;
-  const MIRROR_DRAIN = `(() => {
-    const box = window.__miaMirror;
-    if (!box) return null;
-    return JSON.stringify(box.events.splice(0));
-  })()`;
-  const MIRROR_STOP = `(() => { const box = window.__miaMirror; if (box && box.stop) box.stop(); delete window.__miaMirror; return true; })()`;
-  async function mirrorRun(wc, code) {
-    return wc.executeJavaScriptInIsolatedWorld(MIRROR_WORLD, [{ code }], false);
-  }
-  function mirrorReset() {
-    mirror.events = []; mirror.base = mirror.seq + 1;
-  }
-  async function mirrorDrain() {
-    const tab = active();
-    if (!tab) return;
-    const wc = tab.view.webContents;
-    if (wc.isDestroyed()) return;
-    if (mirror.tabId !== tab.id || mirror.wc !== wc) {
-      if (mirror.wc && !mirror.wc.isDestroyed()) mirrorRun(mirror.wc, MIRROR_STOP).catch(() => {});
-      Object.assign(mirror, { tabId: tab.id, wc });
-      mirrorReset();
-      await mirrorRun(wc, MIRROR_STOP).catch(() => {});
-    }
-    let drained = await mirrorRun(wc, MIRROR_DRAIN).catch(() => null);
-    if (drained === null) {
-      // A new page (or a page that just loaded): start recording; its first
-      // events are a full copy of the page.
-      const source = mirrorSource();
-      if (!source) throw protocolError("BROWSER_ERROR", "Page mirroring is not available.");
-      await mirrorRun(wc, `${source};\n${MIRROR_START}`).catch(() => {});
-      drained = await mirrorRun(wc, MIRROR_DRAIN).catch(() => null);
-    }
-    const events = drained ? JSON.parse(drained) : [];
-    for (const event of events) {
-      // A Meta event opens a new copy of the page: older events no longer matter.
-      if (event && event.type === 4) mirrorReset();
-      mirror.seq += 1;
-      mirror.events.push({ seq: mirror.seq, event });
-    }
-    if (mirror.events.length > 20000) mirror.events.splice(0, mirror.events.length - 20000);
-  }
-  async function mirrorSince(after) {
-    // A viewer behind the last full copy starts again from it.
-    const from = after < mirror.base - 1 || after > mirror.seq ? mirror.base - 1 : after;
-    const list = mirror.events.filter(item => item.seq > from);
-    return { seq: mirror.seq, reset: from !== after || after === 0, tabId: mirror.tabId, events: list.map(item => item.event) };
-  }
-
   const VIEWER_KEYS = new Set(["Enter", "Backspace", "Tab", "Escape", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Space"]);
   async function viewerCall(method, params = {}) {
     viewerTouch();
@@ -2142,19 +2066,6 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
       // capture it directly; only a changed picture counts as a new frame.
       if (viewer.seq <= after) await viewerCapture();
       return viewer.frame && viewer.tabId === activeId ? { seq: viewer.seq, ...viewer.frame } : { seq: viewer.seq, data: null };
-    }
-    if (method === "mirror") {
-      viewerSizeFor(params.client, Math.round(Number(params.width) || 0), Math.round(Number(params.height) || 0));
-      await viewerFollowFront({ screencast: false });
-      await viewerApplySize();
-      const after = Math.max(0, Number(params.after) || 0);
-      // Waits up to a second for the page to change, looking every 25 ms.
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        await mirrorDrain();
-        if (mirror.seq > after || after === 0 || after < mirror.base - 1) break;
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-      return { ...(await mirrorSince(after)), width: viewer.size ? viewer.size.width : 0, height: viewer.size ? viewer.size.height : 0 };
     }
     const tab = active();
     if (method === "input") {

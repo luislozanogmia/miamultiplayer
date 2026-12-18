@@ -4457,8 +4457,6 @@ body:has(.app-prompt-overlay.open, .drawer-overlay.open, .styled-scrim.open) .mi
 .web-browser-view-tab button:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;text-align:left;}
 .web-browser-view-tab .close{padding:0 6px;opacity:.6;}
 .web-browser-view-add{appearance:none;border:0;background:none;font:16px/20px var(--styled-sans,system-ui);cursor:pointer;padding:0 8px;}
-.web-browser-view-mirror{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff;}
-.web-browser-view-shield{position:absolute;inset:0;}
 /* Copy button: last item in a message's header, pushed to the far end
    (the left end on your own messages, whose header runs right to left). A
    grouped follow-up has no header, so the button floats at the top beside
