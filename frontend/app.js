@@ -16444,6 +16444,15 @@
         return '<label class="cip-automation-app-choice"><input type="checkbox" value="' + esc(app.id) + '"' +
           (selected.has(app.id) ? ' checked' : '') + '> ' + esc(app.name) + '</label>';
       }).join('') : 'No connected apps are ready.';
+      if(ready.some(function(app){return app.id.startsWith('@wake:');})){
+        grantChoices.insertAdjacentHTML('afterbegin','<p class="cip-automation-prompt-warning">Choose one app to start this automation when tasks are due. Use one enabled worker per app. Keep the normal schedule as a fallback.</p>');
+        grantChoices.addEventListener('change', function(event){
+          if(!event.target.checked) return;
+          grantChoices.querySelectorAll('input[type=checkbox]').forEach(function(choice){
+            if(choice!==event.target && (event.target.value.startsWith('@wake:') || choice.value.startsWith('@wake:'))) choice.checked=false;
+          });
+        });
+      }
       if(!isNew && automation.enabled === true && grantStatus !== 'valid'){
         grantChoices.insertAdjacentHTML('afterbegin', '<p class="cip-automation-prompt-warning" role="status">'
           + 'This scheduled run is paused until you review its app access and save. You can choose no apps.</p>');
