@@ -907,17 +907,16 @@
         setTimeout(checkManagedRouterStatus, 20000);
       }
     });
-    Promise.resolve(initialRender).then(function(){
+    function finishInitialRender(){
       startLiveRefreshPolling();
       setAppLoading(false);
       signalDesktopHydrated();
       restoreLocalBrowserAfterBoot();
-    }, function(){
-      startLiveRefreshPolling();
-      setAppLoading(false);
-      signalDesktopHydrated();
-      restoreLocalBrowserAfterBoot();
-    });
+      if(window.miaDesktop && window.MiaWebPlatformAnnouncement){
+        window.MiaWebPlatformAnnouncement.showOnce({url: 'https://miamultiplayer.com/#pricing'});
+      }
+    }
+    Promise.resolve(initialRender).then(finishInitialRender, finishInitialRender);
   }
 
   function setLoginEnabled(enabled){
