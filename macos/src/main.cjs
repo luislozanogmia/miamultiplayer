@@ -232,7 +232,7 @@ const CLERK_OAUTH_CALLBACK_ORIGIN = CLERK_CONFIG.oauthCallbackOrigin;
 if (process.platform === "linux" && !fs.existsSync("/dev/dri")) app.disableHardwareAcceleration();
 // Virtual displays can expose a display controller without a rendering device.
 // Avoid sending multiple interpolated frames for each remote wheel event.
-if (process.platform === "linux" && !fs.existsSync("/dev/dri/renderD128")) {
+if (process.platform === "linux" && (process.env.MIA_FULL_BROWSER_DIR || !fs.existsSync("/dev/dri/renderD128"))) {
   app.commandLine.appendSwitch("disable-smooth-scrolling");
 }
 
@@ -2242,6 +2242,7 @@ function createWindow() {
     },
   );
   const windowNativeBrowser = nativeBrowser;
+  require("./display-wheel.cjs").attachDisplayWheel(window, process.env.MIA_FULL_BROWSER_DIR);
   // Apps in the page's pane (app-sandbox.cjs). A reload of Mia's own page
   // forgets its tabs, so the apps they showed close with it.
   const windowAppPanes = appPanes = createAppPanes({
