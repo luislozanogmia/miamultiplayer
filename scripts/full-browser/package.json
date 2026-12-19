@@ -14,6 +14,7 @@
     "fixture": "node fixture.cjs",
     "verify": "node verify.cjs",
     "frames": "bash frames/run.sh",
-    "report": "node frames/report.cjs && node frames/compare.cjs"
+    "report": "node frames/report.cjs && node frames/compare.cjs",
+    "panes": "xvfb-run -a -s \"-screen 0 1700x1250x24 -nolisten tcp\" node frames/panes.cjs"
   }
 }

@@ -137,6 +137,7 @@ function harness(options = {}) {
       constructor(options) { this.options = options; this.webContents = new Contents(); views.push(this); }
       setBounds(bounds) { this.bounds = bounds; }
       setVisible(visible) { this.visible = visible; }
+      getVisible() { return this.visible; }
       setBackgroundColor(color) { this.backgroundColor = color; }
     },
     session: { fromPartition: partition => {

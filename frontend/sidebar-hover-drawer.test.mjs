@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 const source = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
 const css = fs.readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
-function setup({browser = false, pinned = false, desktop = true} = {}) {
+function setup({browser = false, pinned = false, desktop = true, browserOpen = false} = {}) {
   const classes = new Set(browser ? ['browser-collab-mode'] : []);
   const handlers = {};
   const attrs = {};
@@ -14,7 +14,7 @@ function setup({browser = false, pinned = false, desktop = true} = {}) {
   const toggle = {addEventListener:(n,f)=>handlers[n]=f, setAttribute:(n,v)=>attrs[n]=v};
   let pending;
   const body = {classList:{contains:n=>classes.has(n), toggle:(n,on)=>on ? classes.add(n) : classes.delete(n)}};
-  const context = vm.createContext({el:()=>sidebar, els:()=>[toggle], window:desktop ? {miaDesktop:{browser:{}}} : {},
+  const context = vm.createContext({localBrowserState:{open:browserOpen}, el:()=>sidebar, els:()=>[toggle], window:desktop ? {miaDesktop:{browser:{}}} : {},
     document:{body, addEventListener:(n,f)=>handlers['doc:'+n]=f},
     localStorage:{getItem:k=>storage.get(k), setItem:(k,v)=>{writes.push([k,v]);storage.set(k,v);}},
     clearTimeout:()=>pending=null, setTimeout:f=>(pending=f,1)});
@@ -30,8 +30,23 @@ function setup({browser = false, pinned = false, desktop = true} = {}) {
 function visible(s, browser) {
   return browser ? s.classes.has('browser-sidebar-open') : !s.classes.has('left-pane-closed');
 }
+for (const desktop of [true, false]) {
+  test('browser left pane requires a click on ' + (desktop ? 'desktop' : 'web'), () => {
+    const s = setup({browser:true, browserOpen:true, desktop});
+    s.enter();
+    assert.equal(s.attrs['aria-expanded'], 'false');
+    assert(!visible(s,true));
+    assert.equal(s.writes.length, 0);
+    s.handlers.click();
+    s.handlers.pointerleave(); s.flush();
+    assert(visible(s,true));
+    s.handlers.click(); s.enter();
+    assert(!visible(s,true));
+    assert.equal(s.storage.get('mia.browserSidebarClosed'), '1');
+  });
+}
 for (const browser of [false, true]) {
-  const mode = browser ? 'browser' : 'chat';
+  const mode = browser ? 'automations' : 'chat';
   test(`${mode}: hover uses identical layout classes and accessibility as click-open, without persistence`, () => {
     const s = setup({browser}); const clicked = setup({browser});
     s.enter(); clicked.handlers.click();

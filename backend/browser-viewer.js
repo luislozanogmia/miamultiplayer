@@ -1,11 +1,7 @@
 'use strict';
 
-// Mia in a web page (no desktop shell) shows and drives the desktop browser
-// running beside this backend: it asks the shell's browser bridge for the tab
-// in front's latest frame and sends the person's input back. Each call carries
-// the viewer token the shell gave only to this backend, so bots, which can
-// reach the bridge with its own token, cannot use these calls.
-
+// Chat commands use the private shell token. The display has its own
+// interactive, owner-only WebSocket boundary and never accepts bot tokens.
 const fs = require('fs');
 const net = require('net');
 
@@ -52,8 +48,6 @@ function createBrowserViewer({
   }
 
   const COMMANDS = new Set(['navigate', 'select', 'new', 'close', 'back', 'forward', 'reload']);
-  const INPUTS = new Set(['click', 'down', 'up', 'move', 'wheel', 'text', 'key']);
-
   // Routes for the web page. Reads need a signed-in person; input and
   // navigation need an interactive one, like any other action in the app.
   function router(express, { requireAuth, requireInteractiveAuth }) {
@@ -61,22 +55,6 @@ function createBrowserViewer({
     const send = (res, promise) => promise.then((value) => res.json(value || {}), (error) => res.status(error.status || 500).json({ error: error.message }));
     routes.get('/available', requireAuth, (_req, res) => res.json({ available: available() }));
     routes.get('/state', requireInteractiveAuth, (_req, res) => send(res, call('state')));
-    // Waits up to 250 ms in the shell for a frame newer than `after`.
-    routes.get('/frame', requireInteractiveAuth, (req, res) => send(res, call('frame', {
-      after: Number(req.query.after) || 0, width: Number(req.query.w) || 0, height: Number(req.query.h) || 0,
-      client: String(req.query.client || '').slice(0, 64),
-    }, 4000)));
-    routes.post('/input', requireInteractiveAuth, express.json({ limit: '16kb' }), (req, res) => {
-      const body = req.body || {};
-      if (!Number.isSafeInteger(body.tabId) || !Number.isSafeInteger(body.documentId)) return res.status(400).json({ error: 'missing browser frame' });
-      if (!INPUTS.has(body.type)) return res.status(400).json({ error: 'unknown input' });
-      return send(res, call('input', {
-        tabId: body.tabId, documentId: body.documentId, type: body.type, x: Number(body.x) || 0, y: Number(body.y) || 0, dx: Number(body.dx) || 0, dy: Number(body.dy) || 0,
-        text: typeof body.text === 'string' ? body.text.slice(0, 2000) : '', key: typeof body.key === 'string' ? body.key.slice(0, 40) : '',
-        modifiers: Array.isArray(body.modifiers) ? body.modifiers.slice(0, 4).map(String) : [],
-        client: typeof body.client === 'string' ? body.client.slice(0, 64) : '',
-      }));
-    });
     routes.post('/command', requireInteractiveAuth, express.json({ limit: '16kb' }), (req, res) => {
       const body = req.body || {};
       if (!COMMANDS.has(body.action)) return res.status(400).json({ error: 'unknown command' });
@@ -86,9 +64,7 @@ function createBrowserViewer({
   }
 
   function attachSocket(server, { authenticate }) {
-    return require('./browser-pixel-socket').attach(server, {
-      authenticate, call, available, inputs: INPUTS, commands: COMMANDS,
-    });
+    return require('./browser-display').attach(server, { authenticate, available });
   }
   return { available, call, router, attachSocket };
 }

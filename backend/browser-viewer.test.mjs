@@ -26,7 +26,7 @@ function fakeBridge(result) {
 }
 
 test('viewer calls carry the backend-only viewer token over the bridge', async () => {
-  const bridge = fakeBridge({ seq: 3, data: 'abc', width: 800, height: 600 });
+  const bridge = fakeBridge({ activeId: 3, tabs: [], groups: [] });
   const viewer = createBrowserViewer({
     socketPath: '/tmp/x.sock',
     tokenPath: '/tmp/x.token',
@@ -34,13 +34,12 @@ test('viewer calls carry the backend-only viewer token over the bridge', async (
     connect: bridge.connect,
     readFile: () => 'bridge-token\n',
   });
-  const frame = await viewer.call('frame', { after: 2 });
-  assert.deepEqual(frame, { seq: 3, data: 'abc', width: 800, height: 600 });
+  const state = await viewer.call('state');
+  assert.deepEqual(state, { activeId: 3, tabs: [], groups: [] });
   const request = bridge.sent[0];
-  assert.equal(request.method, 'viewer.frame', "only viewer.* methods, never the bots' protocol");
+  assert.equal(request.method, 'viewer.state', "only viewer.* methods, never the bots' protocol");
   assert.equal(request.token, 'bridge-token');
   assert.equal(request.params.viewer_token, 'viewer-secret');
-  assert.equal(request.params.after, 2);
 });
 
 test('without the viewer token the web browser is reported unavailable', async () => {
@@ -53,7 +52,7 @@ test('without the viewer token the web browser is reported unavailable', async (
   await assert.rejects(viewer.call('state'), { status: 503 });
 });
 
-test('browser pixels and tab details require interactive auth, including fallback requests', async (t) => {
+test('interactive commands require cookie auth and retired frame routes are absent', async (t) => {
   const express = require('express');
   const app = express();
   const viewer = createBrowserViewer();
@@ -67,15 +66,21 @@ test('browser pixels and tab details require interactive auth, including fallbac
   await new Promise((resolve) => server.once('listening', resolve));
   t.after(() => server.close());
   const url = 'http://127.0.0.1:' + server.address().port;
-  for (const path of ['/state', '/frame']) {
+  for (const path of ['/state']) {
     assert.equal((await fetch(url + path, { headers: { authorization: 'Bearer test' } })).status, 401);
   }
-  const response = await fetch(url + '/input', {
+  const response = await fetch(url + '/command', {
     method: 'POST',
     headers: { cookie: 'session=test', 'content-type': 'application/json' },
     body: JSON.stringify({ type: 'click', tabId: 1 }),
   });
   assert.equal(response.status, 400);
+  for (const [method, path] of [
+    ['POST', '/input'],
+    ['GET', '/frame'],
+  ]) {
+    assert.equal((await fetch(url + path, { method, headers: { cookie: 'session=test' } })).status, 404);
+  }
 });
 
 test(
@@ -85,16 +90,30 @@ test(
     const { once } = require('node:events');
     const WebSocket = require('ws');
     const server = require('node:http').createServer();
-    const calls = [];
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const net = require('node:net');
+    const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'display-'));
+    const before = { DISPLAY: process.env.DISPLAY, XAUTHORITY: process.env.XAUTHORITY };
+    process.env.DISPLAY = ':777';
+    process.env.XAUTHORITY = path.join(dir, 'auth');
+    fs.writeFileSync(path.join(dir, 'display'), ':777');
+    const rfb = net.createServer((socket) => socket.pipe(socket));
+    rfb.listen(path.join(dir, 'rfb.sock'));
+    await once(rfb, 'listening');
+    t.after(() => {
+      rfb.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+      for (const [key, value] of Object.entries(before)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
     let valid = true;
-    require('./browser-pixel-socket').attach(server, {
+    require('./browser-display').attach(server, {
+      dir,
       authenticate: (req) => (valid && req.headers.origin === 'https://viewer.test' ? 'owner' : null),
       available: () => true,
-      inputs: new Set(['text']),
-      commands: new Set(['reload']),
-      call: async (method, params) => {
-        calls.push({ method, params });
-      },
     });
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -106,23 +125,17 @@ test(
       assert.equal(response.statusCode, 401);
       response.resume();
     }
+    fs.chmodSync(dir, 0o755);
+    const denied = new WebSocket(url, { origin: 'https://viewer.test' });
+    const [, response] = await once(denied, 'unexpected-response');
+    assert.equal(response.statusCode, 401);
+    response.resume();
+    fs.chmodSync(dir, 0o700);
     const ws = new WebSocket(url, { origin: 'https://viewer.test' });
     await once(ws, 'open');
-    ws.send(JSON.stringify({ type: 'input', input: { type: 'text', tabId: 1 } }));
-    ws.send(JSON.stringify({ type: 'input', input: { type: 'text', tabId: 1, documentId: 2, text: '@' } }));
-    ws.send(JSON.stringify({ type: 'command', action: 'reload' }));
-    await once(ws, 'message');
-    assert.deepEqual(
-      calls.map((c) => c.method),
-      ['input', 'reload'],
-    );
-    assert.equal(calls[0].params.documentId, 2);
+    ws.send(Buffer.from('RFB 003.008\n'));
+    assert.equal((await once(ws, 'message'))[0].toString(), 'RFB 003.008\n');
     valid = false;
-    ws.send(JSON.stringify({ type: 'command', action: 'reload' }));
     await once(ws, 'close');
-    assert.deepEqual(
-      calls.map((c) => c.method),
-      ['input', 'reload', 'release'],
-    );
   },
 );
