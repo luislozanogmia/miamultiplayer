@@ -141,11 +141,12 @@ worker. Use the isolation flag and an empty output home described above.
 Set `MIA_LAB_SDK_ROOT` to the absolute parent of the matching
 `mia_platform_sdk` checkout and `MIA_LAB_IMAGE` to the full local Docker
 image ID. Optionally set `MIA_LAB_PREVIOUS_IMAGE` to a trusted legacy
-image ID to seed a real volume and time its migration after the trials.
+image ID to seed a real volume, upgrade it and roll back. This also verifies
+that the previous release can read an attachment written after the upgrade.
 
 Three trials each measure a new home, a simulated older app directory and a
 restart. The 180-second gate covers Docker launch through local relay health
-and HTML sustained for ten seconds, with release, file retention and sandbox helper checks. No ports
-are published. The suite removes its generated volumes and containers and
+and HTML sustained for ten seconds, with release, file retention and
+sandbox helper checks. No ports are published. The suite removes its generated volumes and containers and
 writes install.json and install.html in the output home. This measures
 prepared images only. Time the build and the Hub rollout separately.

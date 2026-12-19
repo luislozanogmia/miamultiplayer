@@ -50,7 +50,7 @@ async function measure(volume, scenario, trial) {
       'MIAOS_ORIGIN=https://stage.example.test',
       '-e',
       'INSTANCE_NAME=Lab',
-      scenario === 'seed' ? previous : image,
+      ['seed', 'rollback'].includes(scenario) ? previous : image,
     );
     row.launchMs = now() - start;
     let firstHealthy;
@@ -82,26 +82,35 @@ async function measure(volume, scenario, trial) {
       row.ready = true;
       return;
     }
-    assert.equal(member('cat ' + app + '/.mia-image-commit'), commit);
+    if (scenario === 'rollback') {
+      assert.equal(member('cat ' + app + '/.mia-image-commit'), member('cat /opt/mia/app/.mia-image-commit'));
+      member(
+        'cd ' +
+          app +
+          '/backend && grep -qx after conversation-attachments/file && grep -qx keep workspace-artifacts/file',
+      );
+      row.ready = true;
+      return;
+    }
+    assert.equal(member('cat /opt/mia/app/.mia-image-commit'), commit);
+    member('test "$(command -v miaos-bot)" = /opt/mia/bin/miaos-bot && test -x /opt/mia/bin/miaos-desktop');
     member(
       'test ! -w /opt/mia/app && test -u /opt/mia/chrome-sandbox && test "$(stat -c %u /opt/mia/chrome-sandbox)" = 0',
     );
     member('test -x /home/mia/.local/share/miaos/hermes/hermes-agent/venv/bin/python');
     if (process.arch === 'x64') member('test -x /opt/mia/whisper/whisper-cli');
     if (scenario === 'upgrade') {
-      member('grep -qx keep /home/mia/.lab-marker && test -s ' + app + '.previous/.mia-image-commit');
+      member('grep -qx keep /home/mia/.lab-marker && test -s ' + app + '/.mia-image-commit');
       member(
         'cd /home/mia/.miaos/container-data && grep -qx keep conversation-attachments/file && grep -qx keep workspace-artifacts/file',
       );
-      assert.equal(member('readlink ' + app), '/opt/mia/app');
+      member('echo after > /home/mia/.miaos/container-data/conversation-attachments/file');
     } else if (scenario === 'fresh') {
       member('echo keep > /home/mia/.lab-marker');
       // Substitute an older release only in our generated test volume.
-      member(
-        'cd /home/mia/.local/share/miaos && mv -T app lab-original && mkdir app && echo old > app/.mia-image-commit',
-      );
+      member('cd /home/mia/.local/share/miaos && mkdir -p app/backend && echo old > app/.mia-image-commit');
     } else {
-      member('grep -qx keep /home/mia/.lab-marker && grep -qx old ' + app + '.previous/.mia-image-commit');
+      member('grep -qx keep /home/mia/.lab-marker && grep -qx old ' + app + '/.mia-image-commit');
     }
     row.ready = true;
   } finally {
@@ -114,21 +123,22 @@ async function measure(volume, scenario, trial) {
   }
 }
 async function run() {
-  for (let trial = 1; trial <= 3; trial++) {
-    const volume = name + '-' + trial;
-    docker('volume', 'create', volume);
-    try {
-      for (const scenario of ['fresh', 'migration', 'restart']) await measure(volume, scenario, trial);
-    } finally {
-      docker('volume', 'rm', volume);
-    }
-  }
   if (previous) {
     const volume = name + '-legacy';
     docker('volume', 'create', volume);
     try {
       await measure(volume, 'seed', 1);
       await measure(volume, 'upgrade', 1);
+      await measure(volume, 'rollback', 1);
+    } finally {
+      docker('volume', 'rm', volume);
+    }
+  }
+  for (let trial = 1; trial <= 3; trial++) {
+    const volume = name + '-' + trial;
+    docker('volume', 'create', volume);
+    try {
+      for (const scenario of ['fresh', 'migration', 'restart']) await measure(volume, scenario, trial);
     } finally {
       docker('volume', 'rm', volume);
     }
@@ -142,7 +152,7 @@ run()
   .finally(() => {
     writeFileSync(path.join(process.env.HOME, 'install.json'), JSON.stringify({ budget, results }, null, 2));
     const rows = results.filter((r) => r.scenario !== 'seed');
-    const pass = rows.length === (previous ? 10 : 9) && rows.every((r) => r.ready && r.totalMs <= budget);
+    const pass = rows.length === (previous ? 11 : 9) && rows.every((r) => r.ready && r.totalMs <= budget);
     const scale = Math.max(budget, ...rows.map((r) => r.totalMs || 0));
     const chart = rows
       .map((r) => {
