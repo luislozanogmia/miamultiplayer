@@ -127,6 +127,12 @@ function register(specs, root, sdkRoot) {
           : 'Requires the patched Hermes source and its interpreter.',
     },
   );
+  add('personal-install', 'Personal image readiness', 'release', ['lab/suites/platform/install.test.cjs'], {
+    tier: 'experience',
+    manual: true,
+    prefix: [],
+    blocked: 'Run the manual Lab suite on an isolated Docker worker with a prepared image.',
+  });
   // Only the foreground CLI can opt in to the installed profile or receive stdin.
   for (const [id, name, file, runtime] of [
     ['installed-checks', 'Installed app verification', 'scripts/verify-local-install.sh', 'bash'],

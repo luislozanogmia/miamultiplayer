@@ -30,6 +30,17 @@ async function main([action = 'serve', ...args]) {
     )
       throw Error('Select a manual suite and set MIA_LAB_ISOLATED=1 and MIA_LAB_INSTALL_HOME.');
     const env = { PATH: process.env.PATH, HOME: home };
+    if (suite.id === 'personal-install') {
+      const image = process.env.MIA_LAB_IMAGE || '';
+      const sdk = process.env.MIA_LAB_SDK_ROOT || '';
+      if (!/^sha256:[a-f0-9]{64}$/.test(image) || !path.isAbsolute(sdk))
+        throw Error('Set MIA_LAB_IMAGE to the local image ID and MIA_LAB_SDK_ROOT to the SDK parent.');
+      const previous = process.env.MIA_LAB_PREVIOUS_IMAGE;
+      if (previous && !/^sha256:[a-f0-9]{64}$/.test(previous)) throw Error('Invalid previous image ID.');
+      if (previous) env.MIA_LAB_PREVIOUS_IMAGE = previous;
+      env.MIA_LAB_IMAGE = image;
+      env.MIA_LAB_SDK_ROOT = sdk;
+    }
     if (suite.id === 'installed-cycle') {
       const url = new URL(process.env.MIAOS_BASE_URL);
       if (
