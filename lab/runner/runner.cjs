@@ -196,6 +196,11 @@ class Lab {
     }
     if (suite.hermes) env.MIA_TEST_HERMES_SOURCE = suite.hermes;
     if (suite.id === 'checks-machines-lab' && process.env.MIA_LAB_UI_TEST === '1') env.MIA_LAB_UI_TEST = '1';
+    if (suite.id === 'browser-capture') {
+      env.MIA_SOURCE_DISPLAY = process.env.MIA_SOURCE_DISPLAY;
+      env.MIA_SOURCE_AUTH = process.env.MIA_SOURCE_AUTH;
+    }
+    if (suite.id === 'broker-smoke') env.PYTHONPATH = suite.hermes;
     if (suite.experience) env.MIA_VIEWER_URL = process.env.MIA_VIEWER_URL;
     await new Promise((resolve) => {
       let child,
@@ -241,6 +246,19 @@ class Lab {
           run.skipped = total('skipped');
         }
         run.tests = count('tests') || (py ? Number(py[1]) : run.passed + run.failed + run.skipped);
+        // Assertion scripts and native smoke checks return one exit status instead of TAP.
+        if (
+          !run.tests &&
+          !suite.report &&
+          !suite.pytest &&
+          !suite.prefix?.includes('--test') &&
+          !timedOut &&
+          !error
+        ) {
+          run.tests = 1;
+          if (code === 0) run.passed = 1;
+          else run.failed = 1;
+        }
         run.summary = timedOut
           ? 'Stopped after the local time limit.'
           : error

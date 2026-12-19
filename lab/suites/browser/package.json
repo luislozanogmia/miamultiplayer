@@ -12,9 +12,9 @@
     "start": "bash start.sh",
     "test": "node ../../cli.cjs run browser-contracts",
     "fixture": "node fixture.cjs",
-    "verify": "node verify.cjs",
-    "frames": "bash frames/run.sh",
+    "verify": "node ../../cli.cjs run browser-experience",
+    "frames": "node ../../cli.cjs run browser-capture",
     "report": "node frames/report.cjs && node frames/compare.cjs",
-    "panes": "xvfb-run -a -s \"-screen 0 1700x1250x24 -nolisten tcp\" node frames/panes.cjs"
+    "panes": "node ../../cli.cjs run browser-panes --output"
   }
 }

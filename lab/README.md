@@ -44,6 +44,20 @@ release action itself, VM lifecycle, private shared services and live voice
 remain explicitly blocked. There is no shell command input, deployment,
 SSH, remote provisioner, signing or publication endpoint.
 
+## Isolated runs
+
+Set `MIA_LAB_ELECTRON=1` with Linux, Xvfb, xauth and the installed Electron
+binary to run the four desktop smoke checks. Each gets a private display.
+For browser-use, install Chromium with the selected interpreter's Playwright.
+The lab can reuse a browser cache specified by `PLAYWRIGHT_BROWSERS_PATH`.
+
+Only the foreground CLI can verify a disposable installed profile. Set
+`MIA_LAB_ISOLATED=1` and `MIA_LAB_INSTALL_HOME` to its absolute home directory.
+Use `npm run lab -- manual installed-checks` for installation checks.
+The separate `manual installed-cycle` suite changes settings and can incur
+provider charges. It needs `MIAOS_BASE_URL` for an isolated loopback server and
+a provider key over stdin. Manual output stays in the terminal, outside history.
+
 ## Browser evidence
 
 The Frames view reuses `lab/suites/browser/frames/compare.cjs` and its five

@@ -75,36 +75,71 @@ function register(specs, root, sdkRoot) {
     prefix: [],
     tier: 'quick',
   });
-  // Keep interactive release and provider checks visible without giving the web runner credentials.
-  for (const [id, name, area, files, reason] of [
-    [
-      'desktop-smoke',
-      'Electron desktop smoke checks',
-      'browser',
-      [
-        'macos/scripts/app-address-smoke.cjs',
-        'macos/scripts/app-sandbox-smoke.cjs',
-        'macos/scripts/browser-attachment-electron-smoke.cjs',
-        'operations/browser-multiplayer/native-smoke.cjs',
-      ],
-      'Needs a dedicated Electron display and disposable profile.',
-    ],
-    [
-      'broker-smoke',
-      'Google broker bootstrap',
-      'multiplayer',
-      ['backend/google-broker-bootstrap-smoke.py'],
-      'Requires the isolated broker environment.',
-    ],
-    [
-      'installed-checks',
-      'Installed app verification',
-      'release',
-      ['scripts/test-local-cycle.mjs', 'scripts/verify-local-install.sh'],
-      'Requires a separately prepared installation and interactive credentials.',
-    ],
+  const electron = path.join(root, 'macos/node_modules/electron/dist/electron');
+  const desktopReady =
+    process.platform === 'linux' && fs.existsSync(electron) && process.env.MIA_LAB_ELECTRON === '1';
+  for (const [id, name, file] of [
+    ['address', 'App addresses', 'macos/scripts/app-address-smoke.cjs'],
+    ['sandbox', 'App sandbox', 'macos/scripts/app-sandbox-smoke.cjs'],
+    ['attachment', 'Browser attachments', 'macos/scripts/browser-attachment-electron-smoke.cjs'],
+    ['native', 'Native browser ownership', 'operations/browser-multiplayer/native-smoke.cjs'],
   ])
-    add(id, name, area, files, { tier: 'experience', blocked: reason });
+    add('desktop-' + id, name, 'browser', [file], {
+      tier: 'experience',
+      runtime: 'xvfb-run',
+      prefix: ['-a', electron],
+      blocked: desktopReady ? '' : 'Requires Linux, installed Electron, Xvfb and MIA_LAB_ELECTRON=1.',
+    });
+  const browser = path.join(root, 'lab/suites/browser');
+  add('browser-capture', 'Capture browser frames', 'browser', ['frames/run.sh'], {
+    base: browser,
+    tier: 'performance',
+    experience: true,
+    runtime: 'bash',
+    prefix: [],
+    blocked:
+      /^:\d+$/.test(process.env.MIA_SOURCE_DISPLAY || '') && fs.existsSync(process.env.MIA_SOURCE_AUTH || '')
+        ? ''
+        : 'Set MIA_SOURCE_DISPLAY and MIA_SOURCE_AUTH for the dedicated display.',
+  });
+  add('browser-panes', 'Capture pane transitions', 'browser', ['frames/panes.cjs'], {
+    base: browser,
+    tier: 'performance',
+    experience: true,
+    runtime: 'xvfb-run',
+    prefix: ['-a', '-s', '-screen 0 1700x1250x24 -nolisten tcp', process.execPath],
+  });
+  const secretModule = pinned && path.join(hermes, 'hermes_cli/mia_process_secrets.py');
+  add(
+    'broker-smoke',
+    'Google broker bootstrap',
+    'multiplayer',
+    ['backend/google-broker-bootstrap-smoke.py'],
+    {
+      tier: 'experience',
+      runtime: python,
+      prefix: [],
+      hermes,
+      args: ['backend/mia-google-workspace-mcp.py', secretModule || ''],
+      blocked:
+        secretModule && fs.existsSync(secretModule)
+          ? ''
+          : 'Requires the patched Hermes source and its interpreter.',
+    },
+  );
+  // Only the foreground CLI can opt in to the installed profile or receive stdin.
+  for (const [id, name, file, runtime] of [
+    ['installed-checks', 'Installed app verification', 'scripts/verify-local-install.sh', 'bash'],
+    ['installed-cycle', 'Installed provider cycle', 'scripts/test-local-cycle.mjs', process.execPath],
+  ])
+    add(id, name, 'release', [file], {
+      tier: 'experience',
+      runtime,
+      prefix: [],
+      manual: true,
+      blocked:
+        'Use the lab CLI with a disposable installation. The provider cycle also requires a key on stdin.',
+    });
   add('windows-uninstall', 'Windows uninstaller', 'release', ['macos/scripts/test-windows-uninstaller.ps1'], {
     tier: 'experience',
     runtime: 'powershell.exe',

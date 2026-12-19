@@ -1141,7 +1141,8 @@ test('a channel lists marketplace bots first and keeps only live older bots',()=
 // without a click; your own edit is already on your computer.
 test('copies of company bots update themselves when the company has a newer version',async()=>{
   const updates=[],paths=[];
-  const env={Promise,Number,showBotMemoryIntro(){},chatWs:{botRecords:[
+  const env={Promise,Number,showBotMemoryIntro(){},activeWorkspaceKey:'hub:t',showMarketBotNames(){},
+    shareMarketFolders:async()=>{},linkSharedBots:async()=>{},keepMarketFolderState:async()=>{},chatWs:{botRecords:[
       {id:'behind',marketSource:{teamId:'t',botId:'b1',version:1}},{id:'current',marketSource:{teamId:'t',botId:'b2',version:4}},
       {id:'mine',marketSource:{teamId:'t',botId:'b3',version:1}},{id:'elsewhere',marketSource:{teamId:'other',botId:'b1',version:1}},{id:'solo'}]},
     hubChat:{membership:{clerk_user_id:'me'}},
@@ -1152,7 +1153,8 @@ test('copies of company bots update themselves when the company has a newer vers
   assert.deepEqual(paths,['GET /v1/teams/t/market/bots']);
   assert.deepEqual(updates,[['t','b1','behind']]);
   await update('none');
-  assert.equal(paths.length,1,'no copies from that company, no request');
+  assert.deepEqual(paths,['GET /v1/teams/t/market/bots','GET /v1/teams/none/market/bots']);
+  assert.equal(updates.length,1,'a company without local copies cannot update another company');
   env.hubCall=async()=>{throw new Error('offline');};
   await update('t');
 });

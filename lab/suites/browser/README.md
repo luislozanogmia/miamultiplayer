@@ -49,7 +49,7 @@ MIA_DISPLAY_NUMBER=187 ./start.sh "$MIA_EXECUTABLE"
 
 Run `npm run fixture` in a separate shell. Open the profile's normal app
 URL in Chrome, choose Browser, navigate the remote address bar to
-`http://127.0.0.1:18911/` and disconnect the viewer. Set MIA_VIEWER_URL
+`http://127.0.0.1:18911/` and disconnect the viewer. Export MIA_LAB_ISOLATED=1. Set MIA_VIEWER_URL
 to the loopback app root for that profile, including its port. Run
 `npm run verify` to check 18 page and nested-list wheel distances.
 
@@ -85,9 +85,9 @@ and reports out of version control.
 
 ### Sidebar latency
 
-Open http://127.0.0.1:18911/panes on the isolated display. Set MIA_VIEWER_URL
+Open http://127.0.0.1:18911/panes on the isolated display. Export MIA_LAB_ISOLATED=1. Set MIA_VIEWER_URL
 as above. Run `npm run --silent panes > after.json` with the shipped viewer,
-or set MIA_PANE_BUNDLE to the absolute path of a saved viewer bundle to test
+and compare it with a separate checkout to test
 that revision against the same shell. Use both bundles with the same routing
 settings for comparisons. Alternate the order across at least three pairs.
 Run `node frames/pane-report.cjs b1.json a1.json b2.json a2.json b3.json a3.json > panes.html`.

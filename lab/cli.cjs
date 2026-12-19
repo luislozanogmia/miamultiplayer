@@ -8,13 +8,49 @@ async function main([action = 'serve', ...args]) {
   if (action === 'serve') return require('./server/server.cjs').main();
   if (action === 'list') return console.log(JSON.stringify(new Lab({ root }).state(), null, 2));
   const strict = args.includes('--strict');
-  args = args.filter((a) => a !== '--strict');
+  const output = args.includes('--output');
+  args = args.filter((a) => a !== '--strict' && a !== '--output');
+  if (output && (action !== 'run' || args.length !== 1)) throw Error('--output requires one suite ID');
   if (action === 'check' || action === 'all') {
     console.log(check(root) + ' test files registered exactly once.');
     if (action === 'check') return;
   }
   const lab = new Lab({ root });
   const suites = lab.suites();
+  if (action === 'manual') {
+    const suite = suites.find((s) => s.manual && s.id === args[0]);
+    const home = process.env.MIA_LAB_INSTALL_HOME;
+    if (
+      args.length !== 1 ||
+      !suite ||
+      !suite.files.length ||
+      !home ||
+      !path.isAbsolute(home) ||
+      process.env.MIA_LAB_ISOLATED !== '1'
+    )
+      throw Error('Select a manual suite and set MIA_LAB_ISOLATED=1 and MIA_LAB_INSTALL_HOME.');
+    const env = { PATH: process.env.PATH, HOME: home };
+    if (suite.id === 'installed-cycle') {
+      const url = new URL(process.env.MIAOS_BASE_URL);
+      if (
+        url.protocol !== 'http:' ||
+        url.hostname !== '127.0.0.1' ||
+        url.href !== url.origin + '/' ||
+        !url.port
+      )
+        throw Error('Use a disposable loopback instance with an explicit port.');
+      env.MIAOS_BASE_URL = url.origin;
+      env.MIAOS_BOT_BIN = path.join(home, '.local/bin/miaos-bot');
+    }
+    const result = require('node:child_process').spawnSync(suite.command.executable, suite.command.args, {
+      cwd: root,
+      env,
+      stdio: 'inherit',
+    });
+    if (result.error) throw result.error;
+    process.exitCode = result.status ?? 1;
+    return;
+  }
   const matches = (s) =>
     action === 'all' ||
     s.area === action ||
@@ -29,7 +65,7 @@ async function main([action = 'serve', ...args]) {
   const available = selected.filter((s) => s.runnable);
   if (!available.length || (action === 'run' && available.length !== selected.length))
     throw Error('Requested suites unavailable.');
-  console.log('Running ' + available.length + ' suites');
+  if (!output) console.log('Running ' + available.length + ' suites');
   const runs = lab.enqueue(available.map((s) => s.id));
   await lab.pending;
   const records = new Map(lab.runs().map((r) => [r.id, r]));
@@ -39,6 +75,11 @@ async function main([action = 'serve', ...args]) {
   for (const run of runs) {
     const r = records.get(run.id);
     if (!r) throw Error('Missing result for ' + run.suiteId);
+    if (output) {
+      process.stdout.write(r.output);
+      if (r.status !== 'passed') process.exitCode = 1;
+      return;
+    }
     console.log(
       r.status.toUpperCase(),
       r.suiteId,
