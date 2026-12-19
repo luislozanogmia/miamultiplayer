@@ -65,7 +65,7 @@ function trackedRuntimeFiles(area) {
         || /(?:^|\/)(?:conversation-attachments|workspace-artifacts|__pycache__)(?:\/|$)/.test(lower)) {
       throw new Error(`Sensitive tracked source cannot be packaged: ${relative}`);
     }
-    if (/\.test\.(?:c?js|mjs)$/.test(relative)) return false;
+    if (/\.test\.(?:c?js|mjs|py)$/.test(relative)) return false;
     if (relative === `${area}/test.sh` || relative === `${area}/smoke-stub-hermes.mjs`) return false;
     if (relative === `${area}/verify-platform-map-coverage.js`) return false;
     return true;

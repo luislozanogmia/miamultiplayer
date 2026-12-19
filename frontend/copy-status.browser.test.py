@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parent
 
 def run():
     with sync_playwright() as p:
-        browser = p.chromium.launch(executable_path='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless=True)
+        browser = p.chromium.launch(channel='chrome', headless=True)
         page = browser.new_page(viewport={'width': 420, 'height': 600})
         page.set_content('''<body style="font-family:system-ui;padding:24px"><div class="chat-msg-mark agent" style="width:28px;height:28px;background:#efd7d2;border-radius:50%"><span data-native-copy-slot data-bot-id="bot" data-bot-name="Scout"></span></div><div class="chat-msg-mark agent" style="margin-top:40px;width:28px;height:28px;background:#efd7d2;border-radius:50%"><span data-native-copy-slot data-bot-name="Scout"></span></div></body>''')
         page.add_style_tag(content=(ROOT/'copy-status.css').read_text())

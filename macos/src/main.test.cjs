@@ -430,6 +430,7 @@ function loadMain(environment = {}, { graphicsDeviceExists } = {}) {
   }
   const electron = {
     app: {
+      commandLine: { appendSwitch() {} },
       setName(value) { this.name = value; },
       requestSingleInstanceLock() { (this.startupCalls ||= []).push("single-instance-lock"); return true; },
       disableHardwareAcceleration() { (this.startupCalls ||= []).push("disable-hardware-acceleration"); },

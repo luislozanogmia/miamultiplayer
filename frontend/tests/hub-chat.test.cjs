@@ -27,7 +27,7 @@ test('a downloaded company bot updates only after a fresh authorized version and
   assert.equal(result.marketSource.version,2);
   assert.equal(writes.length,1);
   assert.deepEqual(JSON.parse(JSON.stringify(writes[0].options.body)),{
-    instructions:'New',skills:['new-skill'],expectedInstructionsRevision:'rev-1',marketSource:{teamId,botId,version:2}
+    instructions:'New',skills:['new-skill'],expectedInstructionsRevision:'rev-1',marketSource:{teamId,botId,version:2,folder:false}
   });
   writes.length=0;
   copy.marketSource.version=2;
@@ -1067,7 +1067,10 @@ test('a person named with @ in a company message shows their picture or initials
     '<p><span class="chat-msg-mention"><span class="chat-msg-mention-face"><i who="asr@example.test"></i></span>@Ana Sofia Reyes</span> feel free, and <span class="chat-msg-mention"><span class="chat-msg-mention-face"><i who="a@example.test"></i></span>@Ana</span> too</p>');
   const people=appFunction('roomMentionPeople',{hubWorkspace:()=>true,hubChat:{members:[{email:'asr@example.test',display_name:'Ana Sofia Reyes'},{email:'me@example.test'}]},
     humanMentionName:u=>u.email==='me@example.test'?'You':u.displayName});
-  assert.deepEqual(JSON.parse(JSON.stringify(people())),[{email:'asr@example.test',name:'Ana Sofia Reyes'}],'members under the @ menu name, never you');
+  assert.deepEqual(JSON.parse(JSON.stringify(people())),[{email:'asr@example.test',name:'Ana Sofia Reyes'},{email:'me@example.test',name:'You'}],'email mentions include the signed-in member');
+  env.roomMentionPeople=people;
+  assert.equal(chips('@You'),'@You');
+  assert.match(chips('@me@example.test'),/who="me@example.test"/);
   assert.equal(appFunction('roomMentionPeople',{hubWorkspace:()=>false})().length,0,'Solo has no one else to name');
 });
 test('a bot row has one menu in Solo and companies: its own actions, the chat\'s, then the careful ones',()=>{
@@ -1138,7 +1141,7 @@ test('a channel lists marketplace bots first and keeps only live older bots',()=
 // without a click; your own edit is already on your computer.
 test('copies of company bots update themselves when the company has a newer version',async()=>{
   const updates=[],paths=[];
-  const env={Promise,Number,chatWs:{botRecords:[
+  const env={Promise,Number,showBotMemoryIntro(){},chatWs:{botRecords:[
       {id:'behind',marketSource:{teamId:'t',botId:'b1',version:1}},{id:'current',marketSource:{teamId:'t',botId:'b2',version:4}},
       {id:'mine',marketSource:{teamId:'t',botId:'b3',version:1}},{id:'elsewhere',marketSource:{teamId:'other',botId:'b1',version:1}},{id:'solo'}]},
     hubChat:{membership:{clerk_user_id:'me'}},

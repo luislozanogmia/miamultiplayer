@@ -10,7 +10,7 @@
   "type": "module",
   "scripts": {
     "start": "bash start.sh",
-    "test": "node --test *.test.cjs",
+    "test": "node ../../cli.cjs run browser-contracts",
     "fixture": "node fixture.cjs",
     "verify": "node verify.cjs",
     "frames": "bash frames/run.sh",

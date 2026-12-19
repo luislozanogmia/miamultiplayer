@@ -137,7 +137,7 @@ rm -rf -- "$app_install_dir"
 mkdir -p "$app_install_dir"
 while IFS= read -r -d '' relative; do
   case "$relative" in
-    */.gitignore|*/.env.example|*.test.js|*.test.cjs|*.test.mjs|backend/test.sh|backend/smoke-stub-hermes.mjs|backend/verify-platform-map-coverage.js|macos/dist/*) continue ;;
+    */.gitignore|*/.env.example|*.test.js|*.test.cjs|*.test.mjs|*.test.py|backend/test.sh|backend/smoke-stub-hermes.mjs|backend/verify-platform-map-coverage.js|macos/dist/*) continue ;;
   esac
   (cd "$repo_root" && cp -a --parents "$relative" "$app_install_dir")
 done < <(git -C "$repo_root" ls-files -z -- backend frontend macos modules)

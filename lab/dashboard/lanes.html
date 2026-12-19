@@ -3,18 +3,18 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="dark">
+    <meta name="color-scheme" content="light">
     <title>Mia Test Lab</title>
-    <link rel="stylesheet" href="test-lab.css">
-    <script src="test-lab.js?v=3" defer></script>
+    <link rel="stylesheet" href="lanes.css">
+    <script src="lanes.js?v=3" defer></script>
   </head>
   <body>
     <header class="topbar">
       <div class="brand" aria-label="Mia Test Lab">
         <span class="brand-mark" aria-hidden="true">✣</span>
         <div>
-          <p class="eyebrow">Mia</p>
-          <h1>Test Lab</h1>
+          <p class="eyebrow">Manual tests</p>
+          <h1>Machine lanes</h1>
         </div>
       </div>
       <div class="summary" aria-live="polite">
@@ -30,7 +30,7 @@
     <section class="configuration" id="configurationPanel" hidden aria-label="Lane configuration">
       <div>
         <h2>Lane URLs</h2>
-        <p>Enter each noVNC address. Settings stay in this browser.</p>
+        <p>Use a local noVNC address or a loopback tunnel. Settings stay in this browser.</p>
       </div>
       <form id="configurationForm">
         <div class="url-fields" id="urlFields"></div>

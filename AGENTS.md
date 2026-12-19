@@ -1,5 +1,20 @@
 # AGENTS.md — working on the Mia repo
 
+## Run tests through Mia Lab
+
+- From the repository root use Node 22 and `npm run lab` for the dashboard,
+  `npm run lab:list` for suite IDs, and `npm run lab -- run <suite-id>` for a focused run.
+  Use `npm run test:quick` before submitting changes and `npm test` for all available suites.
+- Every test must belong to exactly one suite. Add related cases to an existing
+  test file or group in `lab/registry/groups.json`. Keep shared fixtures under
+  `lab/suites/`. Isolate tests needing a different OS, external service, display,
+  credentials or persistent state in an explicit adapter with a prerequisite.
+- Run `npm run lab:check` before committing. Unregistered, deleted and duplicate
+  tests fail CI. Discovery alone must never authorize execution. Use the same
+  registry and runner for CI, package scripts and the dashboard.
+- Report blocked suites and skips separately. Use disposable profiles and keep
+  evidence, logs and secrets out of Git. See [Mia Lab](lab/README.md) for setup.
+
 For anyone developing Mia, human or AI agent. This repo is public, history
 included.
 

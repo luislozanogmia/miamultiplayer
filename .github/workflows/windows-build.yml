@@ -118,7 +118,9 @@ jobs:
         run: npm run package:win
 
       - name: Verify native long-path uninstall and rollback
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File macos/scripts/test-windows-uninstaller.ps1
+        env:
+          MIA_LAB_WINDOWS_SANDBOX: '1'
+        run: node lab/cli.cjs run windows-uninstall
 
       # The packager writes the distributable archive and its checksum
       # under macos/dist/ (mirroring package-mac.cjs output layout).
