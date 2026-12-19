@@ -13,5 +13,6 @@ test('desktop UI and local backend no longer expose phone pairing', () => {
   assert.doesNotMatch(read('frontend/index.html'), /remote-link-(?:core|host)\.js/);
   assert.doesNotMatch(read('frontend/ai-mode.js'), /Connect a phone|phonePair|MiaRemoteHost|miamultiplayer\.com\/phone\//);
   assert.doesNotMatch(read('backend/server.js'), /\/api\/remote-link\/state|require\(['"]\.\/remote-link['"]\)/);
+  assert.match(read('backend/server.js'), /removeRetiredPhoneState/);
   assert.doesNotMatch(read('backend/hub-client.js'), /HUB_REMOTE|\/v1\/remote\/hosts/);
 });

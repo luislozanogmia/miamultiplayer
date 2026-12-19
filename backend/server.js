@@ -23,6 +23,9 @@ require('dotenv').config({
   path: process.env.MIAOS_ENV_FILE || path.join(__dirname, '.env.local'),
 });
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'mia-os.db');
+if (!require('./retired-phone-state').removeRetiredPhoneState(path.dirname(path.resolve(DB_PATH)))) {
+  console.warn('Retired phone link state could not be removed; Mia will retry on its next start.');
+}
 const RUNTIME_DIR = path.resolve(
   process.env.MIAOS_RUNTIME_DIR || path.dirname(path.resolve(DB_PATH))
 );
