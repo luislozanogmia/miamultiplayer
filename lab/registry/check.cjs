@@ -35,6 +35,9 @@ function check(
   const suites = discover({ root, sdkRoot }),
     ids = new Set(),
     errors = [];
+  // Optional checkouts may sit beneath the product root. Count their
+  // registrations only against their own Git index, even when absent.
+  const external = new Set([sdkRoot, path.join(sdkRoot, 'mia-browser-use')]);
   let total = 0;
   for (const s of suites) {
     if (ids.has(s.id)) errors.push('Duplicate suite ID ' + s.id);
@@ -45,7 +48,10 @@ function check(
     const files = filesIn(dir);
     if (!files.length) errors.push('Test discovery returned no files in ' + path.basename(dir));
     total += files.length;
-    errors.push(...inspect(dir, files, suites));
+    const owned = suites.filter((s) =>
+      dir === root ? !external.has(s.base) || s.base === root : external.has(s.base),
+    );
+    errors.push(...inspect(dir, files, owned));
   }
   if (errors.length) throw Error(errors.join('\n'));
   return total;

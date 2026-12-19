@@ -3,7 +3,11 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { inspect, check } = require('./check.cjs');
 const root = path.resolve(__dirname, '../..');
-test('every test in the checkout has exactly one lab owner', () => assert.ok(check(root) > 0));
+test('every test in the checkout has exactly one lab owner', () => {
+  const local = check(root, path.join(root, 'missing-sdk'));
+  assert.ok(local > 0);
+  assert.ok(check(root) >= local);
+});
 test('new, duplicate and deleted files fail the registry check', () => {
   const file = 'lab/registry/check.test.cjs';
   const fixture = { id: 'a', base: root, files: [file, 'missing.test.cjs'] };
