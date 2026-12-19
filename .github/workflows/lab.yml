@@ -1,5 +1,8 @@
 name: Mia Lab
-on: [pull_request, push]
+on:
+  pull_request:
+  push:
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -13,6 +16,7 @@ jobs:
           node-version: 22
       - run: npm run lab:check
       - run: npm ci --prefix lab/suites/browser
+      - run: npm ci --prefix backend --ignore-scripts
       - run: npm ci --prefix macos --ignore-scripts
       - run: npm run test:quick -- --strict
       - run: npm run lab -- run checks-machines-lab
