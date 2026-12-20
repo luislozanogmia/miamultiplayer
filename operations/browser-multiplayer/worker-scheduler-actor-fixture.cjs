@@ -1,6 +1,6 @@
 "use strict";
-// Unit boundary fixture: actual native actor queue, synthetic tabs/render effects
-// and programmatic approvals. Not Electron, coordinator, model or actual UI.
+// Actual native actor queue with synthetic tabs and render effects.
+// Approval belongs to the coordinator and is exercised in native-smoke.cjs.
 const http = require("node:http");
 const readline = require("node:readline");
 const lines = readline.createInterface({ input: process.stdin });
@@ -40,7 +40,7 @@ lines.once("line", line => {
     calls.push({ sessionId, method: operation.method });
     const params = { ...operation.params, actor_id: actorId, tab_id: actorId === "alpha" ? 1 : 2 };
     try {
-      // Equivalent to the owner approving head first, then the second card.
+      // Synchronize concurrent requests so the fill reaches a busy actor queue.
       if (operation.method === "fill" && !headRunning) {
         await new Promise(resolve => {
           const deadline = Date.now() + 2000;
@@ -48,13 +48,13 @@ lines.once("line", line => {
           poll();
         });
       }
-      if (operation.method === "eval" || operation.method === "fill") {
-        const approval = runtime.approve({ actorId, ownerId: "unit-owner", method: operation.method, params });
-        params.approval_id = approval.approval_id;
-      }
+      const target = runtime.inspect(operation.method, params);
+      params.document_generation = target.document_generation;
+      params.expected_url = target.url;
       if (operation.method === "fill") {
         overlapping = headRunning;
-        if (cancelled) runtime.revoke("alpha");
+        // Revoke after run() queues the fill, while the head is still in flight.
+        if (cancelled) queueMicrotask(() => runtime.revoke(actorId));
         setTimeout(() => release?.(), 100);
       }
       const result = await runtime.run(operation.method, params, async () => {
