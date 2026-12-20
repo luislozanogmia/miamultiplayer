@@ -1,5 +1,9 @@
 'use strict';
 
+// Capture opt-in private worker transport before any model child can inherit it.
+const delegationConfig = Object.freeze({ socketPath: process.env.MIA_DELEGATION_SOCKET, credential: process.env.MIA_MEMBER_CREDENTIAL });
+for (const name of ['MIA_DELEGATION_SOCKET', 'MIA_MEMBER_CREDENTIAL']) delete process.env[name];
+
 // Capture private desktop capabilities before any child runtime is configured.
 const browserWorkDesktopConfig = Object.freeze({ url: process.env.MIA_BROWSER_WORK_URL, token: process.env.MIA_BROWSER_WORK_TOKEN, key: process.env.MIA_BROWSER_WORK_KEY });
 for (const name of ['MIA_BROWSER_WORK_URL', 'MIA_BROWSER_WORK_TOKEN', 'MIA_BROWSER_WORK_KEY']) delete process.env[name];
@@ -1088,7 +1092,9 @@ app.use((err, _req, res, next) => {
   return next(err);
 });
 // What people and Mia did, for the team's log on a Mia Platform machine.
-const teamActivity = require('./team-activity').createTeamActivity({
+const teamActivityModule = require('./team-activity');
+const teamActivity = teamActivityModule.createTeamActivity({
+  log: teamActivityModule.teamLog({...process.env, MIA_MEMBER_CREDENTIAL: delegationConfig.credential}),
   look: { bot: (id) => db.loadOne(conn, 'bots', id), approval: (id) => askBeforeDoGate?.lineOf(id) },
   connections: () => [{ server: 'google', name: 'Google' }, ...mcpApps.defaultStore.list().map((app) => ({ server: mcpApps.serverName(app.id), name: app.name }))],
 });
@@ -11651,7 +11657,23 @@ const miaAppAnswers = miaAppRoutes.registerMiaAppRoutes(miaAppRouter, {
   },
 });
 
+let delegationWorker;
+function initializeDelegationWorker() {
+  if (!delegationConfig.socketPath || !delegationConfig.credential || !googleAccountOwnerEmail || process.env.MIA_SHARED_TEAM === '1') return;
+  const { createGoogleDelegationAdapter } = require('./delegation-google');
+  const { createDelegationExecutor } = require('./delegation-executor');
+  const { createDelegationJournal } = require('./delegation-journal');
+  const { createSocketTransport, createDelegationWorker } = require('./delegation-worker');
+  const journal = createDelegationJournal(path.join(path.dirname(path.resolve(DB_PATH)), 'delegation-private', 'journal.sqlite'));
+  const adapter = createGoogleDelegationAdapter({ ownerEmail: googleAccountOwnerEmail, connectorFor: owner => googleAccountOwnerBinding.connectorFor(owner) });
+  const executor = createDelegationExecutor({ ownerEmail: googleAccountOwnerEmail, adapter, journal });
+  delegationWorker = createDelegationWorker({ transport: createSocketTransport(delegationConfig), executor });
+  nativeConversationHttpServer.once('close', () => { delegationWorker.stop(); journal.close(); });
+  delegationWorker.start();
+}
 async function onBackendListening() {
+  try { initializeDelegationWorker(); } catch { console.error('App delegation unavailable; check private runtime configuration.'); }
+
   await initializeAskBeforeDoGate().catch((error) => console.error('Ask-before-do gate unavailable', error.message));
   await initializeBrowserWork().catch(() => console.error("Browser collaboration unavailable; check secure runtime readiness."));
   console.log(`Mia backend listening on port ${PORT}`);

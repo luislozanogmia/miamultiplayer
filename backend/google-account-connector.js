@@ -42,6 +42,8 @@ const GWS_OAUTH_SCOPES = Object.freeze([...GWS_REQUIRED_SCOPES, DRIVE_READONLY_S
 const ALLOWED_GWS_COMMANDS = Object.freeze({
   'gmail.messages.list': Object.freeze(['gmail', 'users', 'messages', 'list']),
   'gmail.messages.get': Object.freeze(['gmail', 'users', 'messages', 'get']),
+  'gmail.threads.get': Object.freeze(['gmail', 'users', 'threads', 'get']),
+  'gmail.drafts.create': Object.freeze(['gmail', 'users', 'drafts', 'create']),
   'gmail.messages.send': Object.freeze(['gmail', 'users', 'messages', 'send']),
   'calendar.events.list': Object.freeze(['calendar', 'events', 'list']),
   'calendar.events.get': Object.freeze(['calendar', 'events', 'get']),
@@ -137,12 +139,12 @@ function defaultProcessRunner(file, args, options = {}) {
   });
 }
 
-async function runBroker(env, args, cwd, fetchImpl = fetch) {
+async function runBroker(env, args, cwd, fetchImpl = fetch, timeout = PROCESS_TIMEOUT_MS) {
   const base = String(env.MIA_GOOGLE_BROKER_URL || '').trim();
   const token = String(env.MIA_GOOGLE_BROKER_RUN_TOKEN || '');
   if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(base) || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
   try {
-    const response = await fetchImpl(`${base}/run`, { method: 'POST', redirect: 'error', headers: {
+    const response = await fetchImpl(`${base}/run`, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(Math.ceil(timeout)), headers: {
       Authorization: `Bearer ${token}`, 'Content-Type': 'application/json',
     }, body: JSON.stringify({ args, ...(cwd ? { cwd } : {}) }) });
     if (!response.ok) return { code: 1, stdout: '', stderr: '' };
@@ -387,7 +389,7 @@ function createGoogleAccountConnector(options = {}) {
 
   async function runGws(args, timeout = PROCESS_TIMEOUT_MS) {
     if (!runtime.available) return { code: 127, unavailable: true, stdout: '', stderr: '' };
-    const brokered = await runBroker(env, args, undefined, fetchImpl);
+    const brokered = await runBroker(env, args, undefined, fetchImpl, timeout);
     if (brokered) return brokered;
     return runProcess(runtime.gwsBin, args, {
       env: processEnvironment(env),
@@ -566,7 +568,10 @@ function createGoogleAccountConnector(options = {}) {
     return status();
   }
 
-  async function runOperation(operation, args = []) {
+  async function runOperation(operation, args = [], options = {}) {
+    const started = performance.now();
+    const requestedTimeout = options.timeoutMs;
+    if (requestedTimeout !== undefined && (!Number.isFinite(requestedTimeout) || requestedTimeout < 1 || requestedTimeout > PROCESS_TIMEOUT_MS)) throw new Error('invalid_google_operation_timeout');
     if (!runtime.available) {
       const error = new Error('google_connector_unavailable');
       error.code = 'google_connector_unavailable';
@@ -577,7 +582,11 @@ function createGoogleAccountConnector(options = {}) {
     const owner = currentOwner();
     const connection = binding ? await status() : null;
     if (binding && !connection.connected) throw new Error('google_account_not_connected');
-    const result = await runGws(argv);
+    // Authentication/profile verification consumes the same delegated deadline.
+    // Legacy callers retain their original per-provider timeout.
+    const timeout = requestedTimeout === undefined ? PROCESS_TIMEOUT_MS : Math.floor(requestedTimeout - (performance.now() - started));
+    if (timeout <= 0) throw new Error('google_operation_deadline_exceeded');
+    const result = await runGws(argv, timeout);
     if (binding && (generation !== loginGeneration || owner !== currentOwner()
       || readBinding().revision !== connection.connectionRevision)) throw new Error('google_connection_changed');
     if (result.code !== 0) {
