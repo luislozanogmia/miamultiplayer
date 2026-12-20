@@ -22,7 +22,7 @@ test('Multiplayer Test leaves the rail unless it is the open workspace', () => {
 });
 
 const demoDir = new URL('./multiplayer-demo/demos/', import.meta.url);
-const DEMO_IDS = ['solo', 'auto', 'learn', 'browser', 'multi', 'mpauto', 'mpart', 'mpbrowser'];
+const DEMO_IDS = ['solo', 'auto', 'learn', 'multi', 'mpauto', 'mpart'];
 
 test('the library lists every demo with what it does and a thumbnail', () => {
   assert.deepEqual([...libraryJs.matchAll(/\{ id: '([a-z]+)', group: '(soloList|teamList)'/g)].map((match) => match[1]), DEMO_IDS);

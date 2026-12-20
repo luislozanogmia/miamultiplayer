@@ -34,6 +34,17 @@ function dispatchWheel(win, event) {
   return true;
 }
 
+function resizeBrowser(win, { width, height }) {
+  if (win.isDestroyed() || ![width, height].every((v) => Number.isSafeInteger(v) && v > 0)) return;
+  // Resize the shell, never use CDP device emulation on the tab.
+  win.setBounds({
+    x: 0,
+    y: 0,
+    width: Math.max(320, Math.min(1920, width)),
+    height: Math.max(240, Math.min(1200, height)),
+  });
+}
+
 function attachDisplayWheel(win, dir) {
   if (!dir || process.platform !== 'linux') return;
   const stat = fs.lstatSync(dir);
@@ -44,25 +55,37 @@ function attachDisplayWheel(win, dir) {
     process.env.XAUTHORITY !== path.join(dir, 'auth')
   )
     throw Error('Expected a private Mia display directory');
-  const socket = net.createConnection(path.join(dir, 'wheel.sock'));
-  let line = '';
-  socket.setEncoding('utf8');
-  socket.on('data', (chunk) => {
-    line += chunk;
-    let end;
-    while ((end = line.indexOf('\n')) >= 0) {
-      const message = line.slice(0, end);
-      line = line.slice(end + 1);
-      if (message.length > 512) continue;
-      try {
-        dispatchWheel(win, JSON.parse(message));
-      } catch {
-        /* Window or view closed. */
+  const clients = new Set();
+  const server = net.createServer((socket) => {
+    clients.add(socket);
+    socket.once('close', () => clients.delete(socket));
+    let line = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => {
+      line += chunk;
+      let end;
+      while ((end = line.indexOf('\n')) >= 0) {
+        const message = line.slice(0, end);
+        line = line.slice(end + 1);
+        if (message.length > 512) continue;
+        try {
+          const event = JSON.parse(message);
+          if (event.type === 'resize') resizeBrowser(win, event);
+          else dispatchWheel(win, event);
+        } catch {
+          /* Window or view closed. */
+        }
       }
-    }
-    if (line.length > 512) socket.destroy();
+      if (line.length > 512) socket.destroy();
+    });
+    socket.on('error', () => socket.destroy());
   });
-  socket.on('error', () => socket.destroy());
-  win.once('closed', () => socket.destroy());
+  const address = path.join(dir, 'wheel.sock');
+  server.on('error', () => server.close());
+  server.listen(address);
+  win.once('closed', () => {
+    server.close();
+    for (const client of clients) client.destroy();
+  });
 }
-module.exports = { dispatchWheel, attachDisplayWheel };
+module.exports = { dispatchWheel, attachDisplayWheel, resizeBrowser };

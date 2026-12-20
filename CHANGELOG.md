@@ -9,6 +9,12 @@ install newer `.deb` packages manually.
 
 ## [Unreleased]
 
+## [0.3.21] — 2026-12-20
+
+### Changed
+- On personal Linux instances with a private display, the web browser panel now shows the full Mia browser. You can type, click, scroll and resize the view directly.
+- Mia Lab brings browser, desktop and packaging checks into one local dashboard and command-line runner.
+
 ## [0.3.20] — 2026-12-18
 
 ### Changed

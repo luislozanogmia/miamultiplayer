@@ -23,7 +23,8 @@ require('dotenv').config({
   path: process.env.MIAOS_ENV_FILE || path.join(__dirname, '.env.local'),
 });
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'mia-os.db');
-if (!require('./retired-phone-state').removeRetiredPhoneState(path.dirname(path.resolve(DB_PATH)))) {
+const phoneCleanupPending = !require('./retired-phone-state').removeRetiredPhoneState(path.dirname(path.resolve(DB_PATH)));
+if (phoneCleanupPending) {
   console.warn('Retired phone link state could not be removed; Mia will retry on its next start.');
 }
 const RUNTIME_DIR = path.resolve(
@@ -2079,7 +2080,7 @@ function consumeCleanSlateConfirmation(req, owner, token) {
 }
 
 app.get('/api/dev/diagnostics', requireLocalDevelopment, (_req, res) => {
-  res.status(200).json({ diagnostics: getHermesDiagnostics() });
+  res.status(200).json({ diagnostics: getHermesDiagnostics(), phoneCleanupPending });
 });
 
 app.post('/api/dev/diagnostics', requireLocalDevelopment, (req, res) => {
@@ -11184,12 +11185,15 @@ const nativeConversationWebSocket = attachConversationWebSocketServer({
 
 // Browser control requires the interactive session, never a bot bearer key.
 browserViewer.attachSocket(nativeConversationHttpServer, {
+  trustedOrigins: MIAOS_TRUSTED_ORIGINS,
   authenticate(request) {
     if (requestBoundaryError(request, { websocket: true })) return null;
-    if (MIAOS_NO_AUTH) return DEFAULT_OWNER;
+    if (!MIAOS_LOCAL_PROFILE || !process.env.MIA_FULL_BROWSER_DIR) return null;
+    if (MIAOS_NO_AUTH) return isLoopbackRequest(request) ? DEFAULT_OWNER : null;
     const token = sessionTokenFromUpgrade(request);
     if (!token) return null;
-    return sessionFromCookie({ cookies: { [SESSION_COOKIE]: token } }, { touch: false })?.email || null;
+    const owner = sessionFromCookie({ cookies: { [SESSION_COOKIE]: token } }, { touch: false })?.email;
+    return owner === DEFAULT_OWNER ? owner : null;
   },
 });
 

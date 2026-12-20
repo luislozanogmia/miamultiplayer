@@ -6,7 +6,7 @@ import test from 'node:test';
 const js = await readFile(new URL('./native-browser.js', import.meta.url), 'utf8');
 const html = await readFile(new URL('./index.html', import.meta.url), 'utf8');
 const css = await readFile(new URL('./styles.css', import.meta.url), 'utf8');
-const splitSource = js.slice(js.indexOf('  var SPLIT_FRAME'), js.indexOf('  var miaResize'));
+const splitSource = js.slice(js.indexOf('  var SPLIT_FRAME'), js.indexOf('  // Picture in picture:'));
 
 // Just enough DOM for the split view's drawing code.
 class Node {

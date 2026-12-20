@@ -39,6 +39,8 @@ table row, safe to leave `DATA_DIR` set permanently).
 On each startup after phone-link retirement, Mia unlinks only
 `remote-link.json` beside `DB_PATH` without reading its old traffic secrets.
 If removal fails, pairing remains unavailable and Mia retries next startup.
+Local development diagnostics (GET `/api/dev/diagnostics`) report only the
+`phoneCleanupPending` flag. Resolve file permissions and restart to retry.
 Existing profile backups or filesystem snapshots may still contain copies;
 they need a separate retention review before deletion.
 

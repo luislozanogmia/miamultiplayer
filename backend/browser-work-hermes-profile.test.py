@@ -26,7 +26,7 @@ const result=provisionBrowserWorkProfile({profilesRoot:process.argv[2],
  worker:{botId:process.argv[3]},binding:{ownerId:'unit-owner'}});
 process.stdout.write(JSON.stringify(result));"""
     result = json.loads(subprocess.check_output([
-        '/opt/node-v22.22.3/bin/node', '-e', program,
+        'node', '-e', program,
         str(REPO / 'backend/browser-work-hermes-profile.js'), str(fixture['ROOT']), label],
         env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}, text=True))
     home = fixture['ROOT'] / result['profile']

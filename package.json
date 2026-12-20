@@ -1,0 +1,23 @@
+{
+  "name": "mia-multiplayer-workspace",
+  "private": true,
+  "scripts": {
+    "lab": "node lab/cli.cjs",
+    "lab:list": "node lab/cli.cjs list",
+    "lab:check": "node lab/cli.cjs check",
+    "test": "npm run test:all",
+    "test:all": "node lab/cli.cjs all",
+    "test:quick": "node lab/cli.cjs quick",
+    "test:integration": "node lab/cli.cjs integration",
+    "test:experience": "node lab/cli.cjs experience",
+    "test:performance": "node lab/cli.cjs performance",
+    "test:backend": "node lab/cli.cjs backend",
+    "test:browser": "node lab/cli.cjs browser",
+    "test:voice": "node lab/cli.cjs voice",
+    "test:multiplayer": "node lab/cli.cjs multiplayer",
+    "test:automation": "node lab/cli.cjs automation",
+    "test:sdk": "node lab/cli.cjs sdk",
+    "test:machines": "node lab/cli.cjs machines",
+    "test:release": "node lab/cli.cjs release"
+  }
+}

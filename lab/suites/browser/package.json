@@ -1,0 +1,20 @@
+{
+  "name": "mia-full-browser",
+  "dependencies": {
+    "@novnc/novnc": "1.7.0",
+    "esbuild": "0.28.2",
+    "playwright-core": "1.66.0",
+    "ws": "8.23.2"
+  },
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bash start.sh",
+    "test": "node ../../cli.cjs run browser-contracts",
+    "fixture": "node fixture.cjs",
+    "verify": "node ../../cli.cjs run browser-experience",
+    "frames": "node ../../cli.cjs run browser-capture",
+    "report": "node frames/report.cjs && node frames/compare.cjs",
+    "panes": "node ../../cli.cjs run browser-panes --output"
+  }
+}
