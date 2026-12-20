@@ -2,6 +2,7 @@
 
 // Chat commands use the private shell token. The display has its own
 // interactive, owner-only WebSocket boundary and never accepts bot tokens.
+const { platformAdmission } = require('./platform-admission');
 const fs = require('fs');
 const net = require('net');
 
@@ -19,7 +20,14 @@ function createBrowserViewer({
 
   function call(method, params = {}, timeoutMs = 5000) {
     if (!available()) return Promise.reject(Object.assign(new Error('Mia browser is not available here.'), { status: 503 }));
-    const token = String(readFile(tokenPath, 'utf8')).trim();
+    let finished = () => {};
+    try {
+      if (['input', 'navigate', 'select', 'new', 'close', 'back', 'forward', 'reload'].includes(method)) finished = platformAdmission.enter();
+    } catch (error) { return Promise.reject(Object.assign(error, { status: 503 })); }
+    let token;
+    try { token = String(readFile(tokenPath, 'utf8')).trim(); }
+    catch (error) { finished(); return Promise.reject(error); }
+    let issued = false, acknowledged = false;
     const request = { jsonrpc: '2.0', id: nextId++, token, method: `viewer.${method}`, params: { ...params, viewer_token: viewerToken } };
     return new Promise((resolve, reject) => {
       const socket = connect(socketPath);
@@ -29,7 +37,7 @@ function createBrowserViewer({
       let buffer = Buffer.alloc(0);
       const timer = setTimeout(() => { socket.destroy(); reject(Object.assign(new Error('Mia browser did not answer.'), { status: 504 })); }, timeoutMs);
       const finish = (error, value) => { clearTimeout(timer); socket.destroy(); if (error) reject(error); else resolve(value); };
-      socket.on('connect', () => socket.write(Buffer.concat([header, body])));
+      socket.on('connect', () => { issued = true; socket.write(Buffer.concat([header, body])); });
       socket.on('error', () => finish(Object.assign(new Error('Mia browser is not available here.'), { status: 503 })));
       socket.on('data', (chunk) => {
         buffer = Buffer.concat([buffer, chunk]);
@@ -41,9 +49,15 @@ function createBrowserViewer({
         try { response = JSON.parse(buffer.subarray(4, length + 4).toString('utf8')); } catch (_) {
           return finish(Object.assign(new Error('Mia browser answer was unreadable.'), { status: 502 }));
         }
+        if (response?.jsonrpc !== '2.0' || response.id !== request.id || (!Object.hasOwn(response, 'result') && !response.error)) return finish(Object.assign(new Error('Mia browser answer did not match.'), { status: 502 }));
+        acknowledged = true;
         if (response.error) return finish(Object.assign(new Error(String(response.error.message || 'Mia browser refused.')), { status: 502 }));
         finish(null, response.result);
       });
+    }).finally(() => {
+      // A timeout or broken socket may leave a browser mutation running.
+      // Retain its activity lease until explicit lifecycle reconciliation.
+      if (!issued || acknowledged) finished();
     });
   }
 

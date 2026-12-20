@@ -87,6 +87,7 @@ function discover({
     root,
     [
       'backend/browser-viewer.test.mjs',
+      'backend/browser-display-admission.test.mjs',
       'backend/browser-work.test.mjs',
       'backend/browser-context-note.test.mjs',
       'backend/browser-actor.test.mjs',
@@ -175,6 +176,21 @@ function discover({
       'Check the installed SDK delegation component using synthetic accounts.',
     );
   }
+  // SDK activity and the host helper may land separately. Never execute
+  // arbitrary files just because they appear in a sibling checkout.
+  const maintenance = [
+    'front/test/idle-input.test.mjs',
+    'front/test/maintenance.test.mjs',
+    'machine/test/activity-bootstrap.test.mjs',
+    'machine/test/idle-supervisor.test.mjs',
+    'machine/test/maintenance-control.test.mjs',
+    'machine/test/maintenance-store.test.mjs',
+    'machine/test/maintenance-helper.test.mjs',
+  ].map((name) => 'mia_platform_sdk/' + name).filter((name) => fs.existsSync(path.join(sdkRoot, name)));
+  if (maintenance.length) unit(
+    'sdk-maintenance', 'Platform SDK · Idle and maintenance', 'machines',
+    'integration', sdkRoot, maintenance, 'Private input, workload coverage and host maintenance checks.',
+  );
   unit(
     'sdk-cli',
     'SDK app CLI',

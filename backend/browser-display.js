@@ -1,4 +1,5 @@
 'use strict';
+const { platformAdmission } = require('./platform-admission');
 const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
@@ -29,6 +30,13 @@ function attach(server, { authenticate, available, trustedOrigins, dir = process
     const origin = req.headers.origin;
     const owner = typeof origin === 'string' && trustedOrigins?.has(origin.toLowerCase()) && privateDisplay() && available() && authenticate(req);
     if (!owner) return s.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    let finish;
+    try { finish = platformAdmission.enter(); }
+    catch { return s.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n'); }
+    // This binary display protocol cannot yet attest individual operations.
+    // Keep the accepted connection busy rather than treating read polling as
+    // proof that new keyboard/wheel input cannot arrive during maintenance.
+    s.once('close', finish);
     ws.handleUpgrade(req, s, h, (w) => {
       const wheel = route.endsWith('/wheel');
       const b = net.connect(path.join(dir, wheel ? 'wheel.sock' : 'rfb.sock'));

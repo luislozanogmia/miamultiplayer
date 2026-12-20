@@ -31,7 +31,18 @@ function register(specs, root, sdkRoot) {
         : {}),
     });
   }
+  add('browser-display-linux', 'Linux browser display authorization', 'browser', ['backend/browser-display-linux.test.mjs'], {
+    blocked: process.platform === 'linux' ? '' : 'Requires Linux private-display ownership and Unix sockets.',
+  });
   const sdk = path.resolve(sdkRoot, 'mia_platform_sdk');
+  const supervisor = path.join(sdk, 'machine/src/idle-supervisor.mjs');
+  const ready = process.platform === 'linux' && fs.existsSync(supervisor)
+    && fs.realpathSync(supervisor).startsWith(fs.realpathSync(sdk) + path.sep);
+  add('sdk-maintenance-roundtrip', 'Mia maintenance socket and SDK probe', 'machines',
+    ['lab/suites/platform/maintenance.test.cjs'], {
+      prefix: [], args: [supervisor],
+      blocked: ready ? '' : 'Requires Linux and the Platform SDK idle supervisor.',
+    });
   const brokerReady = ['broker.mjs', 'http.mjs'].every((name) => {
     const file = path.join(sdk, 'delegation/runtime', name);
     return fs.existsSync(file) && fs.realpathSync(file).startsWith(fs.realpathSync(sdk) + path.sep);

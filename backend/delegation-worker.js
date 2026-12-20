@@ -52,6 +52,7 @@ function createSocketTransport({ socketPath, credential }) {
 function createDelegationWorker({
   transport,
   executor,
+  admission,
   intervalMs = 15000,
   warn = console.warn,
   now = Date.now,
@@ -69,6 +70,14 @@ function createDelegationWorker({
     timer;
   async function tick() {
     if (stopped || busy) return;
+    // Never claim jobs while fenced. Protect the complete claim/check/effect
+    // transaction against a concurrent host drain.
+    let finish;
+    try { finish = admission?.enter(); }
+    catch (error) {
+      if (error.code === "PLATFORM_MAINTENANCE") return;
+      throw error;
+    }
     busy = true;
     let stage = "catalog";
     try {
@@ -99,6 +108,7 @@ function createDelegationWorker({
     } catch {
       report(stage);
     } finally {
+      finish?.();
       busy = false;
     }
   }

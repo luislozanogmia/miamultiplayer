@@ -76,12 +76,7 @@ provisionHermesWebSearchConfig({
 provisionHermesRuntimeProfiles();
 // Scheduled runs get their guards and plugins from the Hermes home, which the
 // gateway reads when it starts, so that comes first, whatever starts it.
-const cronStartup = require('./cron-sync');
-let scheduledJobsAtStartup = true;
-try { scheduledJobsAtStartup = cronStartup.hasActiveMiaJobs(); } catch (_) { /* uncertain registry: fail closed */ }
-require('./inference').beforeHermesGatewayStarts(() => cronStartup.prepareScheduledRuns(), {
-  failureBlocks: scheduledJobsAtStartup,
-}).catch(() => console.error('Scheduled-run safety preparation failed; automations remain unavailable.'));
+require('./inference').prepareScheduledRunsAtStartup().catch(() => console.error('Scheduled-run safety preparation failed; automations remain unavailable.'));
 const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const express = require('express');
@@ -106,6 +101,7 @@ const {
   steerHermesGatewaySession,
   getHermesGatewayModelOptions,
   getHermesGatewayClient,
+  getPlatformWorkloadActivity,
   startHermesGatewayRuntime,
   closeHermesGatewayRuntime,
   HERMES_SUBSCRIPTION_MODEL_OPTIONS,
@@ -1037,6 +1033,8 @@ function scheduleInference(prompt, priority, options) {
 }
 
 const app = express();
+const { platformAdmission, admissionMiddleware } = require('./platform-admission');
+app.use(admissionMiddleware(platformAdmission));
 // Caddy terminates TLS and proxies to us over plain HTTP on 127.0.0.1, so
 // req.secure needs a trusted hop reading X-Forwarded-Proto for the session
 // cookie to mark itself Secure in prod. 'loopback' trusts only
@@ -3052,6 +3050,24 @@ app.get('/healthz', (req, res) => {
     uptime: Math.round(process.uptime()),
   });
 });
+
+// Optional private activity report. Missing reports never authorize VM sleep.
+// Queued dispatches and inference calls are work even before Hermes sees them.
+let platformActivityServer = null;
+if (process.env.MIAOS_PLATFORM_ACTIVITY_SOCKET) {
+  require('./platform-activity').startActivityServer({
+    socketPath: process.env.MIAOS_PLATFORM_ACTIVITY_SOCKET,
+    admission: platformAdmission,
+    snapshot: () => getPlatformWorkloadActivity(() => {
+      const queued = conn.prepare("SELECT COUNT(*) AS count FROM conversation_dispatches WHERE status IN ('pending','claimed')").get().count;
+      return platformAdmission.activeRequests() + runningInferenceCount + inferenceQueueDepth() + nativeDispatchChains.size
+        + nativeDispatchAbortControllers.size + nativeActiveGatewaySessions.size + nativeTurnStartWaiters.size + queued;
+    }),
+  }).then(server => {
+    if (backendShutdownStarted) server.close();
+    else platformActivityServer = server;
+  }).catch(() => console.error('Platform activity report unavailable; supervisor must keep this machine awake.'));
+}
 
 // ---------- bearer API key management (session-only) ----------
 
@@ -11209,6 +11225,7 @@ let backendShutdownStarted = false;
 function shutdownBackend() {
   if (backendShutdownStarted) return;
   backendShutdownStarted = true;
+  platformActivityServer?.close();
   interruptedWork.touch();
   interruptedWork.stop();
   disconnectAllHermesAuth();
@@ -11660,7 +11677,7 @@ function initializeDelegationWorker() {
   const journal = createDelegationJournal(path.join(path.dirname(path.resolve(DB_PATH)), 'delegation-private', 'journal.sqlite'));
   const adapter = createGoogleDelegationAdapter({ ownerEmail: googleAccountOwnerEmail, connectorFor: owner => googleAccountOwnerBinding.connectorFor(owner) });
   const executor = createDelegationExecutor({ ownerEmail: googleAccountOwnerEmail, adapter, journal, dispatchDelegatedDraft });
-  delegationWorker = createDelegationWorker({ transport: createSocketTransport(delegationConfig), executor });
+  delegationWorker = createDelegationWorker({ transport: createSocketTransport(delegationConfig), executor, admission: platformAdmission });
   nativeConversationHttpServer.once('close', () => { delegationWorker.stop(); journal.close(); });
   delegationWorker.start();
 }

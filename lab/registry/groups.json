@@ -60,11 +60,8 @@
       "backend/google-workspace-mcp.test.mjs",
       "backend/hermes-api-key.test.mjs",
       "backend/hermes-context-loader.test.mjs",
-      "backend/hermes-gateway-client.test.mjs",
       "backend/hermes-home-reset.test.mjs",
-      "backend/hermes-idle-sleep.test.mjs",
       "backend/hermes-provider-discovery.test.mjs",
-      "backend/hermes-runtime-controller.test.mjs",
       "backend/hermes-runtime-secret-source.test.mjs",
       "backend/hermes-sign-in-wording.test.mjs",
       "backend/hermes-web-search-config.test.mjs",
@@ -509,6 +506,19 @@
       "mia-browser-use/tests/test_room.py",
       "mia-browser-use/tests/test_single_user.py",
       "mia-browser-use/tests/test_version.py"
+    ]
+  },
+  {
+    "id": "machines-idle",
+    "name": "Machine idle and maintenance admission",
+    "area": "machines",
+    "owner": "root",
+    "files": [
+      "backend/hermes-gateway-client.test.mjs",
+      "backend/hermes-idle-sleep.test.mjs",
+      "backend/hermes-runtime-controller.test.mjs",
+      "backend/platform-activity.test.mjs",
+      "backend/platform-admission.test.mjs"
     ]
   },
   {

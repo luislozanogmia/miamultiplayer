@@ -9,6 +9,7 @@
 // a backend restart resume the same Hermes session without making Hermes the
 // source of truth for native conversation membership or delivery.
 
+const { platformAdmission } = require('./platform-admission');
 const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const fs = require('fs');
@@ -627,34 +628,45 @@ class HermesGatewayClient {
   }
 
   async request(method, params = {}, timeoutMs = REQUEST_TIMEOUT_MS, signal = null) {
-    await this.connect();
-    if (signal && signal.aborted) throw turnAbortError();
-    const socket = this.socket;
-    if (!socket || socket.readyState !== 1) throw new Error('Hermes gateway is not connected');
-    const id = String(this.nextRequestId++);
-    const frame = { jsonrpc: '2.0', id, method, params };
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        const error = new Error(`${method}: timed out after ${timeoutMs}ms`);
-        if (method === 'session.interrupt') error.code = 'GATEWAY_REQUEST_TIMEOUT';
-        reject(error);
-      }, timeoutMs);
-      this.pending.set(id, {
-        resolve: (response) => {
+    const finished = platformAdmission.enter();
+    let issued = false, acknowledged = false;
+    try {
+      await this.connect();
+      if (signal && signal.aborted) throw turnAbortError();
+      const socket = this.socket;
+      if (!socket || socket.readyState !== 1) throw new Error('Hermes gateway is not connected');
+      const id = String(this.nextRequestId++);
+      const frame = { jsonrpc: '2.0', id, method, params };
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          const error = new Error(`${method}: timed out after ${timeoutMs}ms`);
+          if (method === 'session.interrupt') error.code = 'GATEWAY_REQUEST_TIMEOUT';
+          reject(error);
+        }, timeoutMs);
+        this.pending.set(id, {
+          resolve: (response) => {
+            acknowledged = true;
+            clearTimeout(timer);
+            try { resolve(resultOf(response, method)); } catch (error) { reject(error); }
+          },
+          reject: (error) => { clearTimeout(timer); reject(error); },
+        });
+        try {
+          issued = true;
+          socket.send(`${JSON.stringify(frame)}\n`);
+        } catch (error) {
           clearTimeout(timer);
-          try { resolve(resultOf(response, method)); } catch (error) { reject(error); }
-        },
-        reject: (error) => { clearTimeout(timer); reject(error); },
+          this.pending.delete(id);
+          reject(error);
+        }
       });
-      try {
-        socket.send(`${JSON.stringify(frame)}\n`);
-      } catch (error) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(error);
-      }
-    });
+    } finally {
+      // A transport failure/timeout is not proof the remote operation ended.
+      // Keep an activity hold until explicit lifecycle reconciliation rather
+      // than letting a compaction or other remote job become false idle.
+      if (!issued || acknowledged) finished();
+    }
   }
 
   // Every submitted turn starts in 'pending': its events are held until

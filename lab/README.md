@@ -216,3 +216,12 @@ Each SDK unit suite appears when its test is installed. The round trip
 requires the broker and uses a disposable Unix socket and SQLite journal,
 synthetic identities and simulated Gmail responses. It does not verify a
 deployed machine, provider access or the production socket permissions.
+
+### Idle and maintenance
+
+On Linux, set `MIA_LAB_SDK_ROOT` to the trusted parent of the matching
+`mia_platform_sdk` checkout. Run
+`npm run lab -- run checks-machines-idle sdk-maintenance sdk-maintenance-roundtrip`.
+The SDK suite collects only the named checks present in that checkout.
+The round trip uses an isolated Mia socket and the SDK collector with a
+simulated supervisor directory. No actual machine is stopped or started.
