@@ -150,3 +150,22 @@ and HTML sustained for ten seconds, with release, file retention and
 sandbox helper checks. No ports are published. The suite removes its generated volumes and containers and
 writes install.json and install.html in the output home. This measures
 prepared images only. Time the build and the Hub rollout separately.
+
+### Staging rollout evidence
+
+Use `npm run lab -- manual rollout-report` with `MIA_LAB_ISOLATED=1` and
+`MIA_LAB_INSTALL_HOME` pointing to a private evidence directory. This reads
+`rollout.json` and writes an offline `rollout.html`. It never starts an update.
+
+The input contains `preparationMs` and six `runs` in order (forward, back,
+forward2, back2, forward3, back3). Each run contains a `report` and `rows`.
+Report fields are direction, baseline and healthy counts, missing count,
+expectedVersion (boolean), samples, and elapsed milliseconds from the start
+of the baseline check (baselineMs, startedMs, installerMs, hubMs, finalMs).
+Each row starts with elapsed milliseconds since polling began, followed by
+eight binary results for the authenticated site boundary, an app endpoint,
+and the health and root routes of three Mia containers. Store no hostnames,
+account data, headers or response bodies. The gate requires all five Hub
+checks, the requested version, continuous HTTP sampling with no gaps over
+three seconds, a healthy final ten seconds, and total time within 180 seconds.
+Build time stays visible separately.

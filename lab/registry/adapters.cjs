@@ -127,6 +127,13 @@ function register(specs, root, sdkRoot) {
           : 'Requires the patched Hermes source and its interpreter.',
     },
   );
+  add('rollout-report', 'Team rollout evidence', 'release', ['lab/reports/rollout.cjs'], {
+    tier: 'experience',
+    manual: true,
+    prefix: [],
+    description: 'Check three upgrade and rollback pairs against the 180-second team budget.',
+    blocked: 'Run the manual Lab suite with an offline rollout.json in the output home.',
+  });
   add('personal-install', 'Personal image readiness', 'release', ['lab/suites/platform/install.test.cjs'], {
     tier: 'experience',
     manual: true,
