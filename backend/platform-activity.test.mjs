@@ -14,7 +14,7 @@ const sets = ['operations', 'turns', 'pending', 'unsolicitedTurns', 'interruptOb
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'mia-platform-work-'));
   let creates = 0;
-  const runtime = new HermesRuntimeController(() => { creates++; return Object.fromEntries(sets.map(name => [name, new Map()])); });
+  const runtime = new HermesRuntimeController(() => { creates++; return Object.fromEntries([...sets, 'idleCompactions'].map(name => [name, new Map()])); });
   const snapshot = () => workloadSnapshot({ runtime, home, now: () => 12345, pidAlive: pid => pid === 42 });
   return { home, runtime, snapshot, creates: () => creates };
 }
@@ -37,6 +37,27 @@ test('each real gateway collection protects network-waiting work until it settle
     client[name].clear();
     assert.equal(f.snapshot().state, 'idle', name);
   }
+});
+
+test('a real gateway compaction timer and its network wait both keep the runtime awake', async () => {
+  const { HermesGatewayClient } = require('./hermes-gateway-client');
+  const f = fixture();
+  const client = new HermesGatewayClient({ WebSocketImpl: class {}, idleCompactQuietMs: 60_000 });
+  f.runtime.current = client;
+  client.idleCompactionDue = () => true;
+  let finish;
+  client.request = () => new Promise(resolve => { finish = resolve; });
+  client.scheduleIdleCompaction({ sessionId: 'private-live', storedSessionId: 'private-stored' });
+  const entry = client.idleCompactions.get('private-stored');
+  try {
+    assert.equal(f.snapshot().state, 'busy', 'timer waiting for a quiet chat is scheduled work');
+    assert.equal(f.snapshot().scheduled, 1);
+    clearTimeout(entry.timer);
+    client.startIdleCompaction('private-stored', entry);
+    assert.equal(f.snapshot().state, 'busy', 'a waiting compression request is still work');
+    finish(); await entry.running;
+    assert.equal(f.snapshot().state, 'idle');
+  } finally { clearTimeout(entry.timer); }
 });
 
 test('pending controller transitions protect work before a gateway exists, including rejected transitions', async () => {

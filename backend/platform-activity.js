@@ -47,15 +47,20 @@ function workloadSnapshot({ runtime, home, now = Date.now, pidAlive = alive, ext
     const extra = extraBusy();
     if (!Number.isSafeInteger(extra) || extra < 0) throw new Error('work unavailable');
     active += extra;
+    let scheduled = 0;
     if (client) {
       if (client.shutdownRequested || client.externalGateway || client.configuredUrl) throw new Error('runtime transition or external ownership');
+      // Quiet-chat compaction has a delayed timer and can then wait on the
+      // network without an active chat turn. Neither phase is idle proof.
+      if (!(client.idleCompactions instanceof Map)) throw new Error('compaction state unavailable');
+      scheduled += client.idleCompactions.size;
       for (const name of WORK_SETS) {
         const work = client[name];
         if (!(work instanceof Map || work instanceof Set)) throw new Error('work unavailable');
         active += work.size;
       }
     }
-    let scheduled = 0, background = 0;
+    let background = 0;
     for (const dir of homes(home)) {
       const cron = registry(path.join(dir, 'cron', 'jobs.json'));
       const jobs = cron === null ? [] : Array.isArray(cron) ? cron : cron.jobs;
