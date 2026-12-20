@@ -98,6 +98,7 @@ const {
   steerHermesGatewaySession,
   getHermesGatewayModelOptions,
   getHermesGatewayClient,
+  getPlatformWorkloadActivity,
   startHermesGatewayRuntime,
   closeHermesGatewayRuntime,
   HERMES_SUBSCRIPTION_MODEL_OPTIONS,
@@ -3072,6 +3073,23 @@ app.get('/healthz', (req, res) => {
     uptime: Math.round(process.uptime()),
   });
 });
+
+// Optional private activity report. Missing reports never authorize VM sleep.
+// Queued dispatches and inference calls are work even before Hermes sees them.
+let platformActivityServer = null;
+if (process.env.MIAOS_PLATFORM_ACTIVITY_SOCKET) {
+  require('./platform-activity').startActivityServer({
+    socketPath: process.env.MIAOS_PLATFORM_ACTIVITY_SOCKET,
+    snapshot: () => getPlatformWorkloadActivity(() => {
+      const queued = conn.prepare("SELECT COUNT(*) AS count FROM conversation_dispatches WHERE status IN ('pending','claimed')").get().count;
+      return runningInferenceCount + inferenceQueueDepth() + nativeDispatchChains.size
+        + nativeDispatchAbortControllers.size + nativeActiveGatewaySessions.size + nativeTurnStartWaiters.size + queued;
+    }),
+  }).then(server => {
+    if (backendShutdownStarted) server.close();
+    else platformActivityServer = server;
+  }).catch(() => console.error('Platform activity report unavailable; supervisor must keep this machine awake.'));
+}
 
 // ---------- bearer API key management (session-only) ----------
 
@@ -11218,6 +11236,7 @@ let backendShutdownStarted = false;
 function shutdownBackend() {
   if (backendShutdownStarted) return;
   backendShutdownStarted = true;
+  platformActivityServer?.close();
   interruptedWork.touch();
   interruptedWork.stop();
   disconnectAllHermesAuth();

@@ -6,6 +6,7 @@ class HermesRuntimeController {
   constructor(createClient) {
     this.createClient = createClient;
     this.current = null;
+    this.pendingOperations = 0;
     this.tail = Promise.resolve();
     this.closed = false;
     this.prerequisiteError = null;
@@ -40,10 +41,11 @@ class HermesRuntimeController {
   }
 
   enqueue(operation) {
+    this.pendingOperations++;
     const result = this.tail.then(() => {
       this.assertOpen();
       return operation();
-    });
+    }).finally(() => { this.pendingOperations--; });
     this.tail = result.then(() => undefined, () => undefined);
     return result;
   }
