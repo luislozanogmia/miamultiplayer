@@ -36,3 +36,6 @@ linux/distro/
 
 # Built phone page
 /dist/
+
+# Local lab receipts and recordings
+/lab/results/

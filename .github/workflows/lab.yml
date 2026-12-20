@@ -1,0 +1,22 @@
+name: Mia Lab
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm run lab:check
+      - run: npm ci --prefix lab/suites/browser
+      - run: npm ci --prefix backend --ignore-scripts
+      - run: npm ci --prefix macos --ignore-scripts
+      - run: npm run test:quick -- --strict
+      - run: npm run lab -- run checks-machines-lab

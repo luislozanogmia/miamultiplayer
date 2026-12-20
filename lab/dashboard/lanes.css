@@ -158,3 +158,12 @@ body.has-configuration .lane-grid { height: calc(100vh - 205px); }
 @media (prefers-reduced-motion: no-preference) {
   .lane-card, .button, .icon-button { transition: border-color 120ms ease, background 120ms ease; }
 }
+
+:root{color-scheme:light;--bg:#f8f8f7;--panel:white;--panel-raised:white;--line:#dededc;--line-strong:#ccc;--text:#171717;--muted:#666;--accent:#151515;--accent-ink:#fff;--green:#111;--red:#444;--blue:#222}
+.topbar{background:white}
+.button.secondary,.button:hover,.icon-button:hover,.state-select:hover,.url-field input,.lane-number{color:#171717;background:#f6f6f4}
+.lane-card[data-state]{border-color:var(--line-strong)}
+.lane-card[data-state=failed]{border-style:dashed}
+.lane-card[data-state=passed]{border-color:#171717}
+.screen-placeholder{background:#f4f4f3;color:#666}
+@media(max-width:800px){body{min-width:0}.topbar,.configuration{height:auto;display:flex;flex-wrap:wrap;gap:10px;padding:12px}.lane-grid,body.has-configuration .lane-grid{grid-template-columns:1fr;height:auto;grid-auto-rows:320px}.url-fields{grid-template-columns:1fr}.lane-header{flex-wrap:wrap}.lane-scenario{display:none}.summary{font-size:11px}}

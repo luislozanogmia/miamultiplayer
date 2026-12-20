@@ -2392,7 +2392,7 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
     const typed = await executeProtocolScript(wc, `(() => {
       const el = globalThis.__miaActionTargets?.get(${JSON.stringify(targetKey)});
       if (!el?.isConnected) return null;
-      const current = () => el.isContentEditable ? el.innerText.replace(/\n$/, '') : el.value;
+      const current = () => el.isContentEditable ? el.innerText.replace(/\\n$/, '') : el.value;
       if (current() === ${JSON.stringify(value)}) return { typed: true, value: current() };
       if (el.isContentEditable) el.textContent = ${JSON.stringify(value)};
       else Object.getOwnPropertyDescriptor(el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});

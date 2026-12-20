@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { dispatchWheel } = require('../../macos/src/display-wheel.cjs');
+const { dispatchWheel } = require('../../../macos/src/display-wheel.cjs');
 function surface() {
   const events = [];
   const contents = (name) => ({
@@ -71,7 +71,7 @@ test('disconnect removes keyboard listeners before reconnect', async () => {
 });
 
 test('fit the real browser window to each pane without tab emulation', () => {
-  const { resizeBrowser } = require('../../macos/src/display-wheel.cjs');
+  const { resizeBrowser } = require('../../../macos/src/display-wheel.cjs');
   const bounds = [];
   const win = { isDestroyed: () => false, setBounds: (b) => bounds.push(b) };
   for (const width of [753, 1090, 1436, 753]) resizeBrowser(win, { width, height: 855 });

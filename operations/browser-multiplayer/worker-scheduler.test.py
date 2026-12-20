@@ -227,7 +227,7 @@ class Dispatch(unittest.TestCase):
         from tools.thread_context import propagate_context_to_thread
         home = profile('dispatch-' + str(cancel))
         capability = secrets.token_hex(32)
-        child = subprocess.Popen(['/opt/node-v22.22.3/bin/node', str(Path(__file__).with_name(
+        child = subprocess.Popen(['node', str(Path(__file__).with_name(
             'worker-scheduler-actor-fixture.cjs'))], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True)
         child.stdin.write(json.dumps({'token': capability, 'negativeQueue':

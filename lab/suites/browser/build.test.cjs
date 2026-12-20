@@ -13,7 +13,7 @@ test('the checked-in Mia client is exactly the bundle the lab builds', (t) => {
     env: { ...process.env, MIA_BROWSER_OUTPUT: file },
   });
   assert.ok(
-    fs.readFileSync(file).equals(fs.readFileSync(path.join(__dirname, '../../frontend/browser-display.js'))),
+    fs.readFileSync(file).equals(fs.readFileSync(path.join(__dirname, '../../../frontend/browser-display.js'))),
     'Rebuild the shipped client with node build.cjs',
   );
 });

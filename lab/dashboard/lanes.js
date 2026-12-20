@@ -29,7 +29,7 @@
     try {
       const stored = JSON.parse(localStorage.getItem(STORAGE_KEY));
       return {
-        urls: Array.isArray(stored?.urls) && stored.urls.length === 4 ? stored.urls : DEFAULT_URLS,
+        urls: Array.isArray(stored?.urls) && stored.urls.length === 4 ? stored.urls.map(normalizeUrl) : DEFAULT_URLS,
         states: Array.isArray(stored?.states) && stored.states.length === 4 ? stored.states : Array(4).fill("queued"),
       };
     } catch {
@@ -45,7 +45,8 @@
 
   function normalizeUrl(value) {
     const url = new URL(value);
-    if (!/^https?:$/.test(url.protocol)) throw new Error("Use an http:// or https:// noVNC URL.");
+    if (!/^https?:$/.test(url.protocol) || !["localhost", "127.0.0.1"].includes(url.hostname) || url.username || url.password)
+      throw new Error("Use a loopback noVNC URL without embedded credentials.");
     return url.href;
   }
 
@@ -89,7 +90,8 @@
   function loadLane(index) {
     const lane = lanes[index];
     setConnection(lane, "checking");
-    lane.url.textContent = settings.urls[index];
+    const url = new URL(settings.urls[index]);
+    lane.url.textContent = url.origin + url.pathname;
     lane.frame.src = settings.urls[index];
     void checkConnectivity(index);
   }
