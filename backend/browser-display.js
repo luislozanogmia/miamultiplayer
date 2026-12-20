@@ -6,7 +6,7 @@ const { WebSocketServer, createWebSocketStream } = require('ws');
 
 // Only a fresh private display made by the single-owner VM launcher qualifies.
 // Neither the display name nor a socket path is accepted from a web request.
-function attach(server, { authenticate, available, dir = process.env.MIA_FULL_BROWSER_DIR }) {
+function attach(server, { authenticate, available, trustedOrigins, dir = process.env.MIA_FULL_BROWSER_DIR }) {
   const ws = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 1048576 });
   function privateDisplay() {
     if (!dir || process.platform !== 'linux') return false;
@@ -26,7 +26,8 @@ function attach(server, { authenticate, available, dir = process.env.MIA_FULL_BR
   server.on('upgrade', (req, s, h) => {
     const route = req.url.split('?')[0];
     if (!['/api/browser-view/socket', '/api/browser-view/wheel'].includes(route)) return;
-    const owner = req.headers.origin && privateDisplay() && available() && authenticate(req);
+    const origin = req.headers.origin;
+    const owner = typeof origin === 'string' && trustedOrigins?.has(origin.toLowerCase()) && privateDisplay() && available() && authenticate(req);
     if (!owner) return s.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
     ws.handleUpgrade(req, s, h, (w) => {
       const wheel = route.endsWith('/wheel');

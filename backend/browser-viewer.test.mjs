@@ -112,26 +112,30 @@ test(
     let valid = true;
     require('./browser-display').attach(server, {
       dir,
-      authenticate: (req) => (valid && req.headers.origin === 'https://viewer.test' ? 'owner' : null),
+      trustedOrigins: new Set(['https://viewer.test']),
+      authenticate: (req) => (valid && req.headers.cookie === 'session=owner' ? 'owner' : null),
       available: () => true,
     });
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     t.after(() => server.close());
     const url = 'ws://127.0.0.1:' + server.address().port + '/api/browser-view/socket';
-    for (const origin of [undefined, 'https://other.test']) {
-      const bad = new WebSocket(url, { origin });
-      const [, response] = await once(bad, 'unexpected-response');
-      assert.equal(response.statusCode, 401);
-      response.resume();
+    const headers = { cookie: 'session=owner' };
+    for (const route of ['socket', 'wheel']) {
+      for (const origin of [undefined, 'null', 'https://other.test', 'http://viewer.test', 'https://viewer.test:8443']) {
+        const bad = new WebSocket(url.replace(/socket$/, route), { origin, headers });
+        const [, response] = await once(bad, 'unexpected-response');
+        assert.equal(response.statusCode, 401);
+        response.resume();
+      }
     }
     fs.chmodSync(dir, 0o755);
-    const denied = new WebSocket(url, { origin: 'https://viewer.test' });
+    const denied = new WebSocket(url, { origin: 'https://viewer.test', headers });
     const [, response] = await once(denied, 'unexpected-response');
     assert.equal(response.statusCode, 401);
     response.resume();
     fs.chmodSync(dir, 0o700);
-    const ws = new WebSocket(url, { origin: 'https://viewer.test' });
+    const ws = new WebSocket(url, { origin: 'https://viewer.test', headers });
     await once(ws, 'open');
     ws.send(Buffer.from('RFB 003.008\n'));
     assert.equal((await once(ws, 'message'))[0].toString(), 'RFB 003.008\n');
