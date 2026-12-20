@@ -69,3 +69,17 @@ test('disconnect removes keyboard listeners before reconnect', async () => {
     delete global.window;
   }
 });
+
+test('fit the real browser window to each pane without tab emulation', () => {
+  const { resizeBrowser } = require('../../macos/src/display-wheel.cjs');
+  const bounds = [];
+  const win = { isDestroyed: () => false, setBounds: (b) => bounds.push(b) };
+  for (const width of [753, 1090, 1436, 753]) resizeBrowser(win, { width, height: 855 });
+  for (const width of [0, -1, 1.2, Infinity, '900']) resizeBrowser(win, { width, height: 855 });
+  assert.deepEqual(
+    bounds,
+    [753, 1090, 1436, 753].map((width) => ({ x: 0, y: 0, width, height: 855 })),
+  );
+  resizeBrowser(win, { width: 9999, height: 9999 });
+  assert.deepEqual(bounds.at(-1), { x: 0, y: 0, width: 1920, height: 1200 });
+});

@@ -5,15 +5,14 @@ const { once } = require('node:events');
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const { cases } = require('./compare.cjs');
-const { execFileSync } = require('node:child_process');
 const viewerUrl = new URL(process.env.MIA_VIEWER_URL);
-const localIP = execFileSync('tailscale', ['ip', '-4'], { encoding: 'utf8' }).trim();
 assert(
   viewerUrl.protocol === 'http:' &&
-    viewerUrl.hostname === localIP &&
+    viewerUrl.hostname === '127.0.0.1' &&
     !viewerUrl.username &&
-    !viewerUrl.password,
-  'Use a same-host lab viewer',
+    !viewerUrl.password &&
+    viewerUrl.pathname === '/',
+  'Use a disposable local Mia profile',
 );
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => performance.timeOrigin + performance.now();
@@ -47,7 +46,7 @@ async function suite() {
     headless: false,
     chromiumSandbox: true,
     args: [
-      '--window-size=1440,1080',
+      '--window-size=1200,1080',
       '--window-position=0,0',
       '--disable-gpu',
       '--disable-smooth-scrolling',
@@ -79,10 +78,22 @@ async function suite() {
     for (const mode of ['native', 'viewer']) {
       const remote = mode === 'viewer';
       await p.goto(remote ? viewerUrl.href : 'http://127.0.0.1:18911/frames');
-      if (remote)
+      if (remote) {
+        await p.locator('[data-tools-action="web-browser"]').waitFor();
+        await p.waitForTimeout(1700); // let the disposable profile finish onboarding setup
+        // The disposable lab profile has no AI provider. Keep its setup dialog off the measured pixels.
+        await p.addStyleTag({ content: '#harnessOnboarding,#harnessOnboardingOverlay{display:none!important}' });
+        await p.evaluate(() => {
+          document.querySelector('#harnessOnboardingClose')?.click();
+          if (document.querySelector('#localBrowserOverlay').hidden)
+            document.querySelector('[data-tools-action="web-browser"]').click();
+          if (document.body.classList.contains('browser-sidebar-open')) document.querySelector('#localBrowserSidebarBtn').click();
+          if (!document.body.classList.contains('browser-mia-collapsed')) document.querySelector('#localBrowserMiaToggle').click();
+        });
         await p.waitForFunction(
-          () => document.querySelector('canvas')?.getBoundingClientRect().width === 1440,
+          () => document.querySelector('.remote-surface canvas')?.getBoundingClientRect().width === 1200,
         );
+      }
       await sleep(850);
       if (remote) assert(ready, 'Direct scroll connection unavailable');
       const origin = await p.evaluate(() => [
@@ -97,7 +108,7 @@ async function suite() {
             x = sx - origin[0],
             y = sy - origin[1];
           if (remote) {
-            const box = await p.locator('canvas').boundingBox();
+            const box = await p.locator('.remote-surface canvas').boundingBox();
             assert(
               Math.abs(x - box.x - offsets[0][0]) < 2 && Math.abs(y - box.y - offsets[0][1]) < 2,
               'Source and viewer fixture positions disagree',

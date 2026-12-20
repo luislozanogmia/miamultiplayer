@@ -11194,12 +11194,15 @@ const nativeConversationWebSocket = attachConversationWebSocketServer({
 
 // Browser control requires the interactive session, never a bot bearer key.
 browserViewer.attachSocket(nativeConversationHttpServer, {
+  trustedOrigins: MIAOS_TRUSTED_ORIGINS,
   authenticate(request) {
     if (requestBoundaryError(request, { websocket: true })) return null;
-    if (MIAOS_NO_AUTH) return DEFAULT_OWNER;
+    if (!MIAOS_LOCAL_PROFILE || !process.env.MIA_FULL_BROWSER_DIR) return null;
+    if (MIAOS_NO_AUTH) return isLoopbackRequest(request) ? DEFAULT_OWNER : null;
     const token = sessionTokenFromUpgrade(request);
     if (!token) return null;
-    return sessionFromCookie({ cookies: { [SESSION_COOKIE]: token } }, { touch: false })?.email || null;
+    const owner = sessionFromCookie({ cookies: { [SESSION_COOKIE]: token } }, { touch: false })?.email;
+    return owner === DEFAULT_OWNER ? owner : null;
   },
 });
 

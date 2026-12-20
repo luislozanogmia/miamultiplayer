@@ -1,62 +1,65 @@
-# Full Mia desktop on an isolated Linux display
+# Test the browser that ships in Mia
 
-The ordinary Mia web panel uses its authenticated active-tab connection. For the
-complete desktop, launch Mia on a private Xvfb display. The viewer receives
-native pixels including tabs, menus, chat and sidebars. It can control the whole
-instance. Use a dedicated single-owner VM and profile. Never share this viewer
-with a team or attach it to an existing desktop.
+Mia's Browser button opens the actual Electron browser on a private Linux
+display, including the desktop tab strip, bot groups, address bar and menus.
+Mia keeps the pane toggles in the address toolbar and Close in the tab strip.
+Collapse both panes for full mode. Either toggle restores its own pane.
+The lab uses Mia's normal frontend,
+backend, WebSocket session checks and Electron input handlers. There is no
+standalone viewer server.
 
-Install Node 22, Tailscale, Xvfb, xauth, OpenSSL and TigerVNC with X0tigervnc
-Unix socket support. Use a separate device on the same Tailscale account.
-From the repo root run
+## Runtime
+
+Use only a dedicated, single-owner Mia container. An RFB client controls
+everything on that display. Never attach it to an existing desktop. The
+launcher creates a new Xvfb display with an owner-only authority file, disables
+X11 TCP and places the RFB and precise-wheel Unix sockets in a private directory.
+The platform SDK installs TigerVNC in the image and runs
+`backend/browser-display.sh` before the personal desktop. Team service
+containers do not start the display. Deploy the SDK image change together
+with the Mia change. Use the normal authenticated app origin over HTTPS.
+Keep the unauthenticated development profile on loopback only.
+
+The client uses lossless Tight compression level 1, framebuffer updates and
+a desynchronized canvas. The display server polls every 2 ms with a 240 fps
+ceiling. These are limits. Unmodified trackpad deltas go directly to the
+Electron view under the pointer. Other gestures and keyboard input use RFB.
+Hiding or closing the panel disconnects both channels.
+
+## Rebuild and test
+
+Use Node 22, Google Chrome, Python 3, libX11, Xvfb, xauth, OpenSSL and
+TigerVNC with X0tigervnc Unix socket support. In this directory run
 
 ```sh
-npm ci --prefix scripts/full-browser
-npm test --prefix scripts/full-browser
-MIA_VIEWER_PEER="$OWNER_DEVICE_IPV4" scripts/full-browser/start.sh "$MIA_EXECUTABLE"
+npm ci
+node build.cjs
+npm test
 ```
 
-Pass the same executable and arguments you normally use to launch Mia. The
-launcher owns the display and Xauthority. Leave those variables untouched in
-any wrapper. The launcher preserves normal app sign-in. Open the address it
-prints from the selected device. Transport is HTTP and WebSocket inside the
-encrypted tailnet. No VNC TCP port is opened. Stop the launcher to end the
-session. Set MIA_DISPLAY_NUMBER or MIA_VIEWER_PORT to override defaults.
-
-The display server compares frames at a 2 ms polling interval with a 240 fps
-ceiling and a 95% CPU usage limit. These are limits, not measured performance.
-The viewer requests lossless Tight at compression level 1. Wheel deltas go
-directly to Electron through a private Unix socket. Modifier gestures and
-keyboard input use RFB. Hiding the viewer disconnects both channels.
-
-## Scroll regression check
-
-On the isolated host run `npm run fixture` from this directory. In the Mia
-browser open `http://127.0.0.1:18911/` with both sidebars visible at the
-default window size and zoom. Leave the page and list at the top. On the
-selected viewer device with Chrome and these dependencies installed, run
-`MIA_VIEWER_URL="$PREVIEW_URL" npm run verify`. The test reads the displayed
-marker from the remote framebuffer after each of 18 wheel events. It fails on
-a missing marker or incorrect distance. Timings include the network and
-client animation-frame sampling, and exclude physical display scanout.
-
-## Compare actual frames with native Chrome
-
-Use a disposable Linux test instance with no other viewer attached. Install
-Google Chrome, Python 3, libX11 and xvfb-run. From this folder run
-`npm run fixture`. In a second shell launch the isolated test app with
-`MIA_VIEWER_PEER="$(tailscale ip -4)" MIA_DISPLAY_NUMBER=187 MIA_VIEWER_PORT=16897 ./start.sh "$MIA_EXECUTABLE"`.
-This chooses the test machine itself as the viewer. Only use that configuration
-on a single-user test machine. From Chrome there, use the printed link to open
-Mia's Browser with both sidebars visible, load `http://127.0.0.1:18911/frames`
-at default zoom and disconnect the viewer. Keep the app running.
-
-Run in the same folder on the test machine, substituting the launcher's private
-directory shown in TigerVNC's socket log for `$DISPLAY_DIR`.
+Commit the generated `frontend/browser-display.js` with its source.
+The build test compares the shipped file byte for byte. Start a disposable,
+loopback-only Mia development profile with its usual dependencies installed.
+Pass an absolute path to its launcher. It must preserve DISPLAY and XAUTHORITY.
+Use a new profile without other viewers, accounts or workloads.
 
 ```sh
-MIA_SOURCE_DISPLAY=:187 MIA_SOURCE_AUTH="$DISPLAY_DIR/auth" \
-MIA_VIEWER_URL="http://$(tailscale ip -4):16897/" npm run frames
+MIA_DISPLAY_NUMBER=187 ./start.sh "$MIA_EXECUTABLE"
+```
+
+Run `npm run fixture` in a separate shell. Open the profile's normal app
+URL in Chrome, choose Browser, navigate the remote address bar to
+`http://127.0.0.1:18911/` and disconnect the viewer. Set MIA_VIEWER_URL
+to the loopback app root for that profile, including its port. Run
+`npm run verify` to check 18 page and nested-list wheel distances.
+
+For frame comparisons open `http://127.0.0.1:18911/frames` in the same
+remote address bar at default zoom. Disconnect the viewer. Use the private
+directory from the display launcher's RFB socket log for DISPLAY_DIR.
+
+```sh
+export MIA_SOURCE_DISPLAY=:187 MIA_SOURCE_AUTH="$DISPLAY_DIR/auth"
+npm run frames
 ```
 
 The harness creates a separate Xvfb display for native Chrome and the real
@@ -74,3 +77,23 @@ Chrome. Inspect absolute counts and frame gaps even on a passing run.
 Native and remote passes run sequentially. This test excludes WAN transit,
 physical screen scanout and content outside the sampled regions. A timing
 measurement is not evidence of whole-page visual fidelity.
+
+Save each trace separately to compare multiple runs. Run
+`node frames/report.cjs first.json second.json third.json` to rebuild the
+offline report with counts and per-frame charts for every trial. Keep traces
+and reports out of version control.
+
+### Sidebar latency
+
+Open http://127.0.0.1:18911/panes on the isolated display. Set MIA_VIEWER_URL
+as above. Run `npm run --silent panes > after.json` with the shipped viewer,
+or set MIA_PANE_BUNDLE to the absolute path of a saved viewer bundle to test
+that revision against the same shell. Use both bundles with the same routing
+settings for comparisons. Alternate the order across at least three pairs.
+Run `node frames/pane-report.cjs b1.json a1.json b2.json a2.json b3.json a3.json > panes.html`.
+Each trial discards one warm-up cycle and measures twelve toolbar clicks.
+The first stable sample must match the final panel width, canvas width
+(with one pixel allowed for fractional pane widths), and both colored page
+markers through the end of the 450 ms observation window. A missing final
+state fails the run. This samples the canvas at animation frames before
+compositing. It excludes physical display time and WAN transit.

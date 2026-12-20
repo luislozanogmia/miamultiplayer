@@ -57,7 +57,7 @@ def screen(display):
         rgb[i::3] = raw[i::4]
     pos = rgb.find(marker)
     if pos < 0 or pos % 3:
-        raise RuntimeError("Open the frame fixture with a 1:1 scale and both sidebars visible")
+        raise RuntimeError("Open the frame fixture with a 1:1 scale in the expanded browser panel")
     left, top = pos//3 % w, pos//3//w
     if left+630 > w or top+600 > h:
         raise RuntimeError("Fixture clipped")
