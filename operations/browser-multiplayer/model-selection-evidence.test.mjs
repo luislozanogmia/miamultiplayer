@@ -25,7 +25,7 @@ test('explicit personal Flash selection survives plan, store reopen, synthesis a
     async interrupt() {},
   };
   const options = { hermes,
-    browser: { async revoke() {}, async validate() { return { documentGeneration: 1, url: 'http://fixture.test', requiresApproval: false }; }, async execute() { return { text: 'page' }; } },
+    browser: { async revoke() {}, async validate() { return { documentGeneration: 1, url: 'http://fixture.test', consequential: false, requiresApproval: false }; }, async execute() { return { text: 'page' }; } },
     authorizeGroup: async owner => owner === 'owner', resolveBot: async owner => ({ ownerId: owner, profile: 'bot' }),
     personalOptions: async (_owner, selection) => ({ profile: 'personal', provider: 'deepseek', model: drift || !selection ? 'deepseek-pro' : selection.model }),
   };

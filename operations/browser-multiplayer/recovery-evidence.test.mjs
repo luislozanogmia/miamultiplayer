@@ -20,7 +20,7 @@ test('Stop keeps streamed answer and original question; fresh recovery retains c
   const key = crypto.randomBytes(32), filePath = path.join(directory, 'work.enc');
   const store = createBrowserWorkStore({ key, filePath });
   let firstArgs, release, recoveryMessage, synthesisCalls = 0, coordinator;
-  const browser = { async revoke() {}, async validate() { return { documentGeneration: 1, url: 'https://fixture.test/', requiresApproval: false }; }, async execute() { return { text: 'disposable browser evidence' }; } };
+  const browser = { async revoke() {}, async validate() { return { documentGeneration: 1, url: 'https://fixture.test/', consequential: false, requiresApproval: false }; }, async execute() { return { text: 'disposable browser evidence' }; } };
   const hermes = {
     async worker(args) {
       firstArgs = args;
@@ -76,7 +76,7 @@ test('a stale worker Stop cannot commit a late synthesis after interrupting that
     async interrupt() {},
   };
   coordinator = createBrowserWorkCoordinator({ store, hermes,
-    browser: { async revoke() {}, async validate() { return { documentGeneration: 1, url: 'https://fixture.test/', requiresApproval: false }; }, async execute() { return { text: 'page' }; } },
+    browser: { async revoke() {}, async validate() { return { documentGeneration: 1, url: 'https://fixture.test/', consequential: false, requiresApproval: false }; }, async execute() { return { text: 'page' }; } },
     authorizeGroup: async () => true, resolveBot: async owner => ({ ownerId: owner, profile: 'fixture-bot' }), personalOptions: async () => ({ profile: 'personal-mia', model: 'fixture-model', provider: 'fixture-provider' }),
   });
   const work = await coordinator.create('owner', { groupId: 'group', goal: 'Race fixture', workers: [{ id: 'worker', botId: 'bot', tabId: 1, goal: 'Read fixture', model: 'fixture-model', provider: 'fixture-provider' }] });
@@ -94,7 +94,7 @@ test('personal Mia partial synthesis survives Stop/restart and remains context f
   const key = crypto.randomBytes(32), filePath = path.join(directory, 'work.enc');
   let coordinator, synthesisArgs, release, freshSynthesisMessage;
   const store = createBrowserWorkStore({ key, filePath });
-  const browser = { async revoke() {}, async validate() { return { documentGeneration: 1, url: 'https://fixture.test/', requiresApproval: false }; }, async execute() { return { text: 'fresh page evidence' }; } };
+  const browser = { async revoke() {}, async validate() { return { documentGeneration: 1, url: 'https://fixture.test/', consequential: false, requiresApproval: false }; }, async execute() { return { text: 'fresh page evidence' }; } };
   const hermes = {
     async worker(args) {
       args.onSession({ sessionId: 'worker-live', storedSessionId: 'worker-stored' });

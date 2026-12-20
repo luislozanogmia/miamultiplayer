@@ -6,6 +6,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 // Node.js access and no raw IPC object; it can only ask the main process to
 // retry the local connection when the backend was unavailable at startup.
 contextBridge.exposeInMainWorld("miaDesktop", {
+  browserDisplay: process.argv.includes("--mia-browser-display"),
   onOpenSettings: (callback) => {
     const listener = () => callback();
     ipcRenderer.on("miaos-open-settings", listener);

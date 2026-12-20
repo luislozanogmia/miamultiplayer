@@ -4446,19 +4446,15 @@ body:has(.app-prompt-overlay.open, .drawer-overlay.open, .styled-scrim.open) .mi
 .chat-msg-row:hover>.chat-msg-body>.chat-msg-react-add,.chat-msg-row:hover>.chat-msg-body>.chat-msg-text>.chat-msg-react-add,.chat-msg-react-add:focus-visible{opacity:1;}
 .chat-msg-react-add:hover{color:var(--sand-text-primary);}
 @media (hover:none){.chat-msg-react-add{opacity:1;}}
-/* Mia in a web page: the desktop browser's tab in front, streamed (web-browser-view.js). */
-.web-browser-view{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:var(--sand-bg-elevated,#fff);outline:none;cursor:default;}
-.web-browser-view img{width:100%;height:100%;object-fit:contain;user-select:none;-webkit-user-drag:none;}
-.web-browser-view-note{position:absolute;inset:auto 0 45% 0;text-align:center;font:13px/18px var(--styled-sans,system-ui);color:var(--sand-text-secondary,#6b6b6b);}
-.web-browser-view-tabs{display:flex;align-items:center;gap:4px;flex:1 1 auto;min-width:0;overflow-x:auto;padding:0 6px;}
-.web-browser-view-tab{display:flex;align-items:center;max-width:220px;min-width:0;border-radius:8px 8px 0 0;padding:2px 4px 2px 10px;font:12px/18px var(--styled-sans,system-ui);}
-.web-browser-view-tab.active{background:var(--sand-bg-elevated,#fff);box-shadow:0 0 0 1px var(--sand-border-subtle,#e5e1da);}
-.web-browser-view-tab button{appearance:none;border:0;background:none;font:inherit;color:inherit;cursor:pointer;}
-.web-browser-view-tab button:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;text-align:left;}
-.web-browser-view-tab .close{padding:0 6px;opacity:.6;}
-.web-browser-view-add{appearance:none;border:0;background:none;font:16px/20px var(--styled-sans,system-ui);cursor:pointer;padding:0 8px;}
-.web-browser-view-mirror{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff;}
-.web-browser-view-shield{position:absolute;inset:0;}
+/* The VM runs the real desktop browser on its own private display. */
+.browser-display body > :not(#localBrowserOverlay),
+.browser-display #localBrowserPipBtn{display:none!important}
+.browser-display body #localBrowserOverlay.open{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;display:flex!important}
+#localBrowserWindow.remote-display{position:absolute!important;inset:0!important;display:block!important;overflow:hidden;background:#151515}
+#localBrowserWindow.remote-display > :not(.remote-surface):not(#localBrowserCloseBtn):not(#localBrowserSidebarBtn):not(#localBrowserMiaToggle){display:none!important}
+.remote-surface{position:absolute;inset:0;overflow:hidden;color:white}
+.remote-display > #localBrowserCloseBtn{position:absolute;right:0;top:0;z-index:2;background:var(--sand-bg-elevated,#fff)}
+
 /* Copy button: last item in a message's header, pushed to the far end
    (the left end on your own messages, whose header runs right to left). A
    grouped follow-up has no header, so the button floats at the top beside
@@ -4785,15 +4781,15 @@ details.site-notice-group{display:block}
   body.browser-collab-mode .automations-overlay.open{left:0!important;right:0;bottom:auto;height:calc(var(--mia-mobile-viewport-height,100dvh) - var(--mia-phone-chat));border-left:0!important;border-right:0;}
   body.browser-collab-mode .chat-app{inset:calc(var(--mia-mobile-viewport-height,100dvh) - var(--mia-phone-chat)) 0 auto 0;width:auto;height:var(--mia-phone-chat);border-left:0;border-top:1px solid var(--sand-border-default);}
   body.browser-collab-mode .chat-sidebar,
-  body.browser-collab-mode #localBrowserSidebarBtn,
+  :where(html:not(.browser-display)) body.browser-collab-mode #localBrowserSidebarBtn,
   body.browser-collab-mode #automationsSidebarBtn,
   body.browser-collab-mode #chatMobileBack{display:none!important;}
   body.browser-collab-mode .chat-thread-panel:not([hidden]),
   body.browser-collab-mode .chat-info-pane.bot-store-open,
   body.browser-collab-mode .chat-info-pane.agent-edit-open,
   body.browser-collab-mode .chat-info-pane.automation-detail-open{inset:0!important;width:100%!important;max-width:100%;border-left:0;}
-  body.browser-collab-mode .automations-bar,body.browser-collab-mode .local-browser-toolbar{height:auto;min-height:52px;}
-  .automations-bar .local-browser-btn,.automations-tabs-row #automationsCloseBtn,.artifacts-overlay #artifactsCloseBtn,.apps-overlay #appsCloseBtn,.automations-group-toggle button,.local-browser-toolbar .local-browser-btn,.native-browser-tabs-row .local-browser-close-btn{width:44px;height:44px;}
+  body.browser-collab-mode .automations-bar,:where(html:not(.browser-display)) body.browser-collab-mode .local-browser-toolbar{height:auto;min-height:52px;}
+  .automations-bar .local-browser-btn,.automations-tabs-row #automationsCloseBtn,.artifacts-overlay #artifactsCloseBtn,.apps-overlay #appsCloseBtn,.automations-group-toggle button,:where(html:not(.browser-display)) .local-browser-toolbar .local-browser-btn,:where(html:not(.browser-display)) .native-browser-tabs-row .local-browser-close-btn{width:44px;height:44px;}
   .artifacts-filter-row{flex-wrap:wrap;gap:8px;padding:10px 12px 0;}
   .artifacts-add-form{padding:10px 12px;}
   .artifacts-add-form input,.artifacts-add-form #artifactsAddUrl{flex:1 1 100%;width:auto;height:44px;}
@@ -4827,3 +4823,14 @@ details.site-notice-group{display:block}
   body.styled-skin .chat-new-btn-wrap .sidebar-view-btn{width:44px;height:44px;}
   body.styled-skin .chat-new-btn-wrap .sidebar-view-btn svg{width:20px;height:20px;}
 }
+.remote-surface{contain:strict;isolation:isolate}
+
+/* Leave the original slots in Electron. The corresponding Mia controls act on the viewer's panes. */
+.browser-display :is(#localBrowserMiaToggle,#localBrowserSidebarBtn,#localBrowserCloseBtn){display:inline-flex!important;visibility:hidden!important;}
+body.browser-collab-mode.browser-mia-collapsed #localBrowserOverlay.open:has(.remote-display){border-right:0;}
+#localBrowserWindow.remote-display > .local-browser-btn{position:absolute;z-index:2;top:42px;margin:0;width:32px;height:32px;border-radius:50%;background:transparent;color:#474747;}
+#localBrowserWindow.remote-display > .local-browser-btn svg{width:18px;height:18px;stroke-width:2;}
+#localBrowserWindow.remote-display > .local-browser-btn:hover{background:#0000000f;}
+.remote-display > #localBrowserSidebarBtn{left:8px;}
+.remote-display > #localBrowserMiaToggle{right:50px;}
+#localBrowserWindow.remote-display > #localBrowserCloseBtn{right:8px;top:4px;}

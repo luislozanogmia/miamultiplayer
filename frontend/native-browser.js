@@ -6,6 +6,78 @@
   if (window.miaDesktop && /Mac/i.test(navigator.platform || '')) document.documentElement.classList.add('mac-inset-titlebar');
   var bridge = window.miaDesktop && window.miaDesktop.browser;
   var botNamesSeen = {};
+  // Mia's side pane: hide it for a full-width browser, or drag its left edge
+  // to resize it. Both choices are remembered on this device.
+  var MIA_PANE_KEY = 'mia.browser.miaPane';
+  var MIA_PANE_MIN = 320;
+  var miaToggle = document.getElementById('localBrowserMiaToggle');
+  var miaPane = { width: null, collapsed: false };
+  try { Object.assign(miaPane, JSON.parse(localStorage.getItem(MIA_PANE_KEY) || '{}')); } catch (_paneReadError) {}
+  function miaPaneMax() { return Math.max(MIA_PANE_MIN, Math.min(720, Math.round(window.innerWidth * 0.6))); }
+  function saveMiaPane() { try { localStorage.setItem(MIA_PANE_KEY, JSON.stringify(miaPane)); } catch (_paneWriteError) {} }
+  function applyMiaPane() {
+    if (miaPane.width) {
+      miaPane.width = Math.min(miaPaneMax(), Math.max(MIA_PANE_MIN, miaPane.width));
+      document.body.style.setProperty('--browser-mia-pane-width', miaPane.width + 'px');
+    } else {
+      document.body.style.removeProperty('--browser-mia-pane-width');
+    }
+    document.body.classList.toggle('browser-mia-collapsed', !!miaPane.collapsed);
+    if (miaToggle && !chatRightPane()) {
+      var label = miaPane.collapsed ? 'Show Mia' : 'Hide Mia';
+      miaToggle.title = label; miaToggle.setAttribute('aria-label', label);
+      miaToggle.setAttribute('aria-pressed', String(!miaPane.collapsed));
+    }
+  }
+  // In the chat, the right pane is the conversation's details.
+  function chatRightPane() { return docked === 'chat' && window.miaChatRightPane; }
+  function syncRightToggle() {
+    var chat = chatRightPane();
+    if (!chat || !miaToggle) return applyMiaPane();
+    var open = chat.open();
+    miaToggle.title = open ? 'Hide details' : 'Show details';
+    miaToggle.setAttribute('aria-label', miaToggle.title);
+    miaToggle.setAttribute('aria-pressed', String(open));
+  }
+  // The pane also opens and closes from inside the app (its own button, the
+  // bot editor), and the app loads after this file: both must reach the toggle.
+  window.miaSyncRightToggle = syncRightToggle;
+  var detailsPane = document.getElementById('chatInfoPane');
+  if (detailsPane) new MutationObserver(syncRightToggle).observe(detailsPane, { attributes: true, attributeFilter: ['class'] });
+  if (miaToggle) miaToggle.onclick = function () {
+    if (chatRightPane()) { chatRightPane().toggle(); syncRightToggle(); return; }
+    miaPane.collapsed = !miaPane.collapsed; applyMiaPane(); saveMiaPane();
+  };
+  var miaResize = document.createElement('div');
+  miaResize.className = 'local-browser-mia-resize';
+  miaResize.setAttribute('role', 'separator');
+  miaResize.setAttribute('aria-orientation', 'vertical');
+  miaResize.setAttribute('aria-label', 'Resize Mia panel');
+  miaResize.title = 'Drag to resize. Double-click to reset.';
+  document.body.append(miaResize);
+  miaResize.addEventListener('pointerdown', function (event) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    miaResize.setPointerCapture(event.pointerId);
+    document.body.classList.add('browser-mia-resizing');
+    function move(e) {
+      miaPane.width = window.innerWidth - e.clientX;
+      applyMiaPane();
+    }
+    function end() {
+      miaResize.removeEventListener('pointermove', move);
+      miaResize.removeEventListener('pointerup', end);
+      miaResize.removeEventListener('pointercancel', end);
+      document.body.classList.remove('browser-mia-resizing');
+      saveMiaPane();
+    }
+    miaResize.addEventListener('pointermove', move);
+    miaResize.addEventListener('pointerup', end);
+    miaResize.addEventListener('pointercancel', end);
+  });
+  miaResize.addEventListener('dblclick', function () { miaPane.width = null; applyMiaPane(); saveMiaPane(); });
+  window.addEventListener('resize', function () { if (miaPane.width) applyMiaPane(); });
+  applyMiaPane();
   if (!bridge) return;
   var screen = document.getElementById('localBrowserScreen');
   var overlay = document.getElementById('localBrowserOverlay');
@@ -82,48 +154,6 @@
     findBar.append(button);
   });
   screen.before(findBar);
-  // Mia's side pane: hide it for a full-width browser, or drag its left edge
-  // to resize it. Both choices are remembered on this device.
-  var MIA_PANE_KEY = 'mia.browser.miaPane';
-  var MIA_PANE_MIN = 320;
-  var miaToggle = document.getElementById('localBrowserMiaToggle');
-  var miaPane = { width: null, collapsed: false };
-  try { Object.assign(miaPane, JSON.parse(localStorage.getItem(MIA_PANE_KEY) || '{}')); } catch (_paneReadError) {}
-  function miaPaneMax() { return Math.max(MIA_PANE_MIN, Math.min(720, Math.round(window.innerWidth * 0.6))); }
-  function saveMiaPane() { try { localStorage.setItem(MIA_PANE_KEY, JSON.stringify(miaPane)); } catch (_paneWriteError) {} }
-  function applyMiaPane() {
-    if (miaPane.width) {
-      miaPane.width = Math.min(miaPaneMax(), Math.max(MIA_PANE_MIN, miaPane.width));
-      document.body.style.setProperty('--browser-mia-pane-width', miaPane.width + 'px');
-    } else {
-      document.body.style.removeProperty('--browser-mia-pane-width');
-    }
-    document.body.classList.toggle('browser-mia-collapsed', !!miaPane.collapsed);
-    if (miaToggle && !chatRightPane()) {
-      var label = miaPane.collapsed ? 'Show Mia' : 'Hide Mia';
-      miaToggle.title = label; miaToggle.setAttribute('aria-label', label);
-      miaToggle.setAttribute('aria-pressed', String(!miaPane.collapsed));
-    }
-  }
-  // In the chat, the right pane is the conversation's details.
-  function chatRightPane() { return docked === 'chat' && window.miaChatRightPane; }
-  function syncRightToggle() {
-    var chat = chatRightPane();
-    if (!chat || !miaToggle) return applyMiaPane();
-    var open = chat.open();
-    miaToggle.title = open ? 'Hide details' : 'Show details';
-    miaToggle.setAttribute('aria-label', miaToggle.title);
-    miaToggle.setAttribute('aria-pressed', String(open));
-  }
-  // The pane also opens and closes from inside the app (its own button, the
-  // bot editor), and the app loads after this file: both must reach the toggle.
-  window.miaSyncRightToggle = syncRightToggle;
-  var detailsPane = document.getElementById('chatInfoPane');
-  if (detailsPane) new MutationObserver(syncRightToggle).observe(detailsPane, { attributes: true, attributeFilter: ['class'] });
-  if (miaToggle) miaToggle.onclick = function () {
-    if (chatRightPane()) { chatRightPane().toggle(); syncRightToggle(); return; }
-    miaPane.collapsed = !miaPane.collapsed; applyMiaPane(); saveMiaPane();
-  };
   // Split view: one page, two side by side or four in a grid. The native
   // side holds which tab is in each pane and sends the panes' rectangles in
   // the tab state; this draws the button's icon, the focused pane's outline
@@ -212,36 +242,6 @@
     }));
     return true;
   }
-  var miaResize = document.createElement('div');
-  miaResize.className = 'local-browser-mia-resize';
-  miaResize.setAttribute('role', 'separator');
-  miaResize.setAttribute('aria-orientation', 'vertical');
-  miaResize.setAttribute('aria-label', 'Resize Mia panel');
-  miaResize.title = 'Drag to resize. Double-click to reset.';
-  document.body.append(miaResize);
-  miaResize.addEventListener('pointerdown', function (event) {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    miaResize.setPointerCapture(event.pointerId);
-    document.body.classList.add('browser-mia-resizing');
-    function move(e) {
-      miaPane.width = window.innerWidth - e.clientX;
-      applyMiaPane();
-    }
-    function end() {
-      miaResize.removeEventListener('pointermove', move);
-      miaResize.removeEventListener('pointerup', end);
-      miaResize.removeEventListener('pointercancel', end);
-      document.body.classList.remove('browser-mia-resizing');
-      saveMiaPane();
-    }
-    miaResize.addEventListener('pointermove', move);
-    miaResize.addEventListener('pointerup', end);
-    miaResize.addEventListener('pointercancel', end);
-  });
-  miaResize.addEventListener('dblclick', function () { miaPane.width = null; applyMiaPane(); saveMiaPane(); });
-  window.addEventListener('resize', function () { if (miaPane.width) applyMiaPane(); });
-  applyMiaPane();
   // Picture in picture: one tab sits in the dock below the chat (a video on
   // its own, or a bot's page shrunk whole) while the person uses the rest.
   // The page itself is a native view; this only reserves its place.
@@ -857,7 +857,7 @@
       // sit in the page too, and so does every drawer or sheet (New channel,
       // Settings, a new message): each one opens with a scrim over the whole
       // window. The docked "Your bots" panel and the details pane have none.
-      var dialogOpen = !!document.querySelector('.app-prompt-overlay.open, .app-confirm-overlay.open, .chat-image-viewer, .drawer-overlay.open, .styled-scrim.open');
+      var dialogOpen = !document.documentElement?.classList?.contains("browser-display") && !!document.querySelector('.app-prompt-overlay.open, .app-confirm-overlay.open, .chat-image-viewer, .drawer-overlay.open, .styled-scrim.open');
       // Native views sit above HTML; hide them while something covers the page.
       // The docked "Your bots" panel doesn't: it narrows the screen instead.
       var visible = open && !overlay.hidden && !downloadsOpen && !suggestCovered && !tabsListOpen && !followMenuOpen && !callMenuCovered && !tipsCovered &&

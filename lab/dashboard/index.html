@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mia Lab</title>
+    <link rel="stylesheet" href="lab.css" />
+    <script defer src="evidence.js"></script>
+    <script defer src="lab.js"></script>
+  </head>
+  <body>
+    <aside>
+      <a class="brand" href="#overview"
+        ><svg viewBox="0 0 32 32" id="mark" aria-hidden="true"></svg>Mia Lab</a
+      >
+      <nav aria-label="Lab sections" id="nav"></nav>
+      <div id="connection" role="status">Connecting…</div>
+    </aside>
+    <div class="workspace">
+      <header>
+        <span id="crumb">Workspace</span>
+        <div class="spacer"></div>
+        <span id="revision"></span
+        ><button type="button" id="refresh" aria-label="Refresh results" title="Refresh results"></button>
+      </header>
+      <main>
+        <div class="heading">
+          <h1 id="heading">Overview</h1>
+          <div class="spacer"></div>
+          <button id="export" disabled>Export</button
+          ><button id="run" class="primary" disabled>Run tests</button>
+        </div>
+        <div id="controls"></div>
+        <div id="content" aria-live="off"><p>Loading the test inventory…</p></div>
+        <iframe hidden id="lanes" title="Four manual testing lanes"></iframe>
+      </main>
+    </div>
+    <dialog id="modal" aria-labelledby="modalTitle">
+      <div class="dialogHead">
+        <h2 id="modalTitle"></h2>
+        <button id="close" aria-label="Close dialog">×</button>
+      </div>
+      <div id="dialogBody"></div>
+    </dialog>
+    <div role="status" id="notice" hidden></div>
+  </body>
+</html>

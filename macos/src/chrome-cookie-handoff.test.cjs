@@ -22,7 +22,7 @@ test("cookie transfer rejects unrelated and partitioned credentials", () => {
   assert.equal(cookieForElectron({ ...valid, path: "//evil" })?.url, "https://chatgpt.com//evil");
 });
 
-test("human handoff opens Chrome without debugging and cleans the temporary profile", async () => {
+test("human handoff opens Chrome without debugging and cleans the temporary profile", { skip: process.platform !== "darwin" }, async () => {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "mia-handoff-test-"));
   const calls = [];
   const child = new EventEmitter();
@@ -82,7 +82,7 @@ test("Chrome's private pipe reads only the selected site's cookies", { skip: !fs
   }
 });
 
-test("cancel during cookie read cannot import a late credential", async () => {
+test("cancel during cookie read cannot import a late credential", { skip: process.platform !== "darwin" }, async () => {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "mia-handoff-cancel-test-"));
   const child = new EventEmitter();
   child.exitCode = null;
@@ -109,7 +109,7 @@ test("cancel during cookie read cannot import a late credential", async () => {
   }
 });
 
-test("cancel during cookie import waits for rollback before clearing browser data", async () => {
+test("cancel during cookie import waits for rollback before clearing browser data", { skip: process.platform !== "darwin" }, async () => {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "mia-handoff-import-cancel-test-"));
   const child = new EventEmitter();
   child.exitCode = null;
@@ -148,7 +148,7 @@ test("cancel during cookie import waits for rollback before clearing browser dat
   }
 });
 
-test("failed import restores the prior Mia cookie", async () => {
+test("failed import restores the prior Mia cookie", { skip: process.platform !== "darwin" }, async () => {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "mia-handoff-rollback-test-"));
   const child = new EventEmitter();
   child.exitCode = null;

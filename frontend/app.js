@@ -9047,6 +9047,7 @@
   }
 
   function closeLocalBrowser(){
+    if(window.miaDesktop && window.miaDesktop.browserDisplay) return;
     if(!localBrowserState.open) return;
     stopLocalBrowserPromptRotation();
     localBrowserState.open = false;
@@ -20357,6 +20358,8 @@
       applyLeftPane(true);
     }
     function enter(event){
+      // Hovering must not resize the live browser or move the button under the pointer.
+      if(localBrowserState.open) return;
       if(event.pointerType && event.pointerType !== 'mouse') return;
       cancel();
       var collab = document.body.classList.contains('browser-collab-mode');
@@ -23776,6 +23779,15 @@
       tourStart();
     }
   };
+
+  // This dedicated display belongs to the remote browser. Keep the desktop
+  // browser open even if the surrounding chat renderer changes routes.
+  if(window.miaDesktop && window.miaDesktop.browserDisplay){
+    document.documentElement.classList.add('browser-display');
+    localBrowserState.open = true;
+    document.body.classList.add('browser-collab-mode');
+    renderLocalBrowser();
+  }
 
   // Dev/test-only hook — never referenced by any real app code path, so it
   // can't drift out of sync with production behavior. Lets a headless

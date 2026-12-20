@@ -80,7 +80,7 @@ artifacts.
 - `modules/` — bundled Mia capabilities
 - `scripts/` — clean-slate, installation, packaging, and verification workflows
 - `ops/` — optional service deployment resources
-- `test-lab/` — isolated interface test harness
+- `lab/` — [test dashboard, suite registry and runner](lab/README.md)
 
 ## Ubuntu build and installation
 To create a fresh local Ubuntu installation from the pinned source revisions:
