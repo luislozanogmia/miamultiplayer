@@ -11194,6 +11194,7 @@ const nativeConversationWebSocket = attachConversationWebSocketServer({
 
 // Browser control requires the interactive session, never a bot bearer key.
 browserViewer.attachSocket(nativeConversationHttpServer, {
+  trustedOrigins: MIAOS_TRUSTED_ORIGINS,
   authenticate(request) {
     if (requestBoundaryError(request, { websocket: true })) return null;
     if (!MIAOS_LOCAL_PROFILE || !process.env.MIA_FULL_BROWSER_DIR) return null;

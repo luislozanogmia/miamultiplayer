@@ -63,8 +63,8 @@ function createBrowserViewer({
     return routes;
   }
 
-  function attachSocket(server, { authenticate }) {
-    return require('./browser-display').attach(server, { authenticate, available });
+  function attachSocket(server, { authenticate, trustedOrigins }) {
+    return require('./browser-display').attach(server, { authenticate, available, trustedOrigins });
   }
   return { available, call, router, attachSocket };
 }
