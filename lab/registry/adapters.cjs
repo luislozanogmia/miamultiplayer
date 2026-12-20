@@ -31,6 +31,19 @@ function register(specs, root, sdkRoot) {
         : {}),
     });
   }
+  const sdk = path.resolve(sdkRoot, 'mia_platform_sdk');
+  const brokerReady = ['broker.mjs', 'http.mjs'].every((name) => {
+    const file = path.join(sdk, 'delegation/runtime', name);
+    return fs.existsSync(file) && fs.realpathSync(file).startsWith(fs.realpathSync(sdk) + path.sep);
+  });
+  add('sdk-delegation-roundtrip', 'Personal Mia delegation round trip', 'sdk',
+    ['lab/suites/platform/delegation.test.cjs'], {
+      prefix: [],
+      args: [sdk, root],
+      blocked: process.platform !== 'linux' || !brokerReady
+        ? 'Requires Linux and the matching Platform SDK delegation broker.'
+        : '',
+    });
   const python = process.env.MIA_LAB_PYTHON || 'python3';
   const hermes = process.env.MIA_TEST_HERMES_SOURCE;
   const pinned = hermes && path.isAbsolute(hermes) && fs.existsSync(path.join(hermes, 'hermes_cli'));

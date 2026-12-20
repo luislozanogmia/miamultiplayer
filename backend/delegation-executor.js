@@ -1,5 +1,6 @@
 "use strict";
 const { createHash, randomBytes } = require("node:crypto");
+const { isDeepStrictEqual } = require("node:util");
 const error = (code) => {
   throw Object.assign(Error(code), { code });
 };
@@ -18,7 +19,38 @@ const scalar = (v) =>
   v.length > 0 &&
   v.length <= 256 &&
   !/[\x00-\x1f]/.test(v);
-function binding(job) {
+// Match the broker's JSON encoding, including lexicographic numeric-looking keys.
+function canonical(value) {
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (!value || typeof value !== "object") return JSON.stringify(value);
+  return (
+    "{" +
+    Object.keys(value)
+      .sort()
+      .map((key) => JSON.stringify(key) + ":" + canonical(value[key]))
+      .join(",") +
+    "}"
+  );
+}
+function digest(value) {
+  return createHash("sha256").update(canonical(value)).digest("hex");
+}
+function uncertain() {
+  return {
+    state: "reconciliation_required",
+    errorCode: "reconciliation_required",
+    receiptRefs: [],
+  };
+}
+function success(result) {
+  return {
+    state: "succeeded",
+    result,
+    receiptRefs: result.draftId ? ["draft:" + result.draftId] : [],
+  };
+}
+// Recognize pre-migration receipts without weakening the new broker digest check.
+function legacyBinding(job) {
   return createHash("sha256")
     .update(
       JSON.stringify({
@@ -33,6 +65,7 @@ function createDelegationExecutor({
   ownerEmail,
   adapter,
   journal,
+  dispatchDelegatedDraft,
   now = () => Date.now(),
   runtimeGeneration = randomBytes(24).toString("hex"),
 }) {
@@ -66,6 +99,7 @@ function createDelegationExecutor({
       error("invalid_request");
     if (
       !c ||
+      r.connectionId !== c.grantId ||
       Object.keys(c).length !== contextKeys.length ||
       contextKeys.some((k) => (k === "version" ? c[k] !== 1 : !scalar(c[k])))
     )
@@ -84,7 +118,8 @@ function createDelegationExecutor({
       !["google.mail.read_thread", "google.mail.create_draft"].includes(
         r.operation,
       ) ||
-      !a.capabilities?.includes(r.operation)
+      !Array.isArray(a.capabilities) ||
+      !a.capabilities.includes(r.operation)
     )
       error("unsupported_capability");
     if (
@@ -110,86 +145,99 @@ function createDelegationExecutor({
   }
   return {
     catalog: async () => ({ ...(await adapter.catalog()), runtimeGeneration }),
-    async execute(job, revalidate) {
+    async execute(claim, revalidate) {
+      let writeIntent = false;
       try {
         const started = now();
+        // Neither a caller nor a check callback can change the approved operation in flight.
+        const job = structuredClone(claim);
         validate(job);
-        const pin = binding(job),
-          old = journal.read(job.id);
-        const checked = await revalidate(job);
-        if (
-          !checked?.allowed ||
-          JSON.stringify(checked.context) !== JSON.stringify(job.context) ||
-          JSON.stringify(checked.authorization) !==
-            JSON.stringify(job.authorization)
-        )
-          error("grant_stale");
-        validate(job);
-        if (old) {
-          if (old.binding !== pin) error("idempotency_conflict");
-          return old.state === "complete"
-            ? old.result
-            : {
-                state: "reconciliation_required",
-                errorCode: "reconciliation_required",
-                receiptRefs: [],
-              };
+        const { request, context, authorization } = job;
+        const pin = digest({ request, context, authorization });
+        const isWrite = request.operation === "google.mail.create_draft";
+        async function check() {
+          const checked = await revalidate(structuredClone(job));
+          if (
+            checked?.allowed !== true ||
+            checked.requestDigest !== digest(request) ||
+            !isDeepStrictEqual(checked.context, context) ||
+            !isDeepStrictEqual(checked.authorization, authorization) ||
+            digest({ request, context, authorization }) !== pin
+          )
+            error("grant_stale");
+          validate(job);
         }
-        // Adapter checks current local account before any provider call. Resource bounds are narrowed to this job.
-        const action = await adapter.prepare(job.request, {
-          ...job.authorization,
-          resourceRefs: job.request.resourceRefs,
+        await check();
+        let old;
+        try {
+          old = journal.read(job.id);
+        } catch (err) {
+          // An unreadable receipt cannot establish that a prior write never ran.
+          if (isWrite) return uncertain();
+          throw err;
+        }
+        if (old) {
+          if (old.binding !== pin && old.binding !== legacyBinding(job))
+            error("idempotency_conflict");
+          // The broker owns the read result. Never retain or re-fetch mail for replay.
+          if (!isWrite) error("idempotency_conflict");
+          if (old.state !== "complete" || !old.result) return uncertain();
+          return success({
+            draftId: old.result.draftId,
+            messageId: old.result.messageId,
+            threadId: request.input.threadId,
+          });
+        }
+        const action = await adapter.prepare(request, {
+          ...authorization,
+          resourceRefs: request.resourceRefs,
         });
-        const current = await revalidate(job);
-        if (
-          !current?.allowed ||
-          JSON.stringify(current.context) !== JSON.stringify(job.context) ||
-          JSON.stringify(current.authorization) !==
-            JSON.stringify(job.authorization)
-        )
-          error("grant_stale");
-        validate(job);
-        journal.intent(job.id, pin);
+        if (action.effect !== (isWrite ? "write" : "read"))
+          error("invalid_request");
+        await check();
+        writeIntent = isWrite;
+        await journal.intent(job.id, pin);
+        const guard = async () => {
+          if (now() - started >= request.budget.maxDurationSeconds * 1000)
+            error("budget_exceeded");
+          await check();
+          const remainingMs =
+            request.budget.maxDurationSeconds * 1000 - (now() - started);
+          if (remainingMs <= 0) error("budget_exceeded");
+          return { timeoutMs: Math.min(30000, remainingMs) };
+        };
+        // This one-shot closure captures the verified job, digest, lease and
+        // connection. The adapter supplies only the generated MIME payload.
+        let available = isWrite;
+        const draft = async (raw) => {
+          if (!available || !dispatchDelegatedDraft) error("forbidden");
+          available = false;
+          const limits = await guard();
+          return dispatchDelegatedDraft(
+            { threadId: request.input.threadId, raw },
+            {
+              ...limits,
+              expectedConnectionRevision: authorization.connectionRevision,
+              expectedMailboxEmail: authorization.mailboxEmail,
+              beforeProvider: guard,
+            },
+          );
+        };
         let result;
         try {
-          result = await action.run(async () => {
-            if (now() - started >= job.request.budget.maxDurationSeconds * 1000)
-              error("budget_exceeded");
-            const fresh = await revalidate(job);
-            if (
-              !fresh?.allowed ||
-              JSON.stringify(fresh.context) !== JSON.stringify(job.context) ||
-              JSON.stringify(fresh.authorization) !==
-                JSON.stringify(job.authorization)
-            )
-              error("grant_stale");
-            validate(job);
-            const remainingMs =
-              job.request.budget.maxDurationSeconds * 1000 - (now() - started);
-            if (remainingMs <= 0) error("budget_exceeded");
-            return { timeoutMs: Math.min(30000, remainingMs) };
-          });
-        } catch {
-          const out = {
-            state:
-              action.effect === "write" ? "reconciliation_required" : "failed",
-            errorCode:
-              action.effect === "write"
-                ? "reconciliation_required"
-                : "provider_error",
-            receiptRefs: [],
-          };
-          if (action.effect === "read") journal.complete(job.id, out);
-          return out;
+          result = await action.run(guard, isWrite ? draft : undefined);
+        } finally {
+          available = false;
         }
-        const out = {
-          state: "succeeded",
-          result,
-          receiptRefs: result.draftId ? ["draft:" + result.draftId] : [],
-        };
-        journal.complete(job.id, out);
-        return out;
+        await check();
+        const receipt = isWrite
+          ? { draftId: result.draftId, messageId: result.messageId }
+          : null;
+        await journal.complete(job.id, receipt);
+        return success(result);
       } catch (e) {
+        // A lost commit acknowledgement is just as ambiguous as a provider timeout.
+        if (writeIntent) return uncertain();
         return {
           state: "failed",
           errorCode: [
@@ -201,7 +249,7 @@ function createDelegationExecutor({
             "budget_exceeded",
             "runtime_offline",
             "idempotency_conflict",
-          ].includes(e.code)
+          ].includes(e?.code)
             ? e.code
             : "provider_error",
           receiptRefs: [],

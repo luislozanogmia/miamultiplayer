@@ -441,7 +441,9 @@ function googleConnectionOwnerIdentity() {
   const identity = linked ? ['clerk', linked.issuer, linked.subject] : ['user', googleAccountOwnerEmail];
   return crypto.createHash('sha256').update(JSON.stringify(identity)).digest('hex');
 }
+let dispatchDelegatedDraft;
 const googleAccountConnector = createGoogleAccountConnector({
+  bindDelegatedDraft: dispatch => { dispatchDelegatedDraft = dispatch; },
   binding: {
     currentOwner: googleConnectionOwnerIdentity,
     read: () => { try { return JSON.parse(db.getMeta(conn, GOOGLE_ACCOUNT_BINDING_META_KEY) || '{}'); } catch (_) { return {}; } },
@@ -11666,7 +11668,7 @@ function initializeDelegationWorker() {
   const { createSocketTransport, createDelegationWorker } = require('./delegation-worker');
   const journal = createDelegationJournal(path.join(path.dirname(path.resolve(DB_PATH)), 'delegation-private', 'journal.sqlite'));
   const adapter = createGoogleDelegationAdapter({ ownerEmail: googleAccountOwnerEmail, connectorFor: owner => googleAccountOwnerBinding.connectorFor(owner) });
-  const executor = createDelegationExecutor({ ownerEmail: googleAccountOwnerEmail, adapter, journal });
+  const executor = createDelegationExecutor({ ownerEmail: googleAccountOwnerEmail, adapter, journal, dispatchDelegatedDraft });
   delegationWorker = createDelegationWorker({ transport: createSocketTransport(delegationConfig), executor });
   nativeConversationHttpServer.once('close', () => { delegationWorker.stop(); journal.close(); });
   delegationWorker.start();

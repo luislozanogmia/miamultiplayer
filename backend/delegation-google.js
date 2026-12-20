@@ -2,8 +2,18 @@
 const error = (code) => {
   throw Object.assign(Error(code), { code });
 };
-const ID = /^[A-Za-z0-9_-]{1,200}$/,
-  EMAIL = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$/;
+const ID = /^[A-Za-z0-9_-]{1,200}$/;
+// Bounded ASCII dot-atom addresses only. Quoted and international forms are outside this pilot.
+function validMailbox(value) {
+  if (typeof value !== "string" || value.length > 254) return false;
+  const parts = value.split("@");
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts;
+  const labels = domain.split(".");
+  return local.length <= 64 && local.split(".").every(atom => /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+$/.test(atom)) &&
+    labels.length > 1 && /^[A-Za-z]{2,63}$/.test(labels.at(-1)) &&
+    labels.every(label => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label));
+}
 function closed(o, keys) {
   if (
     !o ||
@@ -46,7 +56,7 @@ function createGoogleDelegationAdapter({ connectorFor, ownerEmail }) {
     const s = await connector.status();
     return s.connected &&
       typeof s.googleEmail === "string" &&
-      EMAIL.test(s.googleEmail) &&
+      validMailbox(s.googleEmail) &&
       s.connectionRevision
       ? {
           connector,
@@ -112,6 +122,12 @@ function createGoogleDelegationAdapter({ connectorFor, ownerEmail }) {
       );
       if (!ID.test(i.threadId || "") || !refs.has("thread:" + i.threadId))
         error("forbidden");
+      const providerLimits = async (guard) => ({
+        ...(await guard()),
+        expectedConnectionRevision: a.revision,
+        expectedMailboxEmail: a.email,
+        beforeProvider: guard,
+      });
       const get = async (guard) => {
         await guard();
         const current = await account();
@@ -121,13 +137,16 @@ function createGoogleDelegationAdapter({ connectorFor, ownerEmail }) {
           current.email !== a.email
         )
           error("connection_changed");
-        const limits = await guard();
+        const limits = await providerLimits(guard);
+        const params = { userId: "me", id: i.threadId };
+        if (request.operation === "google.mail.create_draft") {
+          params.format = "metadata";
+          params.metadataHeaders = ["Message-ID"];
+          params.fields = "id,messages(payload(headers(name,value)))";
+        } else params.format = "full";
         return a.connector.runOperation(
           "gmail.threads.get",
-          [
-            "--params",
-            JSON.stringify({ userId: "me", id: i.threadId, format: "full" }),
-          ],
+          ["--params", JSON.stringify(params)],
           limits,
         );
       };
@@ -185,25 +204,26 @@ function createGoogleDelegationAdapter({ connectorFor, ownerEmail }) {
         i.to.some(
           (v) =>
             typeof v !== "string" ||
-            !EMAIL.test(v) ||
+            !validMailbox(v) ||
             !refs.has("recipient:" + v.toLowerCase()),
         ) ||
         typeof i.subject !== "string" ||
         !i.subject.trim() ||
         i.subject.length > 300 ||
-        /[\r\n\x00-\x1f]/.test(i.subject) ||
+        /[\x00-\x1f\x7f-\x9f]/.test(i.subject) ||
         typeof i.body !== "string" ||
         !i.body.trim() ||
+        /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(i.body) ||
         Buffer.byteLength(i.body) > 8000 ||
         (i.replyTo !== undefined &&
           (typeof i.replyTo !== "string" ||
-            !EMAIL.test(i.replyTo) ||
+            !validMailbox(i.replyTo) ||
             i.replyTo.toLowerCase() !== a.email))
       )
         error("invalid_request");
       return {
         effect: "write",
-        async run(guard) {
+        async run(guard, draft) {
           const t = await get(guard);
           if (t.id !== i.threadId) error("provider_error");
           const last = t.messages?.at(-1),
@@ -239,17 +259,7 @@ function createGoogleDelegationAdapter({ connectorFor, ownerEmail }) {
             current.email !== a.email
           )
             error("connection_changed");
-          const limits = await guard();
-          const d = await a.connector.runOperation(
-            "gmail.drafts.create",
-            [
-              "--params",
-              JSON.stringify({ userId: "me" }),
-              "--json",
-              JSON.stringify({ message: { threadId: i.threadId, raw } }),
-            ],
-            limits,
-          );
+          const d = await draft(raw);
           if (!ID.test(d.id || "") || !ID.test(d.message?.id || ""))
             error("provider_error");
           return {

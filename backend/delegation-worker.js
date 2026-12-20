@@ -49,27 +49,55 @@ function createSocketTransport({ socketPath, credential }) {
       req.end(data);
     });
 }
-function createDelegationWorker({ transport, executor, intervalMs = 15000 }) {
+function createDelegationWorker({
+  transport,
+  executor,
+  intervalMs = 15000,
+  warn = console.warn,
+  now = Date.now,
+}) {
+  // Fixed operation names only. Never log response text, account identities or credentials.
+  const reported = new Map();
+  function report(stage) {
+    const time = now();
+    if (reported.has(stage) && time - reported.get(stage) < 60000) return;
+    reported.set(stage, time);
+    warn("App delegation unavailable during " + stage + ".");
+  }
   let stopped = false,
     busy = false,
     timer;
   async function tick() {
     if (stopped || busy) return;
     busy = true;
+    let stage = "catalog";
     try {
-      await transport("advertise", await executor.catalog());
+      const catalog = await executor.catalog();
+      stage = "advertise";
+      await transport("advertise", catalog);
+      stage = "claim";
       const { job } = await transport("claim", {});
       if (!job) return;
-      const result = await executor.execute(job, () =>
-        transport("check", { jobId: job.id, leaseToken: job.leaseToken }),
-      );
+      stage = "execute";
+      const result = await executor.execute(job, async () => {
+        try {
+          return await transport("check", {
+            jobId: job.id,
+            leaseToken: job.leaseToken,
+          });
+        } catch (error) {
+          report("check");
+          throw error;
+        }
+      });
+      stage = "complete";
       await transport("complete", {
         jobId: job.id,
         leaseToken: job.leaseToken,
         ...result,
       });
     } catch {
-      /* Retry polling only. The durable executor journal prevents reexecuting uncertain effects. */
+      report(stage);
     } finally {
       busy = false;
     }

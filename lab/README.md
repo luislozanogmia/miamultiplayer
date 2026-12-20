@@ -197,3 +197,13 @@ account data, headers or response bodies. The gate requires all five Hub
 checks, the requested version, continuous HTTP sampling with no gaps over
 three seconds, a healthy final ten seconds, and total time within 180 seconds.
 Build time stays visible separately.
+
+### Personal Mia delegation
+
+Point `MIA_LAB_SDK_ROOT` at the trusted parent of the matching
+`mia_platform_sdk` checkout. On Linux run
+`npm run lab -- run sdk-delegation-contract sdk-delegation-client sdk-delegation-broker checks-delegation-executor sdk-delegation-roundtrip`.
+Each SDK unit suite appears when its test is installed. The round trip
+requires the broker and uses a disposable Unix socket and SQLite journal,
+synthetic identities and simulated Gmail responses. It does not verify a
+deployed machine, provider access or the production socket permissions.
