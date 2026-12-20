@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 'use strict';
 const path = require('node:path');
+const { createHome, verifyHome, verifyServer } = require('./runner/disposable.cjs');
 const { Lab } = require('./runner/runner.cjs');
 const { check } = require('./registry/check.cjs');
 const root = path.resolve(__dirname, '..');
 async function main([action = 'serve', ...args]) {
+  if (action === 'create-home') return console.log(createHome());
   if (action === 'serve') return require('./server/server.cjs').main();
   if (action === 'list') return console.log(JSON.stringify(new Lab({ root }).state(), null, 2));
   const strict = args.includes('--strict');
@@ -29,6 +31,7 @@ async function main([action = 'serve', ...args]) {
       process.env.MIA_LAB_ISOLATED !== '1'
     )
       throw Error('Select a manual suite and set MIA_LAB_ISOLATED=1 and MIA_LAB_INSTALL_HOME.');
+    if (suite.id === 'installed-checks' || suite.id === 'installed-cycle') verifyHome(home);
     const env = { PATH: process.env.PATH, HOME: home };
     if (suite.id === 'personal-install') {
       const image = process.env.MIA_LAB_IMAGE || '';
@@ -50,6 +53,7 @@ async function main([action = 'serve', ...args]) {
         !url.port
       )
         throw Error('Use a disposable loopback instance with an explicit port.');
+      verifyServer(home, url.port, process.env.MIA_LAB_SERVER_PID);
       env.MIAOS_BASE_URL = url.origin;
       env.MIAOS_BOT_BIN = path.join(home, '.local/bin/miaos-bot');
     }

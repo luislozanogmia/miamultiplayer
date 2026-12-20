@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createServer } = require('./server.cjs');
+const { createServer, launchFile } = require('./server.cjs');
 const root = path.resolve(__dirname, '../..');
 
 test(
@@ -16,7 +16,7 @@ test(
     );
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mia-lab-ui-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const { server } = createServer({ root, stateDir: dir });
+    const { server, token } = createServer({ root, stateDir: dir });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     t.after(() => {
       server.closeAllConnections();
@@ -32,7 +32,22 @@ test(
     const errors = [];
     page.on('pageerror', (e) => errors.push(e.message));
     const origin = 'http://127.0.0.1:' + server.address().port;
-    await page.goto(origin);
+    const launch = launchFile(server.address().port, token);
+    t.after(launch.remove);
+    assert.equal(fs.statSync(launch.file).mode & 0o077, 0);
+    assert.equal(fs.statSync(path.dirname(launch.file)).mode & 0o077, 0);
+    const requests = [];
+    page.on('request', request => requests.push(request.url()));
+    const responses = [];
+    page.on('response', response => responses.push([new URL(response.url()).pathname, response.status()]));
+    await page.goto(require('node:url').pathToFileURL(launch.file).href);
+    await page.waitForSelector('.charts', { timeout: 5000 }).catch(() => {
+      throw Error('Launch failed: ' + JSON.stringify({ responses, errors }));
+    });
+    assert.ok(page.url() === origin + '/');
+    assert.ok(requests.every(url => !url.includes(token)));
+    await page.reload();
+    await page.waitForSelector('.charts');
     await page.click('nav a[href="#all"]');
     await page.fill('#find', 'wheel.test.cjs');
     await page.click('#suiteTable [data-suite="browser-contracts"]');
@@ -44,7 +59,7 @@ test(
     assert.match(await page.innerText('#output'), /# fail 0/);
     await page.click('#close');
     await page.click('nav a[href="#browser"]');
-    if ((await page.request.get(origin + '/api/lab/frames')).ok()) {
+    if ((await page.request.get(origin + '/api/lab/frames', { headers: { Authorization: 'Bearer ' + token } })).ok()) {
       await page.click('[data-view=animation]');
       assert.equal(await page.locator('[data-frame]').count(), 180);
       await page.click('[data-frame="9"]');

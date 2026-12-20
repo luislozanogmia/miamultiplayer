@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 'use strict';
 const http = require('node:http');
+const { randomBytes, timingSafeEqual } = require('node:crypto');
+const { pathToFileURL } = require('node:url');
+const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Lab } = require('../runner/runner.cjs');
@@ -36,6 +39,8 @@ function configuredJSON(file) {
 function createServer(options = {}) {
   const root = options.root || ROOT;
   const lab = options.lab || new Lab({ ...options, root });
+  const token = randomBytes(32).toString('hex');
+  const expected = Buffer.from('Bearer ' + token);
   const server = http.createServer(async (req, res) => {
     res.setHeader('Content-Security-Policy', CSP);
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -54,9 +59,15 @@ function createServer(options = {}) {
         return json(res, 403, { error: 'Loopback host required.' });
       if (req.headers.origin && req.headers.origin !== authority.origin)
         return json(res, 403, { error: 'Same-origin requests required.' });
-      if (['cross-site', 'same-site'].includes(req.headers['sec-fetch-site']))
+      const landing = req.method === 'GET' && req.url === '/' && req.headers['sec-fetch-mode'] === 'navigate';
+      if (!landing && ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site']))
         return json(res, 403, { error: 'Same-origin requests required.' });
       const url = new URL(req.url, authority);
+      if (url.pathname.startsWith('/api/')) {
+        const supplied = Buffer.from(req.headers.authorization || '');
+        if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))
+          return json(res, 401, { error: 'Open the private launch link from npm run lab.' });
+      }
       if (req.method === 'GET' && url.pathname === '/api/lab/state') return json(res, 200, lab.state());
       if (req.method === 'GET' && url.pathname === '/api/lab/frames') {
         const trace = configuredJSON(
@@ -120,20 +131,32 @@ function createServer(options = {}) {
   });
   server.requestTimeout = 15000;
   server.headersTimeout = 10000;
-  return { server, lab };
+  return { server, lab, token };
+}
+// The file path is safe to print. The capability never enters argv, stdout or HTTP URLs.
+function launchFile(port, token) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mia-lab-launch-'));
+  const file = path.join(dir, 'open.html');
+  const url = 'http://127.0.0.1:' + port + '/#access=' + token;
+  fs.writeFileSync(file, '<meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url=' +
+    url + '"><a href="' + url + '">Open Mia Lab</a>', { flag: 'wx', mode: 0o600 });
+  return { file, remove: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
 async function main() {
   const port = Number(process.env.MIA_LAB_PORT || 4317);
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     throw new Error('MIA_LAB_PORT must be a valid TCP port.');
-  const { server } = createServer();
+  const { server, token } = createServer();
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
   });
-  console.log('Mia Lab: http://127.0.0.1:' + port);
+  const launch = launchFile(port, token);
+  process.once('exit', launch.remove);
+  for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => process.exit(0));
+  console.log('Open Mia Lab with ' + pathToFileURL(launch.file).href);
 }
-module.exports = { createServer, main, CSP };
+module.exports = { createServer, launchFile, main, CSP };
 if (require.main === module)
   main().catch((error) => {
     console.error(error.message);

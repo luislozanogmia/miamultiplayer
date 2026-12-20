@@ -1,5 +1,11 @@
 'use strict';
 (() => {
+  const access = /^#access=([a-f0-9]{64})$/.exec(location.hash);
+  if (access) {
+    window.history.replaceState(null, '', location.pathname);
+    sessionStorage.setItem('labAccess', access[1]);
+  }
+  const token = sessionStorage.getItem('labAccess');
   const $ = (id) => document.getElementById(id);
   const esc = (v) =>
     String(v ?? '').replace(
@@ -346,7 +352,10 @@
     $('startSelected').disabled = !n;
   }
   async function json(path, init) {
-    const res = await fetch(path, { cache: 'no-store', ...init });
+    const res = await fetch(path, {
+      cache: 'no-store', redirect: 'error', ...init,
+      headers: { ...init?.headers, Authorization: 'Bearer ' + token },
+    });
     const data = await res.json();
     if (!res.ok) throw Error(data.error || data.message || 'Request failed');
     return data;

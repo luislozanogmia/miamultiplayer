@@ -86,17 +86,49 @@ app.whenReady().then(async () => {
   await deny(() => dispatch(b, stale), ["STALE_SNAPSHOT"]);
   const fresh = await browser.execute(a, operation("vacuum"));
   await protocol("eval", { tab_id: a.tabId, script: "() => {let e=document.querySelector('#draft');e.replaceWith(e.cloneNode());return true;}" });
-  // A required grant now rejects a disconnected target before dispatch.
+  // Target verification rejects a disconnected target before dispatch.
   await deny(() => dispatch(a, operation("fill", { choice, snapshot_id: fresh.snapshot_id, value: "should not fill" })), ["STALE_SNAPSHOT", "ELEMENT_NOT_FOUND"]);
   outcomes.push("snapshot reread, cross actor/tab, replaced DOM node fail closed");
-  const click = operation("click", { selector: "#write" });
+  const click = operation("click", { selector: "#write", consequential: true });
   await deny(() => browser.execute(a, click), ["STALE_TARGET"]);
   const altered = await checked(a, click);
   altered.params.selector = "#local";
   await deny(() => browser.execute(a, altered), ["STALE_TARGET"]);
   let counter = await fetch(`${origin}/evidence`).then(r => r.json()); assert.equal(counter.writes.length, 0);
-  const accepted = await checked(a, click);
-  await browser.execute(a, accepted);
+  // Exercise the real coordinator and Ask before do, with a simulated card response.
+  // Native proofs bind targets; they do not record a person's consent.
+  const { createGateState } = require(path.join(sourceRoot, "backend/ask-before-do"));
+  const { createBrowserWorkCoordinator } = require(path.join(sourceRoot, "backend/browser-work-coordinator"));
+  const gate = createGateState(), decisions = [], dispatched = [];
+  let work = { id: "fixture-work", ownerId: a.ownerId, groupId, status: "working", epoch: 0,
+    workers: [{ ...a, id: a.taskId, status: "working", epoch: 0 }], operations: [] };
+  const coordinator = createBrowserWorkCoordinator({
+    store: { get: () => structuredClone(work), put: next => { work = structuredClone(next); } },
+    hermes: {}, authorizeGroup: async (owner, group) => owner === a.ownerId && group === groupId,
+    resolveBot: async () => ({ ownerId: a.ownerId }), authorizeBrowser: gate.authorizeBrowser,
+    browser: { validate: browser.validate, execute: (binding, op, context) => {
+      dispatched.push(op); return browser.execute(binding, op, context);
+    } },
+  });
+  const session = { sessionId: "fixture-session" };
+  async function requestWrite(approved) {
+    gate.bindTurn(session, { scope: "worker", conversationId: "chat", enabled: true, requester: a.ownerId,
+      present: async card => {
+        assert.match(card.summary, /^Click /);
+        assert.equal(dispatched.length, 0);
+        setImmediate(() => gate.answer({ id: card.id, requester: a.ownerId, approved }));
+        return async status => decisions.push(status);
+      } });
+    return coordinator.executeOperation(a.ownerId, work.id, a.taskId, click, undefined, session);
+  }
+  await assert.rejects(requestWrite(false), /not approved/);
+  assert.deepEqual(decisions, ["declined"]);
+  assert.equal(dispatched.length, 0);
+  assert.deepEqual((await fetch(`${origin}/evidence`).then(r => r.json())).writes, []);
+  await requestWrite(true);
+  assert.deepEqual(decisions, ["declined", "approved"]);
+  assert.equal(dispatched.length, 1);
+  const [accepted] = dispatched;
   await deny(() => browser.execute(a, accepted), ["STALE_TARGET"]);
   // DOM dispatch acknowledgement does not prove the asynchronous fetch arrived.
   const writeDeadline = Date.now() + 2000;
@@ -106,9 +138,9 @@ app.whenReady().then(async () => {
     await new Promise(resolve => setTimeout(resolve, 25));
   } while (Date.now() < writeDeadline);
   assert.equal(counter.writes.length, 1);
-  const replacedApproval = await checked(a, click);
+  const replacedProof = await checked(a, click);
   await protocol("eval", { tab_id: a.tabId, script: "() => {let e=document.querySelector('#write');e.replaceWith(e.cloneNode(true));return true;}" });
-  await deny(() => browser.execute(a, replacedApproval), ["STALE_TARGET"]);
+  await deny(() => browser.execute(a, replacedProof), ["STALE_TARGET"]);
   counter = await fetch(`${origin}/evidence`).then(r => r.json()); assert.equal(counter.writes.length, 1);
   const isolatedSnap = await browser.execute(a, operation("vacuum"));
   await protocol("eval", { tab_id: a.tabId, script: "() => {globalThis.__miaBrowserSnapshots=new Map();return true;}" });
@@ -116,11 +148,11 @@ app.whenReady().then(async () => {
   await dispatch(a, operation("fill", { choice: isolatedChoice, snapshot_id: isolatedSnap.snapshot_id, value: "isolated map preserved" }));
   const isolatedValue = await protocol("eval", { tab_id: a.tabId, script: "() => document.querySelector('#draft').value" });
   assert.equal(isolatedValue.result, "isolated map preserved");
-  outcomes.push("grant target replacement denied; page cannot replace isolated snapshot map");
+  outcomes.push("proof for replaced target denied; page cannot replace isolated snapshot map");
   const beforeNavigation = await checked(a, click);
   await dispatch(a, operation("navigate", { url: `${origin}/replacement`, wait: "load" }));
   await deny(() => browser.execute(a, beforeNavigation), ["TAB_NAVIGATED"]);
-  outcomes.push("click proof required, change/reuse/navigation denied; one approved fixture write");
+  outcomes.push("click proof required, change/reuse/navigation denied", "simulated Ask before do decline blocked dispatch, approval allowed one fixture write");
   // A real asynchronous page mutation holds Alpha's queue while Beta progresses.
   const delayed = operation("eval", { script: "async () => { await new Promise(r=>setTimeout(r,250));return 'settled'; }" });
   const first = dispatch(a, delayed);

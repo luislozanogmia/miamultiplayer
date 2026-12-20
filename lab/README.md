@@ -6,7 +6,7 @@ From the Multiplayer checkout:
 
 ```sh
 npm run lab
-# Open http://127.0.0.1:4317
+# Open the private file link printed in the terminal.
 npm run lab:list
 npm run lab -- run browser-contracts browser-use sdk-cli
 npm run lab:check
@@ -24,7 +24,13 @@ For Python integrations set `MIA_LAB_PYTHON` to the absolute virtual environment
 interpreter with Playwright and the browser-use test dependencies including pytest.
 Use `MIA_TEST_HERMES_SOURCE` only for a disposable pinned Hermes checkout.
 
-The server binds only `127.0.0.1`. `MIA_LAB_PORT` changes the default port
+The server binds only `127.0.0.1`. Each launch creates an owner-only temporary
+HTML file. Open that file on the same machine to load the dashboard. Its URL
+fragment is removed immediately and the access token stays in the browser
+tab's session storage. Reopen the new link after a restart. Keep the file
+private. API clients must send `Authorization: Bearer <token>` with the current
+file's fragment value. Never put it in the query string.
+ `MIA_LAB_PORT` changes the default port
 4317. `MIA_LAB_SDK_ROOT` selects the local SDK checkout (default
 `~/Documents/mia-sdk`). Its `mia_platform_sdk` and `mia-browser-use` folders
 are discovered separately. Missing source or required packaging dependencies
@@ -51,12 +57,34 @@ binary to run the four desktop smoke checks. Each gets a private display.
 For browser-use, install Chromium with the selected interpreter's Playwright.
 The lab can reuse a browser cache specified by `PLAYWRIGHT_BROWSERS_PATH`.
 
-Only the foreground CLI can verify a disposable installed profile. Set
-`MIA_LAB_ISOLATED=1` and `MIA_LAB_INSTALL_HOME` to its absolute home directory.
-Use `npm run lab -- manual installed-checks` for installation checks.
-The separate `manual installed-cycle` suite changes settings and can incur
-provider charges. It needs `MIAOS_BASE_URL` for an isolated loopback server and
-a provider key over stdin. Manual output stays in the terminal, outside history.
+Only the foreground CLI can verify a disposable local installation. On Linux,
+create a private temporary home and install into that home with a clean environment.
+
+```sh
+export MIA_LAB_ISOLATED=1
+MIA_LAB_INSTALL_HOME="$(npm run --silent lab -- create-home)"
+export MIA_LAB_INSTALL_HOME
+env -i HOME="$MIA_LAB_INSTALL_HOME" PATH="$PATH" bash scripts/install-local.sh
+npm run lab -- manual installed-checks
+```
+
+The CLI checks the owner, permissions, directory identity, installation paths
+and manifest. It rejects a real user home, copied identity markers and linked
+installations. The separate `manual installed-cycle` suite changes settings and
+can incur provider charges. Start the disposable server with an unused port.
+
+```sh
+env -i HOME="$MIA_LAB_INSTALL_HOME" PATH="$PATH" PORT=4884 \
+  "$MIA_LAB_INSTALL_HOME/.local/bin/miaos-local" &
+export MIA_LAB_SERVER_PID=$!
+export MIAOS_BASE_URL=http://127.0.0.1:4884
+```
+
+Once the server is ready, pipe a provider key over stdin to
+`npm run lab -- manual installed-cycle`. The Linux guard checks that this PID
+owns the loopback listener and uses the selected backend and data directories.
+Manual output stays in the terminal, outside history. Stop the disposable server
+and remove the temporary installation when finished.
 
 ## Browser evidence
 

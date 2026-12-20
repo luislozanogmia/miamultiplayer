@@ -15,7 +15,7 @@ function temporary(t) {
 }
 async function fixture(t) {
   const stateDir = temporary(t);
-  const { server, lab } = createServer({ root: ROOT, stateDir });
+  const { server, lab, token } = createServer({ root: ROOT, stateDir });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(
     () =>
@@ -24,7 +24,10 @@ async function fixture(t) {
         server.closeAllConnections();
       }),
   );
-  return { lab, url: 'http://127.0.0.1:' + server.address().port };
+  const authorized = (url, init) => fetch(url, {
+    ...init, headers: { ...init?.headers, Authorization: 'Bearer ' + token },
+  });
+  return { lab, token, fetch: authorized, url: 'http://127.0.0.1:' + server.address().port };
 }
 test('manifest discovers exact existing files and blocks privileged actions', (t) => {
   const suites = discover({ root: ROOT, sdkRoot: temporary(t) });
@@ -41,7 +44,7 @@ test('manifest discovers exact existing files and blocks privileged actions', (t
   assert.throws(() => lab.enqueue([';touch /tmp/never']), /Unknown suite/);
 });
 test('HTTP serves only public assets and rejects cross-origin execution and arbitrary files', async (t) => {
-  const { url } = await fixture(t);
+  const { url, fetch } = await fixture(t);
   const state = await fetch(url + '/api/lab/state');
   assert.equal(state.status, 200);
   const body = await state.json();
@@ -87,7 +90,7 @@ test('HTTP serves only public assets and rejects cross-origin execution and arbi
   assert.match(asset.headers.get('content-security-policy'), /script-src 'self'/);
 });
 test('HTTP run, live state, serialization, output and restart history use the actual test runner', async (t) => {
-  const { lab, url } = await fixture(t);
+  const { lab, url, fetch } = await fixture(t);
   const response = await fetch(url + '/api/lab/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -114,7 +117,7 @@ test('HTTP run, live state, serialization, output and restart history use the ac
   assert.equal(reloaded.state().suites.find((s) => s.id === 'browser-contracts').status, 'passed');
 });
 test('missing evidence is reported as missing instead of a fabricated pass', async (t) => {
-  const { url } = await fixture(t);
+  const { url, fetch } = await fixture(t);
   // Pane data is absent unless the operator explicitly supplies it.
   if (!process.env.MIA_LAB_PANES) assert.equal((await fetch(url + '/api/lab/panes')).status, 404);
   const frames = await fetch(url + '/api/lab/frames');
@@ -214,4 +217,74 @@ test('output is bounded while final counters survive truncation and inherited cu
   assert.equal(run.skipped, 1);
   assert.equal(run.outputTruncated, true);
   assert.ok(Buffer.byteLength(run.output) <= 128 * 1024);
+});
+
+test('all Lab API routes require the current server capability before reading or executing', async (t) => {
+  const { url, token, lab } = await fixture(t);
+  const other = await fixture(t);
+  for (const route of ['state', 'frames', 'panes', 'runs/dead-beef', 'run']) {
+    for (const key of ['', other.token]) {
+      const response = await fetch(url + '/api/lab/' + route, {
+        method: route === 'run' ? 'POST' : 'GET',
+        headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
+        ...(route === 'run' ? { body: JSON.stringify({ suiteIds: ['browser-contracts'] }) } : {}),
+      });
+      assert.equal(response.status, 401);
+    }
+  }
+  assert.equal(lab.runs().length, 0);
+  assert.ok(!(await (await fetch(url + '/')).text()).includes(token));
+});
+
+test('manual checks reject real profiles, copied markers, aliases and linked installations', (t) => {
+  const { createHome, verifyHome } = require('../runner/disposable.cjs');
+  const home = createHome(), copy = createHome();
+  t.after(() => {
+    for (const dir of [home, copy]) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  for (const dir of [os.homedir(), os.userInfo().homedir, path.join(os.homedir(), '.miaos'), temporary(t)]) {
+    assert.throws(() => verifyHome(dir));
+  }
+  const app = path.join(home, '.local/share/miaos/app');
+  for (const dir of ['.miaos/ghost-cli', '.local/share/miaos/app/backend', '.local/share/miaos/hermes',
+    '.local/share/miaos/bin', '.local/bin']) fs.mkdirSync(path.join(home, dir), { recursive: true });
+  for (const file of ['.local/share/miaos/bin/hermes', '.local/bin/miaos-bot', '.local/bin/miaos-desktop',
+    '.local/bin/ghost-cli']) fs.writeFileSync(path.join(home, file), '');
+  const manifest = path.join(home, '.miaos/install-manifest.json');
+  fs.writeFileSync(manifest, JSON.stringify({ miaosInstall: app }));
+  verifyHome(home);
+  fs.chmodSync(home, 0o755);
+  assert.throws(() => verifyHome(home));
+  fs.chmodSync(home, 0o700);
+  fs.writeFileSync(manifest, JSON.stringify({ miaosInstall: os.homedir() }));
+  assert.throws(() => verifyHome(home));
+  fs.writeFileSync(manifest, JSON.stringify({ miaosInstall: app }));
+  const alias = path.join(temporary(t), 'alias');
+  fs.symlinkSync(home, alias);
+  assert.throws(() => verifyHome(alias));
+  fs.renameSync(path.join(home, '.miaos/ghost-cli'), path.join(home, 'old'));
+  fs.symlinkSync(copy, path.join(home, '.miaos/ghost-cli'));
+  assert.throws(() => verifyHome(home));
+  fs.unlinkSync(path.join(home, '.miaos/ghost-cli'));
+  fs.renameSync(path.join(home, 'old'), path.join(home, '.miaos/ghost-cli'));
+  fs.copyFileSync(path.join(copy, '.mia-lab-disposable'), path.join(home, '.mia-lab-disposable'));
+  assert.throws(() => verifyHome(home));
+});
+
+test('manual cycle requires the matching process and disposable loopback listener', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const { verifyServer } = require('../runner/disposable.cjs');
+  const home = temporary(t), cwd = path.join(home, '.local/share/miaos/app/backend');
+  fs.mkdirSync(cwd, { recursive: true });
+  const child = require('node:child_process').spawn(process.execPath, ['-e',
+    "const s = require('node:net').createServer(); s.listen(0, '127.0.0.1', () => console.log(s.address().port));"],
+    { cwd, env: { HOME: home, DB_PATH: home + '/.miaos/mia-os.db', DATA_DIR: home + '/.miaos/data' } });
+  t.after(() => child.kill());
+  const [data] = await require('node:events').once(child.stdout, 'data');
+  const port = Number(data);
+  verifyServer(home, port, child.pid);
+  assert.throws(() => verifyServer(home, port + 1, child.pid));
+  assert.throws(() => verifyServer(home, port, process.pid));
+  assert.throws(() => verifyServer(temporary(t), port, child.pid));
 });
