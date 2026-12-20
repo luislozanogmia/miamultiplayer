@@ -1036,6 +1036,8 @@ function scheduleInference(prompt, priority, options) {
 }
 
 const app = express();
+const { platformAdmission, admissionMiddleware } = require('./platform-admission');
+app.use(admissionMiddleware(platformAdmission));
 // Caddy terminates TLS and proxies to us over plain HTTP on 127.0.0.1, so
 // req.secure needs a trusted hop reading X-Forwarded-Proto for the session
 // cookie to mark itself Secure in prod. 'loopback' trusts only
@@ -3080,9 +3082,10 @@ let platformActivityServer = null;
 if (process.env.MIAOS_PLATFORM_ACTIVITY_SOCKET) {
   require('./platform-activity').startActivityServer({
     socketPath: process.env.MIAOS_PLATFORM_ACTIVITY_SOCKET,
+    admission: platformAdmission,
     snapshot: () => getPlatformWorkloadActivity(() => {
       const queued = conn.prepare("SELECT COUNT(*) AS count FROM conversation_dispatches WHERE status IN ('pending','claimed')").get().count;
-      return runningInferenceCount + inferenceQueueDepth() + nativeDispatchChains.size
+      return platformAdmission.activeRequests() + runningInferenceCount + inferenceQueueDepth() + nativeDispatchChains.size
         + nativeDispatchAbortControllers.size + nativeActiveGatewaySessions.size + nativeTurnStartWaiters.size + queued;
     }),
   }).then(server => {

@@ -1,4 +1,5 @@
 'use strict';
+const { platformAdmission } = require('./platform-admission');
 
 // One owner for runtime transitions. Readers wait until credential maintenance
 // and its restart have finished, so a picker cannot adopt a dying gateway.
@@ -13,6 +14,7 @@ class HermesRuntimeController {
   }
 
   assertOpen() {
+    platformAdmission.assertAdmission();
     if (this.closed) throw new Error('Hermes gateway controller closed');
     if (this.prerequisiteError) throw this.prerequisiteError;
   }
@@ -41,9 +43,13 @@ class HermesRuntimeController {
   }
 
   enqueue(operation) {
+    return this.#enqueueChecked(operation, () => this.assertOpen());
+  }
+
+  #enqueueChecked(operation, check) {
     this.pendingOperations++;
     const result = this.tail.then(() => {
-      this.assertOpen();
+      check();
       return operation();
     }).finally(() => { this.pendingOperations--; });
     this.tail = result.then(() => undefined, () => undefined);
@@ -53,14 +59,16 @@ class HermesRuntimeController {
   // Safety setup runs before any client can start. A failed setup must remain
   // a barrier even though ordinary queue failures are allowed to be retried.
   enqueuePrerequisite(operation, { failureBlocks = true } = {}) {
-    return this.enqueue(async () => {
+    // Trusted safety preparation must also run on a fenced restart. It may
+    // prepare local configuration, but create/get/request stay admission-gated.
+    return this.#enqueueChecked(async () => {
       try { return await operation(); }
       catch (_) {
         const error = new Error('Hermes gateway safety prerequisites failed');
         if (failureBlocks) this.prerequisiteError = error;
         throw error;
       }
-    });
+    }, () => { if (this.closed) throw new Error('Hermes gateway controller closed'); });
   }
 
   async stopCurrent() {
