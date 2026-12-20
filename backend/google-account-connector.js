@@ -42,6 +42,7 @@ const GWS_OAUTH_SCOPES = Object.freeze([...GWS_REQUIRED_SCOPES, DRIVE_READONLY_S
 const ALLOWED_GWS_COMMANDS = Object.freeze({
   'gmail.messages.list': Object.freeze(['gmail', 'users', 'messages', 'list']),
   'gmail.messages.get': Object.freeze(['gmail', 'users', 'messages', 'get']),
+  'gmail.threads.get': Object.freeze(['gmail', 'users', 'threads', 'get']),
   'gmail.messages.send': Object.freeze(['gmail', 'users', 'messages', 'send']),
   'calendar.events.list': Object.freeze(['calendar', 'events', 'list']),
   'calendar.events.get': Object.freeze(['calendar', 'events', 'get']),
@@ -137,12 +138,12 @@ function defaultProcessRunner(file, args, options = {}) {
   });
 }
 
-async function runBroker(env, args, cwd, fetchImpl = fetch) {
+async function runBroker(env, args, cwd, fetchImpl = fetch, timeout = PROCESS_TIMEOUT_MS) {
   const base = String(env.MIA_GOOGLE_BROKER_URL || '').trim();
   const token = String(env.MIA_GOOGLE_BROKER_RUN_TOKEN || '');
   if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(base) || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
   try {
-    const response = await fetchImpl(`${base}/run`, { method: 'POST', redirect: 'error', headers: {
+    const response = await fetchImpl(`${base}/run`, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(Math.ceil(timeout)), headers: {
       Authorization: `Bearer ${token}`, 'Content-Type': 'application/json',
     }, body: JSON.stringify({ args, ...(cwd ? { cwd } : {}) }) });
     if (!response.ok) return { code: 1, stdout: '', stderr: '' };
@@ -349,6 +350,14 @@ function createGoogleAccountConnector(options = {}) {
   const runtime = options.runtime || resolveRuntime(env, fsImpl);
   const runProcess = options.runProcess || defaultProcessRunner;
   const fetchImpl = options.fetchImpl || fetch;
+  // Pin provider selection for the connector lifetime, including profile checks.
+  // Partial or malformed broker configuration must never select local credentials.
+  const brokerRoute = Object.freeze({
+    MIA_GOOGLE_BROKER_URL: env.MIA_GOOGLE_BROKER_URL,
+    MIA_GOOGLE_BROKER_RUN_TOKEN: env.MIA_GOOGLE_BROKER_RUN_TOKEN,
+  });
+  const useBroker = Object.values(brokerRoute).some(value => value !== undefined);
+  const localEnvironment = useBroker ? null : processEnvironment(env);
   const startLogin = options.startLogin || (() => startNativeGoogleLogin({ env, scopes: GWS_OAUTH_SCOPES, fetchImpl }));
   let activeLogin = null;
   let pendingStart = null;
@@ -387,10 +396,12 @@ function createGoogleAccountConnector(options = {}) {
 
   async function runGws(args, timeout = PROCESS_TIMEOUT_MS) {
     if (!runtime.available) return { code: 127, unavailable: true, stdout: '', stderr: '' };
-    const brokered = await runBroker(env, args, undefined, fetchImpl);
-    if (brokered) return brokered;
+    if (useBroker) {
+      const result = await runBroker(brokerRoute, args, undefined, fetchImpl, timeout);
+      return result || { code: 1, stdout: '', stderr: '' };
+    }
     return runProcess(runtime.gwsBin, args, {
-      env: processEnvironment(env),
+      env: { ...localEnvironment },
       timeout,
       maxBuffer: PROCESS_MAX_BUFFER,
     });
@@ -566,18 +577,54 @@ function createGoogleAccountConnector(options = {}) {
     return status();
   }
 
-  async function runOperation(operation, args = []) {
+  async function runOperation(operation, args = [], options = {}) {
+    return perform(assertAllowedGwsOperation(operation, args), options);
+  }
+
+  // Only the server composition root receives this capability. No public
+  // operation, argument or callback can select the draft command.
+  if (options.bindDelegatedDraft && binding) {
+    options.bindDelegatedDraft(async ({ threadId, raw }, limits) => {
+      if (typeof limits?.beforeProvider !== 'function' || !limits.expectedConnectionRevision
+        || !limits.expectedMailboxEmail || typeof threadId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(threadId)
+        || typeof raw !== 'string' || !/^[A-Za-z0-9_-]{1,80000}$/.test(raw)) {
+        throw new Error('google_operation_forbidden');
+      }
+      return perform(['gmail', 'users', 'drafts', 'create', '--params', '{"userId":"me"}',
+        '--json', JSON.stringify({ message: { threadId, raw } })], limits);
+    });
+  }
+
+  async function perform(argv, options) {
+    const started = performance.now();
+    const requestedTimeout = options.timeoutMs;
+    if (requestedTimeout !== undefined && (!Number.isFinite(requestedTimeout) || requestedTimeout < 1 || requestedTimeout > PROCESS_TIMEOUT_MS)) throw new Error('invalid_google_operation_timeout');
     if (!runtime.available) {
       const error = new Error('google_connector_unavailable');
       error.code = 'google_connector_unavailable';
       throw error;
     }
-    const argv = assertAllowedGwsOperation(operation, args);
     const generation = loginGeneration;
     const owner = currentOwner();
     const connection = binding ? await status() : null;
     if (binding && !connection.connected) throw new Error('google_account_not_connected');
-    const result = await runGws(argv);
+    // A delegated account must still match after the connector's own profile
+    // verification and the awaited broker check, immediately before dispatch.
+    if (options.beforeProvider) {
+      if (!binding || connection.connectionRevision !== options.expectedConnectionRevision
+        || connection.googleEmail !== options.expectedMailboxEmail) throw new Error('google_connection_changed');
+      await options.beforeProvider();
+      const current = readBinding();
+      if (generation !== loginGeneration || owner !== currentOwner() || current.owner !== owner
+        || current.revision !== connection.connectionRevision || current.googleEmail !== connection.googleEmail) {
+        throw new Error('google_connection_changed');
+      }
+    }
+    // Authentication/profile verification consumes the same delegated deadline.
+    // Legacy callers retain their original per-provider timeout.
+    const timeout = requestedTimeout === undefined ? PROCESS_TIMEOUT_MS : Math.floor(requestedTimeout - (performance.now() - started));
+    if (timeout <= 0) throw new Error('google_operation_deadline_exceeded');
+    const result = await runGws(argv, timeout);
     if (binding && (generation !== loginGeneration || owner !== currentOwner()
       || readBinding().revision !== connection.connectionRevision)) throw new Error('google_connection_changed');
     if (result.code !== 0) {

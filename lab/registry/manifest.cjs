@@ -161,6 +161,20 @@ function discover({
     ],
     'Automation proposals and review contracts; no live automation is executed.',
   );
+  // The contract, client and broker can land independently in the adjacent SDK.
+  for (const part of ['contract', 'client', 'broker']) {
+    const file = `mia_platform_sdk/delegation/test/${part}.test.mjs`;
+    if (!fs.existsSync(path.join(sdkRoot, file))) continue;
+    unit(
+      `sdk-delegation-${part}`,
+      `Platform SDK · Delegation ${part}`,
+      'sdk',
+      'integration',
+      sdkRoot,
+      [file],
+      'Check the installed SDK delegation component using synthetic accounts.',
+    );
+  }
   unit(
     'sdk-cli',
     'SDK app CLI',

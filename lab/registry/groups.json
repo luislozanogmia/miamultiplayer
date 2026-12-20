@@ -510,5 +510,14 @@
       "mia-browser-use/tests/test_single_user.py",
       "mia-browser-use/tests/test_version.py"
     ]
+  },
+  {
+    "id": "delegation-executor",
+    "name": "Backend · App delegation",
+    "area": "sdk",
+    "owner": "root",
+    "files": [
+      "backend/delegation-executor.test.mjs"
+    ]
   }
 ]
