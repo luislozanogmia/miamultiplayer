@@ -1,7 +1,7 @@
 [
   {
     "id": "machines-lab",
-    "name": "Lab \u00b7 Machines",
+    "name": "Lab · Machines",
     "area": "machines",
     "owner": "root",
     "files": [
@@ -13,7 +13,7 @@
   },
   {
     "id": "multiplayer-backend",
-    "name": "Backend \u00b7 Multiplayer",
+    "name": "Backend · Multiplayer",
     "area": "multiplayer",
     "owner": "root",
     "files": [
@@ -102,7 +102,7 @@
       "backend/provider-wait-status.test.mjs",
       "backend/reasoning-summary.test.mjs",
       "backend/redact-secrets.test.mjs",
-      "backend/remote-link.test.mjs",
+      "backend/retired-phone-state.test.mjs",
       "backend/reply-routing.test.mjs",
       "backend/retired-models.test.mjs",
       "backend/room-membership.test.mjs",
@@ -128,7 +128,7 @@
   },
   {
     "id": "automation-backend",
-    "name": "Backend \u00b7 Automation",
+    "name": "Backend · Automation",
     "area": "automation",
     "owner": "root",
     "files": [
@@ -167,7 +167,7 @@
   },
   {
     "id": "browser-backend",
-    "name": "Backend \u00b7 Browser",
+    "name": "Backend · Browser",
     "area": "browser",
     "owner": "root",
     "files": [
@@ -180,7 +180,7 @@
   },
   {
     "id": "release-backend",
-    "name": "Backend \u00b7 Packaging",
+    "name": "Backend · Packaging",
     "area": "release",
     "owner": "root",
     "files": [
@@ -189,7 +189,7 @@
   },
   {
     "id": "voice-backend",
-    "name": "Backend \u00b7 Voice",
+    "name": "Backend · Voice",
     "area": "voice",
     "owner": "root",
     "files": [
@@ -198,7 +198,7 @@
   },
   {
     "id": "multiplayer-frontend",
-    "name": "Frontend \u00b7 Multiplayer",
+    "name": "Frontend · Multiplayer",
     "area": "multiplayer",
     "owner": "root",
     "files": [
@@ -207,6 +207,7 @@
       "frontend/agent-activity.test.mjs",
       "frontend/ai-mode-intro.test.mjs",
       "frontend/ai-mode-stage.test.mjs",
+      "frontend/phone-link-retired.test.mjs",
       "frontend/app-function-names.test.mjs",
       "frontend/apps-page.test.mjs",
       "frontend/artifact-sharing.test.mjs",
@@ -298,7 +299,7 @@
   },
   {
     "id": "automation-frontend",
-    "name": "Frontend \u00b7 Automation",
+    "name": "Frontend · Automation",
     "area": "automation",
     "owner": "root",
     "files": [
@@ -327,7 +328,7 @@
   },
   {
     "id": "voice-frontend",
-    "name": "Frontend \u00b7 Voice",
+    "name": "Frontend · Voice",
     "area": "voice",
     "owner": "root",
     "files": [
@@ -336,7 +337,7 @@
   },
   {
     "id": "release-frontend",
-    "name": "Frontend \u00b7 Packaging",
+    "name": "Frontend · Packaging",
     "area": "release",
     "owner": "root",
     "files": [
@@ -345,7 +346,7 @@
   },
   {
     "id": "release-macos",
-    "name": "Desktop \u00b7 Packaging",
+    "name": "Desktop · Packaging",
     "area": "release",
     "owner": "root",
     "files": [
@@ -362,7 +363,7 @@
   },
   {
     "id": "multiplayer-macos",
-    "name": "Desktop \u00b7 Multiplayer",
+    "name": "Desktop · Multiplayer",
     "area": "multiplayer",
     "owner": "root",
     "files": [
@@ -395,7 +396,7 @@
   },
   {
     "id": "voice-macos",
-    "name": "Desktop \u00b7 Voice",
+    "name": "Desktop · Voice",
     "area": "voice",
     "owner": "root",
     "files": [
@@ -404,7 +405,7 @@
   },
   {
     "id": "browser-macos",
-    "name": "Desktop \u00b7 Browser",
+    "name": "Desktop · Browser",
     "area": "browser",
     "owner": "root",
     "files": [
@@ -414,7 +415,7 @@
   },
   {
     "id": "automation-modules",
-    "name": "Modules \u00b7 Automation",
+    "name": "Modules · Automation",
     "area": "automation",
     "owner": "root",
     "files": [
@@ -423,7 +424,7 @@
   },
   {
     "id": "voice-modules",
-    "name": "Modules \u00b7 Voice",
+    "name": "Modules · Voice",
     "area": "voice",
     "owner": "root",
     "files": [
@@ -432,7 +433,7 @@
   },
   {
     "id": "browser-operations",
-    "name": "Operations \u00b7 Browser",
+    "name": "Operations · Browser",
     "area": "browser",
     "owner": "root",
     "files": [
@@ -444,7 +445,7 @@
   },
   {
     "id": "multiplayer-scripts",
-    "name": "Scripts \u00b7 Multiplayer",
+    "name": "Scripts · Multiplayer",
     "area": "multiplayer",
     "owner": "root",
     "files": [
@@ -454,7 +455,7 @@
   },
   {
     "id": "machines-scripts",
-    "name": "Scripts \u00b7 Machines",
+    "name": "Scripts · Machines",
     "area": "machines",
     "owner": "root",
     "files": [
@@ -463,7 +464,7 @@
   },
   {
     "id": "sdk-services",
-    "name": "Platform SDK \u00b7 Runtime",
+    "name": "Platform SDK · Runtime",
     "area": "sdk",
     "owner": "sdk",
     "files": [
@@ -482,7 +483,7 @@
   },
   {
     "id": "browser-bridge",
-    "name": "Browser Use \u00b7 Browser",
+    "name": "Browser Use · Browser",
     "area": "browser",
     "owner": "bridge",
     "files": [
@@ -518,6 +519,15 @@
       "backend/hermes-runtime-controller.test.mjs",
       "backend/platform-activity.test.mjs",
       "backend/platform-admission.test.mjs"
+    ]
+  },
+  {
+    "id": "delegation-executor",
+    "name": "Backend · App delegation",
+    "area": "sdk",
+    "owner": "root",
+    "files": [
+      "backend/delegation-executor.test.mjs"
     ]
   }
 ]

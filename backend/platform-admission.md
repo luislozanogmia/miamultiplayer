@@ -1,48 +1,75 @@
-# Optional platform maintenance admission
+# Optional Linux maintenance admission
 
-This is an opt-in runtime foundation, not a machine shutdown or update service.
-Ordinary desktop installations have no enabled maintenance barrier.
+A platform supervisor can stop accepting work before a maintenance operation.
+An ordinary desktop installation without the activity socket keeps its normal
+behavior. Mia never requests a machine stop.
 
-When `MIAOS_PLATFORM_ACTIVITY_SOCKET` and an absolute
-`MIAOS_PLATFORM_MAINTENANCE_FILE` are supplied, the private activity socket also
-accepts `POST /drain` and `POST /release`. Both accept only
-`{"id":"<32 lowercase hexadecimal characters>"}`. Nothing is web-proxied.
-The existing socket ownership and private-directory checks still apply.
+## Supervisor contract
 
-Before drain, the host supervisor must persist a version-1 fence containing the
-same id outside all restarted processes. It must own that directory and provide
-read-only access to the runtime. The runtime never writes or removes the fence.
-Drain arms admission synchronously before a fresh workload observation and only
-succeeds when the observation is idle, all workload counts are zero, and no
-accepted request lease remains. Busy or unknown observations refuse drain.
-A valid fence on process startup keeps admission blocked after restart. Invalid
-or unreadable startup fences also block admission. Release requires the exact
-owner id and prior removal of the host fence; it has no automatic expiry.
+Set `MIAOS_PLATFORM_ACTIVITY_SOCKET` to a private socket in a directory owned
+by the runtime user with mode 0700. Its only endpoint is `GET /activity`.
+Neither that user nor the host can send drain or release commands over HTTP.
 
-Accepted gateway work holds a lease through connection setup and RPC completion.
-Browser mutations hold one through a matching bridge response. HTTP responses
-hold one until `finish`; closing the transport is not confirmed cancellation.
-Issued gateway/browser operations that time out or lose their transport retain
-an activity hold because remote work may still be running. Such holds prevent
-maintenance but do not reject further ordinary work. Trusted startup safety
-preparation still runs while admission is blocked; failure continues to prevent
-gateway creation after release.
+The socket path and permissions only provide local access control. Another
+process with the same UID can replace the pathname. For **every** report the
+host must check the connected socket's Linux `SO_PEERCRED` against the expected
+backend process before reading a response. Match that process to the unique
+backend TCP listener in the expected namespace, trusted executable and
+supervisor launch lineage. Recheck the identity across the observation to
+exclude PID reuse or a restart. The SDK front requires its own equivalent
+identity check. Treat an unsupported check, a mismatch or a transition as
+unknown, keep the VM awake and never proceed based on a pathname alone.
 
-## Required integration before deployment
+Set `MIAOS_PLATFORM_MAINTENANCE_FILE` to
+`/etc/mia-platform/control/maintenance.json`. The supervisor must mount the
+whole control directory read-only into the runtime so atomic file replacements
+stay visible. The directories from root to the mount must belong to root and
+deny group and other writes. The supervisor writes regular root-owned files
+without links, with mode 0644 and at most 4 KiB. The host must keep runtime
+processes unprivileged and unable to remount this directory.
 
-This draft does not implement the root supervisor, durable fence ownership and
-mounts, complete ingress and job admission fencing, or update/stop orchestration.
-It does not cover arbitrary application jobs, desktop input, terminal work or
-all operating-system processes. Existing host guards must remain in force.
+1. Check for a fresh idle report from every expected runtime, a clear host
+   and idle ingress. Admission must report supported, open, certain and a
+   null ID. A missing or untrusted mount gives HTTP 503 and unknown activity.
+2. Persist a version-1 fence with a unique 32-character lowercase hexadecimal
+   `id`. Probe every runtime again. Mia arms the barrier before observing
+   workload in the same event-loop turn. An accepted operation that is still
+   busy prevents drain. The supervisor must see fresh idle reports, zero
+   counters, blocked admission and its own ID everywhere before proceeding.
+   Recheck host, policy, identity and ingress. A missing or ambiguous result
+   cannot authorize maintenance.
+3. For cancellation or verified recovery, remove only the owned fence under
+   the host's transaction lock. Probe again and require confirmed open
+   admission for every runtime. A fence survives runtime restart. A malformed
+   or replaced control file cannot time out into permission to proceed.
 
-A supervisor must cover every runtime, reject unsupported runtimes, preserve
-active work, and provide explicit recovery/reconciliation of abandoned request
-holds before clearing them. Restarting an app solely to erase an unknown hold is
-not reconciliation. Existing runtimes need a coordinated quiescent bootstrap;
-a quiet snapshot alone does not permit an in-place update.
+## Work and recovery
 
-The focused tests exercise real private Unix HTTP, HTTP disconnect behavior,
-actual gateway/controller/browser consumers, fenced startup and RPC timeout
-protection. They are local source evidence, not packaged-app or live VM lifecycle
-acceptance. Keep this change in draft until the complete integration, recovery UI
-and actual sleep/wake acceptance pass.
+Gateway calls, browser mutations, HTTP handlers and delegated jobs acquire
+leases. A lost transport can leave the actual work running. A disconnected
+response or ambiguous RPC timeout therefore keeps the machine awake.
+Ordinary prerequisites require open admission. On fenced startup, only the
+controller's one-shot `prepareScheduledRunsAtStartup()` can bypass this check.
+It accepts no callback or options and calls only `cron-sync.prepareScheduledRuns`
+to install guards and plugins and pause unapproved jobs. It cannot create a
+gateway or dispatch a new turn. The controller counts the operation as pending
+until it settles. If preparation fails with active jobs or an unknown registry,
+the gateway stays blocked.
+
+For an abandoned lease, suspend automatic maintenance on that machine,
+identify the operation using the host journal and runtime records, and
+verify with the owner that no provider action, process, job or connection
+is still executing. If the outcome remains unknown keep the hold. Only
+after confirming quiescence and reconciling side effects may the operator
+perform a controlled runtime restart. Recheck the journal, admission,
+workload and ingress before restarting the full idle interval. Never
+restart to erase an uninvestigated hold.
+
+## Acceptance
+
+The Lab suites `checks-machines-idle` and `sdk-maintenance-roundtrip` cover
+private Unix HTTP, malformed controls, restart, disconnection, delegation,
+and the SDK collector. The mount tests use fixtures. They do not establish
+installed mount integrity or an actual sleep and wake cycle. The host must
+also cover application jobs, OS activity, terminals, dependency consumers
+and all other work outside Mia before enabling automatic sleep.

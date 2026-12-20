@@ -9,13 +9,58 @@ const fs = require('node:fs');
 const path = require('node:path');
 const VALID_ID = /^[a-f0-9]{32}$/;
 
-function createAdmissionBarrier({ fenceFile = '', enabled = false, read = file => JSON.parse(fs.readFileSync(file, 'utf8')) } = {}) {
+// Control is a root-owned directory bind, never a runtime-writable socket.
+// Verify the mount itself, not just a possibly empty fallback directory. A
+// directory bind follows atomic renames, unlike a single-file bind.
+function hostFenceReader(file) {
+  const dir = '/etc/mia-platform/control';
+  if (process.platform !== 'linux' || file !== dir + '/maintenance.json') return null;
+  function verifyDirectory() {
+    for (let p = dir; ; p = path.dirname(p)) {
+      const stat = fs.lstatSync(p);
+      if (!stat.isDirectory() || stat.uid !== 0 || (stat.mode & 0o022)) throw Error('Untrusted supervisor directory');
+      if (p === '/') return;
+    }
+  }
+  let initial;
+  try {
+    verifyDirectory();
+    const mounts = fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n')
+      .map(line => line.split(' ')).filter(fields => fields[4] === dir);
+    if (mounts.length !== 1 || !mounts[0][5].split(',').includes('ro')) return null;
+    initial = fs.lstatSync(dir);
+  } catch { return null; }
+  return () => {
+    const verified = () => {
+      verifyDirectory();
+      const current = fs.lstatSync(dir);
+      if (current.dev !== initial.dev || current.ino !== initial.ino) throw Error('Supervisor directory changed');
+    };
+    // Only ENOENT on the final file is a release, never on a parent.
+    try { verified(); } catch { throw Error('Missing supervisor directory'); }
+    let fd;
+    try {
+      fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.uid !== 0 || st.nlink !== 1 || (st.mode & 0o022) || st.size > 4096)
+        throw Error('Untrusted supervisor state');
+      return JSON.parse(fs.readFileSync(fd, 'utf8'));
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        try { verified(); } catch { throw Error('Missing supervisor directory'); }
+      }
+      throw error;
+    } finally { if (fd !== undefined) fs.closeSync(fd); }
+  };
+}
+
+function createAdmissionBarrier({ fenceFile = '', enabled = false, read = hostFenceReader(fenceFile) } = {}) {
   let held = null, uncertain = false, requests = 0;
-  const supported = enabled && path.isAbsolute(fenceFile);
+  const supported = enabled && path.isAbsolute(fenceFile) && typeof read === 'function';
   if (supported) {
     try {
       const fence = read(fenceFile);
-      if (fence?.version !== 1 || !VALID_ID.test(fence.id)) uncertain = true;
+      if (fence?.version !== 1 || typeof fence.id !== 'string' || !VALID_ID.test(fence.id)) uncertain = true;
       else held = fence.id;
     } catch (error) { if (error.code !== 'ENOENT') uncertain = true; }
   }
@@ -30,7 +75,25 @@ function createAdmissionBarrier({ fenceFile = '', enabled = false, read = file =
       return () => { if (!ended) { ended = true; requests--; } };
     },
     activeRequests: () => requests,
-    status: () => ({ supported, blocked: !!held || uncertain, uncertain }),
+    status: () => ({ supported, blocked: !!held || uncertain, uncertain, id: held }),
+    // Only the current trusted file controls admission. Never accept a
+    // supervisor operation or ID from the activity socket.
+    observe(snapshot) {
+      if (!supported || uncertain) return null;
+      let fence;
+      try { fence = read(fenceFile); }
+      catch (error) {
+        if (error.code !== 'ENOENT') { uncertain = true; return null; }
+        if (held && !this.release(held)) return null;
+        return snapshot();
+      }
+      if (fence?.version !== 1 || typeof fence.id !== 'string' || !VALID_ID.test(fence.id) ||
+          (held && fence.id !== held)) { uncertain = true; return null; }
+      let result;
+      const drained = this.acquire(fence.id, () => (result = snapshot()));
+      if (!drained && result?.state !== 'busy') return null;
+      return result;
+    },
     acquire(id, snapshot) {
       if (!supported || uncertain || !VALID_ID.test(id)) return false;
       if (held && held !== id) return false;

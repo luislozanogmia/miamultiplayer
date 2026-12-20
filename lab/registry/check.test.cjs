@@ -30,3 +30,16 @@ test('discovered tests never grant execution, and registered files are counted o
   assert.equal(files.length, new Set(files).size);
   assert(!files.includes('lab/server/dashboard.test.cjs'));
 });
+
+test('delegation selects only known installed SDK tests and gates the local worker', (t) => {
+  const fs = require('node:fs');
+  const { discover } = require('./manifest.cjs');
+  const sdkRoot = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'lab-registry-'));
+  t.after(() => fs.rmSync(sdkRoot, { recursive: true, force: true }));
+  const dir = path.join(sdkRoot, 'mia_platform_sdk/delegation/test');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const name of ['contract', 'unknown']) fs.writeFileSync(path.join(dir, name + '.test.mjs'), '');
+  const suites = discover({ root, sdkRoot }).filter((s) => s.id.startsWith('sdk-delegation-'));
+  assert.deepEqual(suites.filter((s) => s.runnable).map((s) => s.id), ['sdk-delegation-contract']);
+  assert.equal(suites.find((s) => s.id === 'sdk-delegation-roundtrip').status, 'blocked');
+});

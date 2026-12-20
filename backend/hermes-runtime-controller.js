@@ -59,8 +59,29 @@ class HermesRuntimeController {
   // Safety setup runs before any client can start. A failed setup must remain
   // a barrier even though ordinary queue failures are allowed to be retried.
   enqueuePrerequisite(operation, { failureBlocks = true } = {}) {
-    // Trusted safety preparation must also run on a fenced restart. It may
-    // prepare local configuration, but create/get/request stay admission-gated.
+    return this.#prerequisite(operation, failureBlocks, () => this.assertOpen());
+  }
+
+  #startupQueued = false;
+
+  // Only this fixed, one-shot safety operation may run on a fenced restart.
+  // Never accept a callback or a caller-selected failure policy here.
+  prepareScheduledRunsAtStartup() {
+    if (arguments.length) return Promise.reject(new Error('Scheduled startup takes no arguments'));
+    if (this.#startupQueued || this.current || this.pendingOperations) {
+      return Promise.reject(new Error('Scheduled startup already queued or runtime started'));
+    }
+    this.#startupQueued = true;
+    // Lazy import: cron-sync itself imports inference, which owns this controller.
+    const { hasActiveMiaJobs, prepareScheduledRuns } = require('./cron-sync');
+    let failureBlocks = true;
+    try { failureBlocks = hasActiveMiaJobs() !== false; } catch { /* uncertain registry */ }
+    return this.#prerequisite(prepareScheduledRuns, failureBlocks, () => {
+      if (this.closed) throw new Error('Hermes gateway controller closed');
+    });
+  }
+
+  #prerequisite(operation, failureBlocks, check) {
     return this.#enqueueChecked(async () => {
       try { return await operation(); }
       catch (_) {
@@ -68,7 +89,7 @@ class HermesRuntimeController {
         if (failureBlocks) this.prerequisiteError = error;
         throw error;
       }
-    }, () => { if (this.closed) throw new Error('Hermes gateway controller closed'); });
+    }, check);
   }
 
   async stopCurrent() {

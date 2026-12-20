@@ -1,6 +1,6 @@
 'use strict';
 
-// Workload report and optional private maintenance control for the platform.
+// Read-only workload report for the platform.
 // The workload snapshot itself must never
 // start a gateway, read credentials, or treat a malformed registry as quiet.
 const fs = require('node:fs');
@@ -111,24 +111,16 @@ async function startActivityServer({ socketPath, snapshot, admission = null }) {
   const server = http.createServer((req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'application/json');
-    if (req.method === 'POST' && ['/drain', '/release'].includes(req.url) && admission?.supported) {
-      let text = '', size = 0;
-      req.on('error', () => {});
-      req.on('data', chunk => { size += chunk.length; if (size > 128) req.destroy(); else text += chunk; });
-      req.on('end', () => {
-        let body;
-        try { body = JSON.parse(text); } catch { res.writeHead(400).end('{}'); return; }
-        if (Object.keys(body ?? {}).length !== 1 || typeof body.id !== 'string' || !/^[a-f0-9]{32}$/.test(body.id)) { res.writeHead(400).end('{}'); return; }
-        const ok = req.url === '/drain' ? admission.acquire(body.id, snapshot) : admission.release(body.id);
-        res.writeHead(ok ? 200 : 409).end(JSON.stringify({ ok }));
-      });
-      return;
-    }
     if (req.method !== 'GET' || req.url !== '/activity') { res.writeHead(404); res.end('{}'); return; }
-    let result;
-    try { result = snapshot(); } catch (_) { result = { version: 1, observedAt: Date.now(), state: 'unknown' }; }
+    let result, status;
+    try {
+      result = admission?.observe(snapshot);
+      status = admission?.status();
+    } catch { result = null; }
+    if (!result || status?.supported !== true || status.uncertain !== false)
+      result = { version: 1, observedAt: Date.now(), state: 'unknown' };
     res.writeHead(result.state === 'unknown' ? 503 : 200);
-    res.end(JSON.stringify({ ...result, ...(admission?.supported ? { admission: admission.status() } : {}) }));
+    res.end(JSON.stringify({ ...result, admission: status }));
   });
   server.requestTimeout = 5000;
   server.headersTimeout = 5000;

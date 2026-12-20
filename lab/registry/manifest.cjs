@@ -162,6 +162,35 @@ function discover({
     ],
     'Automation proposals and review contracts; no live automation is executed.',
   );
+  // The contract, client and broker can land independently in the adjacent SDK.
+  for (const part of ['contract', 'client', 'broker']) {
+    const file = `mia_platform_sdk/delegation/test/${part}.test.mjs`;
+    if (!fs.existsSync(path.join(sdkRoot, file))) continue;
+    unit(
+      `sdk-delegation-${part}`,
+      `Platform SDK · Delegation ${part}`,
+      'sdk',
+      'integration',
+      sdkRoot,
+      [file],
+      'Check the installed SDK delegation component using synthetic accounts.',
+    );
+  }
+  // SDK activity and the host helper may land separately. Never execute
+  // arbitrary files just because they appear in a sibling checkout.
+  const maintenance = [
+    'front/test/idle-input.test.mjs',
+    'front/test/maintenance.test.mjs',
+    'machine/test/activity-bootstrap.test.mjs',
+    'machine/test/idle-supervisor.test.mjs',
+    'machine/test/maintenance-control.test.mjs',
+    'machine/test/maintenance-store.test.mjs',
+    'machine/test/maintenance-helper.test.mjs',
+  ].map((name) => 'mia_platform_sdk/' + name).filter((name) => fs.existsSync(path.join(sdkRoot, name)));
+  if (maintenance.length) unit(
+    'sdk-maintenance', 'Platform SDK · Idle and maintenance', 'machines',
+    'integration', sdkRoot, maintenance, 'Private input, workload coverage and host maintenance checks.',
+  );
   unit(
     'sdk-cli',
     'SDK app CLI',

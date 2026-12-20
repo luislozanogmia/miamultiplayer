@@ -10,6 +10,9 @@ import { chmodSync } from 'node:fs';
 const require = createRequire(import.meta.url);
 const { workloadSnapshot, startActivityServer } = require('./platform-activity');
 const { HermesRuntimeController } = require('./hermes-runtime-controller');
+const { createAdmissionBarrier } = require('./platform-admission');
+const openGate = () => createAdmissionBarrier({ enabled: true, fenceFile: '/fixture/control',
+  read() { throw Object.assign(Error('no fence'), { code: 'ENOENT' }); } });
 const sets = ['operations', 'turns', 'pending', 'unsolicitedTurns', 'interruptObservers'];
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'mia-platform-work-'));
@@ -119,19 +122,19 @@ const request = (socketPath, path = '/activity', method = 'GET') => new Promise(
 
 test('actual Unix socket serves only the read-only report, privately and without caching', async t => {
   const f = fixture(), socketPath = join(f.home, 'activity.sock');
-  const server = await startActivityServer({ socketPath, snapshot: f.snapshot });
+  const server = await startActivityServer({ socketPath, admission: openGate(), snapshot: f.snapshot });
   t.after(() => new Promise(resolve => server.close(resolve)));
   assert.equal(statSync(socketPath).mode & 0o777, 0o600);
-  assert.deepEqual(await request(socketPath), { status: 200, cache: 'no-store', body: f.snapshot() });
+  assert.deepEqual(await request(socketPath), { status: 200, cache: 'no-store', body: { ...f.snapshot(), admission: openGate().status() } });
   assert.equal((await request(socketPath, '/activity', 'POST')).status, 404);
   assert.equal((await request(socketPath, '/credentials')).status, 404);
-  await assert.rejects(startActivityServer({ socketPath, snapshot: f.snapshot }));
+  await assert.rejects(startActivityServer({ socketPath, admission: openGate(), snapshot: f.snapshot }));
   assert.equal((await request(socketPath)).status, 200, 'conflicting listener never overwrites the live socket');
 });
 
 test('a reporting failure returns503 rather than a false idle signal', async t => {
   const f = fixture(), socketPath = join(f.home, 'activity.sock');
-  const server = await startActivityServer({ socketPath, snapshot: () => { throw new Error('private'); } });
+  const server = await startActivityServer({ socketPath, admission: openGate(), snapshot: () => { throw new Error('private'); } });
   t.after(() => new Promise(resolve => server.close(resolve)));
   const response = await request(socketPath);
   assert.equal(response.status, 503); assert.equal(response.body.state, 'unknown');
@@ -151,9 +154,9 @@ test('a crashed supervisor socket is recovered, while a normal file is never ove
   await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('error', reject); });
   const exited = new Promise(resolve => child.once('exit', resolve));
   child.kill('SIGKILL'); await exited;
-  const server = await startActivityServer({ socketPath, snapshot: f.snapshot });
+  const server = await startActivityServer({ socketPath, admission: openGate(), snapshot: f.snapshot });
   assert.equal((await request(socketPath)).body.state, 'idle');
   await new Promise(resolve => server.close(resolve));
   writeFileSync(socketPath, 'keep me');
-  await assert.rejects(startActivityServer({ socketPath, snapshot: f.snapshot }), /conflict/);
+  await assert.rejects(startActivityServer({ socketPath, admission: openGate(), snapshot: f.snapshot }), /conflict/);
 });

@@ -162,6 +162,15 @@ The dashboard check starts its own loopback server and temporary result store.
 The Export menu saves a standalone HTML overview or JSON data. Browser JSON
 also includes the loaded frame and sidebar measurements. Both omit raw logs.
 
+### Phone retirement and Hub edge checks
+
+For offline checks, set `MIA_LAB_HUB_ROOT` and `MIA_LAB_SITE_ROOT` to absolute
+paths to trusted Hub and website source checkouts with dependencies installed.
+Run `npm run lab -- run hub-phone-retirement site-phone-retirement hub-edge-health hub-edge-config`.
+Each check requires the corresponding change in its checkout. These suites
+use local fixtures and never run the edge migration or change hosted objects.
+Verify Hub retirement before activating desktop or website changes.
+
 ### Personal image readiness
 
 Run `npm run lab -- manual personal-install` on an isolated Linux Docker
@@ -197,3 +206,22 @@ account data, headers or response bodies. The gate requires all five Hub
 checks, the requested version, continuous HTTP sampling with no gaps over
 three seconds, a healthy final ten seconds, and total time within 180 seconds.
 Build time stays visible separately.
+
+### Personal Mia delegation
+
+Point `MIA_LAB_SDK_ROOT` at the trusted parent of the matching
+`mia_platform_sdk` checkout. On Linux run
+`npm run lab -- run sdk-delegation-contract sdk-delegation-client sdk-delegation-broker checks-delegation-executor sdk-delegation-roundtrip`.
+Each SDK unit suite appears when its test is installed. The round trip
+requires the broker and uses a disposable Unix socket and SQLite journal,
+synthetic identities and simulated Gmail responses. It does not verify a
+deployed machine, provider access or the production socket permissions.
+
+### Idle and maintenance
+
+On Linux, set `MIA_LAB_SDK_ROOT` to the trusted parent of the matching
+`mia_platform_sdk` checkout. Run
+`npm run lab -- run checks-machines-idle sdk-maintenance sdk-maintenance-roundtrip`.
+The SDK suite collects only the named checks present in that checkout.
+The round trip uses an isolated Mia socket and the SDK collector with a
+simulated supervisor directory. No actual machine is stopped or started.

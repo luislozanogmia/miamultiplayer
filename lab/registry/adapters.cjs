@@ -34,6 +34,27 @@ function register(specs, root, sdkRoot) {
   add('browser-display-linux', 'Linux browser display authorization', 'browser', ['backend/browser-display-linux.test.mjs'], {
     blocked: process.platform === 'linux' ? '' : 'Requires Linux private-display ownership and Unix sockets.',
   });
+  const sdk = path.resolve(sdkRoot, 'mia_platform_sdk');
+  const supervisor = path.join(sdk, 'machine/src/idle-supervisor.mjs');
+  const ready = process.platform === 'linux' && fs.existsSync(supervisor)
+    && fs.realpathSync(supervisor).startsWith(fs.realpathSync(sdk) + path.sep);
+  add('sdk-maintenance-roundtrip', 'Mia maintenance socket and SDK probe', 'machines',
+    ['lab/suites/platform/maintenance.test.cjs'], {
+      prefix: [], args: [supervisor],
+      blocked: ready ? '' : 'Requires Linux and the Platform SDK idle supervisor.',
+    });
+  const brokerReady = ['broker.mjs', 'http.mjs'].every((name) => {
+    const file = path.join(sdk, 'delegation/runtime', name);
+    return fs.existsSync(file) && fs.realpathSync(file).startsWith(fs.realpathSync(sdk) + path.sep);
+  });
+  add('sdk-delegation-roundtrip', 'Personal Mia delegation round trip', 'sdk',
+    ['lab/suites/platform/delegation.test.cjs'], {
+      prefix: [],
+      args: [sdk, root],
+      blocked: process.platform !== 'linux' || !brokerReady
+        ? 'Requires Linux and the matching Platform SDK delegation broker.'
+        : '',
+    });
   const python = process.env.MIA_LAB_PYTHON || 'python3';
   const hermes = process.env.MIA_TEST_HERMES_SOURCE;
   const pinned = hermes && path.isAbsolute(hermes) && fs.existsSync(path.join(hermes, 'hermes_cli'));
@@ -78,6 +99,20 @@ function register(specs, root, sdkRoot) {
     prefix: [],
     tier: 'quick',
   });
+  // External source checks are opt-in. Only these fixed files can run.
+  const hub = process.env.MIA_LAB_HUB_ROOT;
+  const site = process.env.MIA_LAB_SITE_ROOT;
+  if (hub && path.isAbsolute(hub)) {
+    add('hub-phone-retirement', 'Hub phone retirement', 'multiplayer',
+      ['test/remote-retired.test.mjs'], { base: hub });
+    add('hub-edge-health', 'Hub application readiness', 'release',
+      ['test/front-health.test.mjs'], { base: hub });
+    add('hub-edge-config', 'Offline edge configuration', 'release',
+      ['infrastructure/test_pq_edge_config.py'], { base: hub, runtime: python, prefix: ['-B'] });
+  }
+  if (site && path.isAbsolute(site))
+    add('site-phone-retirement', 'Phone notice and browser storage cleanup', 'multiplayer',
+      ['tests/phone-retired.test.mjs'], { base: site });
   const electron = path.join(root, 'macos/node_modules/electron/dist/electron');
   const desktopReady =
     process.platform === 'linux' && fs.existsSync(electron) && process.env.MIA_LAB_ELECTRON === '1';

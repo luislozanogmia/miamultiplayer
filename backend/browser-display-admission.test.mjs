@@ -13,7 +13,7 @@ const id='a'.repeat(32);
 
 test('private binary browser display preserves its origin/owner boundary and holds accepted connections against maintenance',()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mia-display-admission-')),fenceFile=path.join(dir,'fence');
-  const gate=createAdmissionBarrier({enabled:true,fenceFile});
+  const gate=createAdmissionBarrier({enabled:true,fenceFile,read:file=>JSON.parse(fs.readFileSync(file,'utf8'))});
   const server=new EventEmitter(),upgrades=[];
   class WSS {
     constructor(){}
