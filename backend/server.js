@@ -23,6 +23,10 @@ require('dotenv').config({
   path: process.env.MIAOS_ENV_FILE || path.join(__dirname, '.env.local'),
 });
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'mia-os.db');
+const phoneCleanupPending = !require('./retired-phone-state').removeRetiredPhoneState(path.dirname(path.resolve(DB_PATH)));
+if (phoneCleanupPending) {
+  console.warn('Retired phone link state could not be removed; Mia will retry on its next start.');
+}
 const RUNTIME_DIR = path.resolve(
   process.env.MIAOS_RUNTIME_DIR || path.dirname(path.resolve(DB_PATH))
 );
@@ -2076,7 +2080,7 @@ function consumeCleanSlateConfirmation(req, owner, token) {
 }
 
 app.get('/api/dev/diagnostics', requireLocalDevelopment, (_req, res) => {
-  res.status(200).json({ diagnostics: getHermesDiagnostics() });
+  res.status(200).json({ diagnostics: getHermesDiagnostics(), phoneCleanupPending });
 });
 
 app.post('/api/dev/diagnostics', requireLocalDevelopment, (req, res) => {
@@ -2164,19 +2168,6 @@ app.post('/api/bot-memory-intro', requireAuth, (req, res) => {
   const accept = req.body && req.body.accept;
   if (typeof accept !== 'boolean') return res.status(400).json({ error: 'invalid_answer' });
   res.json({ state: botMemoryIntro.answer(BOT_MEMORY_INTRO_STATE, accept) });
-});
-// Remote link: the phones paired with this computer (see frontend/remote-link-host.js).
-const remoteLink = require('./remote-link');
-const REMOTE_LINK_STATE = path.join(path.dirname(path.resolve(DB_PATH)), 'remote-link.json');
-// A person's own browser session only: a key used by automation must not read
-// or replace the keys the phones share with this computer.
-app.get('/api/remote-link/state', requireAuth, requireInteractiveAuth, (req, res) => {
-  res.set('Cache-Control', 'no-store').json(remoteLink.readState(REMOTE_LINK_STATE));
-});
-app.put('/api/remote-link/state', requireAuth, requireInteractiveAuth, (req, res) => {
-  const state = remoteLink.writeState(REMOTE_LINK_STATE, req.body);
-  if (!state) return res.status(400).json({ error: 'invalid_remote_link_state' });
-  res.set('Cache-Control', 'no-store').json(state);
 });
 function botFilesTidyReview() {
   const moves = botFilesTidyPlan();

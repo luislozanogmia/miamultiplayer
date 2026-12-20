@@ -162,6 +162,15 @@ The dashboard check starts its own loopback server and temporary result store.
 The Export menu saves a standalone HTML overview or JSON data. Browser JSON
 also includes the loaded frame and sidebar measurements. Both omit raw logs.
 
+### Phone retirement and Hub edge checks
+
+For offline checks, set `MIA_LAB_HUB_ROOT` and `MIA_LAB_SITE_ROOT` to absolute
+paths to trusted Hub and website source checkouts with dependencies installed.
+Run `npm run lab -- run hub-phone-retirement site-phone-retirement hub-edge-health hub-edge-config`.
+Each check requires the corresponding change in its checkout. These suites
+use local fixtures and never run the edge migration or change hosted objects.
+Verify Hub retirement before activating desktop or website changes.
+
 ### Personal image readiness
 
 Run `npm run lab -- manual personal-install` on an isolated Linux Docker

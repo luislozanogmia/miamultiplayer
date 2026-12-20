@@ -19,7 +19,7 @@ function moteArt(name){
   return a?'src="'+esc(a.src)+'" style="filter:'+esc(a.filter)+'"':'src="'+mote(name)+'"';
 }
 var MARKUP=
-  '<link rel="stylesheet" href="ai-mode.css?v=20261116-ai-mode-20">'+
+  '<link rel="stylesheet" href="ai-mode.css?v=20261219-phone-retired">'+
   '<div class="stage" id="stage">'+
     '<canvas id="rain" aria-hidden="true"></canvas>'+
     '<div class="mind" id="mind" aria-hidden="true"></div>'+
@@ -40,7 +40,6 @@ var MARKUP=
       '<select class="btn ghost" id="reports" aria-label="Whose finished work Mia tells you about" title="Whose finished work Mia tells you about"></select>'+
       '<button class="btn ghost" id="mute">Sound on</button>'+
       '<button class="btn ghost" id="full" hidden>Full screen</button>'+
-      '<button class="btn ghost" id="phoneBtn" aria-expanded="false" hidden>Phone</button>'+
       '<button class="btn ghost" id="leave">Leave</button>'+
       '</span>'+
       '<button class="btn ghost more" id="more" aria-expanded="false" aria-label="Show the controls">\u2039</button>'+
@@ -48,14 +47,6 @@ var MARKUP=
     '<label class="blur-bar" id="blurBar" hidden><small>Sharp</small><input id="blur" type="range" min="0" max="200" step="5" value="100" aria-label="How blurry the background is"><small>Soft</small></label>'+
     '<label class="blur-bar" id="modelBar" hidden><small>Model</small><select id="model" aria-label="The model Mia works with in Flow mode"></select></label>'+
     '<div id="hold" hidden></div>'+
-    '<div class="phone-bar" id="phoneBar" hidden>'+
-      '<b>Flow mode on your phone</b>'+
-      '<a href="https://miamultiplayer.com/phone/" target="_blank" rel="noopener noreferrer">Open Mia on your phone</a>'+
-      '<p id="phoneNote"></p>'+
-      '<output class="phone-code" id="phoneCode" hidden></output>'+
-      '<ul id="phoneList"></ul>'+
-      '<button class="btn" id="phonePair">Connect a phone</button>'+
-    '</div>'+
     '<div class="voice-ask" id="voiceAsk" role="group" aria-label="Mia\'s voice" hidden></div>'+
     '<div class="convo pad" id="convo" hidden></div>'+
     '<div class="cv pad" id="cv"></div>'+
@@ -1631,7 +1622,7 @@ function sitePlace(){
 function tools(fold){
   var m=$('more');$('tools').hidden=fold;m.textContent=fold?'\u2039':'\u203a';m.setAttribute('aria-expanded',fold?'false':'true');
   m.setAttribute('aria-label',fold?'Show the controls':'Hide the controls');
-  if(fold){$('blurBar').hidden=true;$('blurBtn').setAttribute('aria-expanded','false');modelShow(false);phoneShow(false);}
+  if(fold){$('blurBar').hidden=true;$('blurBtn').setAttribute('aria-expanded','false');modelShow(false);}
 }
 // The model Mia works with here. Her own pick stays unless the person chooses one of the models
 // they have connected. Flow offers four, in this order, under their short names.
@@ -1652,70 +1643,13 @@ function modelPick(){
 function modelShow(on){
   $('modelBar').hidden=!on;$('modelBtn').setAttribute('aria-expanded',on?'true':'false');
   if(!on)return;
-  $('blurBar').hidden=true;$('blurBtn').setAttribute('aria-expanded','false');phoneShow(false);
+  $('blurBar').hidden=true;$('blurBtn').setAttribute('aria-expanded','false');
   var k=modelKept();
   var list=modelList(),twice=function(e){return list.filter(function(x){return x.name===e.name;}).length>1;};
   $('model').innerHTML='<option value="">Same as in the app</option>'+(list.length?list.map(function(e){
     var v=e.provider+'|'+e.model;
     return '<option value="'+esc(v)+'"'+(v===k?' selected':'')+'>'+esc(e.name+(twice(e)?' \u00b7 '+e.providerLabel:''))+'</option>';
   }).join(''):'<option disabled>Connect Claude or ChatGPT in Mia to choose one</option>');
-}
-// A phone the person paired uses AI mode on this computer through the Hub.
-// The computer shows a code; the person types it on the phone once.
-var phone={code:'',until:0,list:[],note:'',busy:false,tick:null};
-function phoneShow(on){
-  $('phoneBar').hidden=!on;$('phoneBtn').setAttribute('aria-expanded',on?'true':'false');
-  if(on){$('blurBar').hidden=true;$('blurBtn').setAttribute('aria-expanded','false');$('modelBar').hidden=true;$('modelBtn').setAttribute('aria-expanded','false');phoneLoad();}
-  else{phone.code='';clearInterval(phone.tick);phone.tick=null;}
-}
-function phoneWhy(e){
-  var st=e&&e.status,code=e&&e.code;
-  if(st===401)return 'Sign in to Mia on this computer first.';
-  if(code==='remote_not_available')return 'This needs a company in Mia. Join or create one first.';
-  if(code==='remote_device_limit')return 'This computer already has ten phones. Remove one first.';
-  if(st===429)return 'Too many codes are waiting. Try again in a few minutes.';
-  if(st===404)return 'Phones are not ready on Mia\'s side yet.';
-  return 'Could not reach Mia. Check the connection and try again.';
-}
-function phoneDraw(){
-  var left=Math.max(0,Math.ceil((phone.until-Date.now())/1000));
-  if(phone.code&&!left){phone.code='';clearInterval(phone.tick);phone.tick=null;}
-  $('phoneCode').hidden=!phone.code;$('phoneCode').textContent=phone.code;
-  $('phoneNote').textContent=phone.note||(phone.code?'Type this code in Mia on your phone. It works once, for '+(left>60?Math.ceil(left/60)+' more minutes.':left+' more seconds.')
-    :phone.list.length?'These phones can use Flow mode on this computer while Mia is open here.'
-    :'Open Mia on your phone, then get a code here to connect it.');
-  $('phonePair').disabled=phone.busy;$('phonePair').textContent=phone.code?'New code':'Connect a phone';
-  $('phoneList').innerHTML=phone.list.map(function(d){
-    return '<li><span>'+esc(d.name||'Phone')+'</span><small>'+(d.online?'Connected':'Not open')+'</small><button class="btn ghost" data-phone="'+esc(d.id)+'">Remove</button></li>';
-  }).join('');
-}
-function phoneLoad(){
-  var h=window.MiaRemoteHost;if(!h||$('phoneBar').hidden)return;
-  h.phones().then(function(list){
-    // The code has done its job once the phone it was for shows up.
-    if(phone.code&&list.length>phone.list.length)phone.code='';
-    phone.list=list;phone.note='';phoneDraw();
-  },function(e){phone.list=[];phone.note=phoneWhy(e);phoneDraw();});
-}
-function phoneWire(){
-  var h=window.MiaRemoteHost;if(!h)return;
-  $('phoneBtn').hidden=false;
-  $('phoneBtn').onclick=function(){phoneShow($('phoneBar').hidden);};
-  $('phonePair').onclick=function(){
-    if(phone.busy)return;
-    phone.busy=true;phone.note='';phoneDraw();
-    h.pair().then(function(made){
-      phone.code=h.show(made.code);phone.until=made.expiresAt;
-      clearInterval(phone.tick);phone.tick=setInterval(phoneDraw,1000);
-    },function(e){phone.code='';phone.note=phoneWhy(e);}).then(function(){phone.busy=false;phoneDraw();});
-  };
-  $('phoneList').onclick=function(e){
-    var b=e.target&&e.target.closest&&e.target.closest('[data-phone]');
-    if(!b)return;
-    b.disabled=true;
-    h.remove(b.dataset.phone).then(phoneLoad,function(e){phone.note=phoneWhy(e);phoneDraw();});
-  };
-  window.addEventListener('mia-remote-link',phoneLoad);
 }
 function siteState(st){
   var tabs=st&&Array.isArray(st.tabs)?st.tabs:[],tab=tabs.filter(function(t){return t.active;})[0];
@@ -1987,18 +1921,16 @@ function voiceNext(){
 function voiceCheck(){
   return call('/api/ai-mode/voices').then(function(r){
     voices=+r.data.voices||0;voice=voiceKept(voices);askWhy=voices?'':str(r.data.problem,20);
-    $('voice').hidden=voices<2;$('voice').textContent='Voice '+(voice+1);$('voiceSet').hidden=!!voices||!!window.MiaRemotePhone;tandemTell();
+    $('voice').hidden=voices<2;$('voice').textContent='Voice '+(voice+1);$('voiceSet').hidden=!!voices;tandemTell();
     // A saved key that stopped working is said once more even after a skip.
     if(voices){if(ask!=='done')ask='';}
-    else if(!ask&&voiceSkipped()!==(askWhy||'none'))ask=window.MiaRemotePhone?'phone':'offer';
+    else if(!ask&&voiceSkipped()!==(askWhy||'none'))ask='offer';
     voiceAskDraw();
   },function(){});
 }
 function voiceAskDraw(){
   var box=$('voiceAsk'),h='';
-  if(window.MiaRemotePhone && (ask==='offer'||ask==='setup'||ask==='saving'))ask='phone';
-  if(ask==='phone')h='<b>Give Mia a voice</b><p>Connect ElevenLabs in Mia on your computer, then reopen Flow here.</p><div class="va-row"><button class="btn ghost" data-va="skip">Got it</button></div>';
-  else if(ask==='offer')h=askWhy
+  if(ask==='offer')h=askWhy
     ?'<b>Mia\'s voice is not working</b><p>'+(askWhy==='key'?'ElevenLabs did not accept the key that is saved.':'ElevenLabs is not answering with the key that is saved.')+' Until it does, Mia stays silent.</p><div class="va-row"><button class="btn primary" data-va="setup">Fix it</button><button class="btn ghost" data-va="skip">Skip</button></div>'
     :'<b>Give Mia a voice</b><p>For a better experience, connect your ElevenLabs account and Mia will talk to you.</p><div class="va-row"><button class="btn primary" data-va="setup">Set up</button><button class="btn ghost" data-va="skip">Skip</button></div>';
   else if(ask==='setup'||ask==='saving')h='<b>Connect ElevenLabs</b>'+
@@ -2015,9 +1947,6 @@ function voiceAskDraw(){
   if($('voiceKey')&&ask==='setup'){$('voiceKey').value=typed;$('voiceKey').focus();}
 }
 function voiceAskDo(act){
-  if(window.MiaRemotePhone && (act==='setup'||act==='back'||act==='save')){
-    ask='phone';askNote='';voiceAskDraw();return;
-  }
   if(act==='setup'){ask='setup';askNote='';}
   else if(act==='back'){ask='offer';askNote='';}
   else if(act==='skip'){ask='';try{localStorage.setItem('miaAiModeVoiceSkip',askWhy||'none');}catch(e){}}
@@ -2025,7 +1954,6 @@ function voiceAskDo(act){
   voiceAskDraw();
 }
 function voiceSave(){
-  if(window.MiaRemotePhone)return;
   var key=$('voiceKey')?$('voiceKey').value.trim():'';
   if(ask!=='setup')return;
   if(!key){askNote='Paste your key first.';return voiceAskDraw();}
@@ -2303,10 +2231,9 @@ function build(){
   $('blur').oninput=function(){blur(+this.value);try{localStorage.setItem('miaAiModeBlur',this.value);}catch(e){}};
   // The controls stay folded behind one mark until the person asks for them.
   $('more').onclick=function(){tools(!$('tools').hidden);};
-  $('blurBtn').onclick=function(){var bar=$('blurBar');bar.hidden=!bar.hidden;this.setAttribute('aria-expanded',bar.hidden?'false':'true');if(!bar.hidden){phoneShow(false);modelShow(false);}};
+  $('blurBtn').onclick=function(){var bar=$('blurBar');bar.hidden=!bar.hidden;this.setAttribute('aria-expanded',bar.hidden?'false':'true');if(!bar.hidden)modelShow(false);};
   $('modelBtn').onclick=function(){modelShow($('modelBar').hidden);};
   $('model').onchange=function(){try{localStorage.setItem('miaAiModeModel',this.value);}catch(e){}};
-  phoneWire();
   // Full screen: the stage takes the whole screen, and gives it back on leaving.
   var page=document.documentElement;
   $('full').hidden=!page.requestFullscreen;
