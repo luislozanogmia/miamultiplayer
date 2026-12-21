@@ -288,4 +288,12 @@ function createDelegationExecutor({
     },
   };
 }
-module.exports = { createDelegationExecutor };
+// Only a private local profile may use a distinct platform identity. A named
+// account must already match, and the broker still checks the member credential.
+function resolveWorkerOwner(member, profile, localPrincipal) {
+  if (!localPrincipal && member === undefined) return profile;
+  if (!scalar(member) || !/^[^@\s]+@[^@\s]+$/.test(member) ||
+      (profile !== member && profile !== localPrincipal)) error("forbidden");
+  return member;
+}
+module.exports = { createDelegationExecutor, resolveWorkerOwner };

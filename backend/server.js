@@ -1,8 +1,8 @@
 'use strict';
 
 // Capture opt-in private worker transport before any model child can inherit it.
-const delegationConfig = Object.freeze({ socketPath: process.env.MIA_DELEGATION_SOCKET, credential: process.env.MIA_MEMBER_CREDENTIAL });
-for (const name of ['MIA_DELEGATION_SOCKET', 'MIA_MEMBER_CREDENTIAL']) delete process.env[name];
+const delegationConfig = Object.freeze({ socketPath: process.env.MIA_DELEGATION_SOCKET, credential: process.env.MIA_MEMBER_CREDENTIAL, member: process.env.MIA_DELEGATION_OWNER });
+for (const name of ['MIA_DELEGATION_SOCKET', 'MIA_MEMBER_CREDENTIAL', 'MIA_DELEGATION_OWNER']) delete process.env[name];
 
 // Capture private desktop capabilities before any child runtime is configured.
 const browserWorkDesktopConfig = Object.freeze({ url: process.env.MIA_BROWSER_WORK_URL, token: process.env.MIA_BROWSER_WORK_TOKEN, key: process.env.MIA_BROWSER_WORK_KEY });
@@ -5757,11 +5757,33 @@ async function googleAccountStatusHandler(req, res) {
   }
 }
 
+async function startPersonalGoogleLogin(connector) {
+  const cloud = MIAOS_LOCAL_PROFILE && !!(process.env.MIA_CONTAINER_APP || process.env.MIA_FULL_BROWSER_DIR) && process.env.MIA_SHARED_TEAM !== '1';
+  if (cloud && !browserViewer.available()) throw new Error('Personal browser unavailable');
+  const result = await connector.start();
+  if (!cloud || !result.authorizationUrl) return result;
+  // The loopback listener and PKCE verifier belong to this personal instance.
+  const auth = new URL(result.authorizationUrl);
+  const callback = new URL(auth.searchParams.get('redirect_uri'));
+  if (auth.origin !== 'https://accounts.google.com' || auth.pathname !== '/o/oauth2/v2/auth'
+      || auth.username || auth.password || auth.hash || auth.href.length > 4000
+      || auth.searchParams.get('code_challenge_method') !== 'S256'
+      || !auth.searchParams.get('code_challenge') || !auth.searchParams.get('state')
+      || auth.searchParams.getAll('redirect_uri').length !== 1
+      || callback.protocol !== 'http:' || callback.hostname !== '127.0.0.1' || !callback.port
+      || callback.pathname !== '/callback' || callback.username || callback.password || callback.search || callback.hash)
+    throw new Error('Invalid Google sign-in destination');
+  if (!(await browserViewer.call('new')).ok || !(await browserViewer.call('navigate', { value: auth.href })).ok)
+    throw new Error('Personal browser unavailable');
+  const { authorizationUrl, authorizationProof, ...status } = result;
+  return { ...status, openedInMia: true };
+}
+
 async function googleAccountStartHandler(req, res) {
   const connector = googleAccountOwnerBinding.connectorFor(req.userEmail);
   if (!connector) return sendGoogleAccountStatus(res, unownedGoogleAccountStatus(), 403);
   try {
-    const result = await connector.start();
+    const result = await startPersonalGoogleLogin(connector);
     const status = result.state === 'setup_required' ? 409 : result.state === 'unavailable' ? 503 : 200;
     return sendGoogleAccountStatus(res, result, status);
   } catch (_) {
@@ -5773,7 +5795,8 @@ async function googleAccountLegacyStartHandler(req, res) {
   const connector = googleAccountOwnerBinding.connectorFor(req.userEmail);
   if (!connector) return sendGoogleAccountStatus(res, unownedGoogleAccountStatus(), 403);
   try {
-    const result = await connector.start();
+    const result = await startPersonalGoogleLogin(connector);
+    if (result.openedInMia) return sendGoogleAccountStatus(res, result);
     if (result.authorizationUrl) {
       res.set('Cache-Control', 'no-store');
       return res.redirect(302, result.authorizationUrl);
@@ -11671,13 +11694,19 @@ let delegationWorker;
 function initializeDelegationWorker() {
   if (!delegationConfig.socketPath || !delegationConfig.credential || !googleAccountOwnerEmail || process.env.MIA_SHARED_TEAM === '1') return;
   const { createGoogleDelegationAdapter } = require('./delegation-google');
-  const { createDelegationExecutor } = require('./delegation-executor');
+  const { createDelegationExecutor, resolveWorkerOwner } = require('./delegation-executor');
+  const ownerEmail = resolveWorkerOwner(delegationConfig.member, googleAccountOwnerEmail, MIAOS_LOCAL_PROFILE ? LOCAL_PROFILE_PRINCIPAL : null);
   const { createDelegationJournal } = require('./delegation-journal');
   const { createSocketTransport, createDelegationWorker } = require('./delegation-worker');
   const journal = createDelegationJournal(path.join(path.dirname(path.resolve(DB_PATH)), 'delegation-private', 'journal.sqlite'));
-  const adapter = createGoogleDelegationAdapter({ ownerEmail: googleAccountOwnerEmail, connectorFor: owner => googleAccountOwnerBinding.connectorFor(owner) });
+  // The broker authenticates the platform member. Google stays bound to this
+  // private desktop's original principal, including existing OAuth grants.
+  const adapter = createGoogleDelegationAdapter({
+    ownerEmail,
+    connectorFor: owner => owner === ownerEmail ? googleAccountOwnerBinding.connectorFor(googleAccountOwnerEmail) : null,
+  });
   const provider = require('./delegation-research').installedProvider();
-  const executor = createDelegationExecutor({ ownerEmail: googleAccountOwnerEmail, adapter, provider, journal, dispatchDelegatedDraft });
+  const executor = createDelegationExecutor({ ownerEmail, adapter, provider, journal, dispatchDelegatedDraft });
   delegationWorker = createDelegationWorker({ transport: createSocketTransport(delegationConfig), executor, admission: platformAdmission });
   nativeConversationHttpServer.once('close', () => { delegationWorker.stop(); journal.close(); });
   delegationWorker.start();

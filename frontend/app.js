@@ -21348,15 +21348,21 @@
     function startGoogleAccountConnection(){
       var popup = null;
       var desktopAuth = window.miaDesktop && window.miaDesktop.openGoogleWorkspaceAuth;
-      if(!desktopAuth){
+      var cloudAuth = !desktopAuth && window.miaNativeBrowser && document.getElementById('localBrowserWindow')?.classList.contains('remote-display');
+      if(!desktopAuth && !cloudAuth){
         try { popup = window.open('about:blank', '_blank'); } catch(_error) { popup = null; }
       }
       googleAccountPanelOpen = true;
       setGoogleAccountStatus(Object.assign({}, googleAccountStatus, {state:'starting'}), 'Preparing secure Google sign-in…');
       api('/api/connections/google/account/start', {method:'POST'}).then(async function(res){
         var data = res.data || {};
-        if(data.authorizationUrl){
-          if(desktopAuth){
+        if(data.openedInMia || data.authorizationUrl){
+          if(data.openedInMia){
+            if(popup) popup.close();
+            closePluginPane();
+            if(location.hash !== '#/chat') location.hash = '#/chat';
+            openWebBrowserTool();
+          } else if(desktopAuth){
             var opened = await desktopAuth(data.authorizationUrl, data.authorizationProof);
             if(!opened || !opened.ok) throw new Error('Could not open Google sign-in');
           } else if(popup){

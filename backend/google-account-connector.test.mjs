@@ -25,7 +25,7 @@ const require = createRequire(import.meta.url);
 const googleAccount = require('./google-account-connector');
 const dbStore = require('./db.js');
 
-test('Google Account is unavailable when the official gws executable is absent', async () => {
+test('Google Account is unavailable when the configured executable is absent', async () => {
   const runtime = googleAccount.resolveRuntime(
     { PATH: '/missing' },
     { existsSync: () => false }
@@ -437,4 +437,21 @@ test('Google connection asks for five supported scopes plus whole-Drive reading 
   assert.equal((await connector.status()).state, 'connected');
   await assert.rejects(connector.runOperation('contacts.list', []));
   assert.equal(operations, 0);
+});
+
+test('official Workspace CLI requires a complete broker and never runs legacy commands', async () => {
+  const env = { HERMES_GWS_BIN:'/usr/local/bin/gwscli', MIA_GOOGLE_BROKER_URL:'http://127.0.0.1:54321',
+    MIA_GOOGLE_BROKER_RUN_TOKEN:'r'.repeat(43), MIA_GOOGLE_BROKER_ADMIN_TOKEN:'a'.repeat(43) };
+  const fsImpl = { existsSync: file => file === env.HERMES_GWS_BIN };
+  for (const key of Object.keys(env).filter(k => k.startsWith('MIA_'))) {
+    assert.equal(googleAccount.resolveRuntime({...env,[key]:undefined}, fsImpl).available,false);
+  }
+  const connector = googleAccount.createGoogleAccountConnector({env,fsImpl,
+    runProcess:async()=>assert.fail('no direct CLI credential access'),
+    fetchImpl:async(url,opts)=>{
+      assert.equal(url,env.MIA_GOOGLE_BROKER_URL+'/run');
+      assert.deepEqual(JSON.parse(opts.body).args,['auth','status']);
+      return {ok:true,json:async()=>({code:0,stdout:JSON.stringify({token_valid:true,scopes:googleAccount.GWS_OAUTH_SCOPES})})};
+    }});
+  assert.equal((await connector.status()).connected,true);
 });

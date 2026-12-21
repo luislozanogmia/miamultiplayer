@@ -184,3 +184,21 @@ test('replacing Google identity clears stale room file selections even when both
   context.setGoogleAccountStatus({ state: 'connected', connected: true, googleEmail: 'google-b@example.com', connectionRevision: 'b' });
   assert.deepEqual(Object.keys(context.googleDriveDrafts), []);
 });
+
+test('personal cloud sign-in shows the VM browser without a local redirect', async () => {
+  const source = await readFile(appUrl, 'utf8');
+  const start = source.indexOf('    function startGoogleAccountConnection(){');
+  const calls = [];
+  const location = {hash:'#/integrations'};
+  const context = {
+    location, document:{getElementById:()=>({classList:{contains:()=>true}})},
+    window:{miaNativeBrowser:{},open:()=>calls.push('popup')},
+    googleAccountStatus:{}, setGoogleAccountStatus:()=>{},
+    closePluginPane:()=>calls.push('close'), openWebBrowserTool:()=>calls.push('browser'),
+    pollGoogleAccountStatus:()=>calls.push('poll'), api:async()=>({data:{openedInMia:true}}),
+  };
+  vm.runInNewContext(source.slice(start,source.indexOf('\n    grid.addEventListener',start))+'\nstartGoogleAccountConnection();',context);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(location.hash,'#/chat');
+  assert.deepEqual(calls,['close','browser','poll']);
+});
