@@ -86,3 +86,24 @@ test("each refusal logs which check failed, never the session", async () => {
   await resolver(quiet)(windowWith(async () => ({ ok: true, json: async () => ({ actor: { kind: "mia", workspace: "solo" } }) })), "s");
   assert.deepEqual(quiet, [], "a verified session logs nothing");
 });
+
+test("cloud display uses its own child pipe and never falls back to renderer cookies", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
+  const child = new (require("node:events").EventEmitter)();
+  child.connected = true;
+  child.send = (msg, done) => {
+    assert.equal(msg.op, "actor");
+    done();
+    child.emit("message", { type: "display.answer", id: msg.id + 1, result: { actor: { kind: "mia", workspace: "solo" } } });
+    child.emit("message", { type: "display.answer", id: msg.id, result: { actor: { kind: "bot", botId: "bot-a", workspace: "multiplayer_test" } } });
+  };
+  const context = { backendProcess: child, backendUrl: "http://localhost", process: { env: { MIA_FULL_BROWSER_DIR: "test" } }, setTimeout, clearTimeout, desktopLog() {}, path };
+  vm.runInNewContext(source.slice(source.indexOf("let displayRequestId ="), source.indexOf("async function startGhostBridge()")), context);
+  let calls = 0;
+  const window = windowWith(() => { calls++; });
+  assert.equal((await context.resolveBrowserActor(window, "live")).botId, "bot-a");
+  child.connected = false;
+  await assert.rejects(context.resolveBrowserActor(window, "live"), /verify/);
+  assert.equal(calls, 0);
+  assert.equal(child.listenerCount("message"), 0);
+});

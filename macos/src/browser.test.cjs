@@ -4116,3 +4116,38 @@ test("company chat tools carry the host workspace and fresh native credential on
   onFetch = () => h.command("workspace", { key: "solo" });
   await assert.rejects(call("chat_read"), { code: "BROWSER_OTHER_WORKSPACE" });
 });
+
+test("cloud workspace opens the right bot group, pages short menus and requires a stop acknowledgement", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mia-display-"));
+  const events = [];
+  const h = harness({ statePath: path.join(directory, 'browser.json'), onDisplayEvent: event => events.push(event) });
+  try {
+    const key = 'multiplayer_test';
+    const bots = Array.from({ length: 18 }, (_, i) => ({ id: 'bot-' + i, name: 'Bot ' + i }));
+    const call = (operation, args = {}) => h.controller.viewer('chat', { key, operation, ...args });
+    h.window.getContentSize = () => [540, 545];
+    await h.controller.viewer('context', { key, bots });
+    await assert.rejects(call('open', { key: 'solo', botId: 'bot-17' }), /workspace/i);
+    await assert.rejects(call('open', { botId: 'unknown' }), /unavailable/i);
+    await call('open', { botId: 'bot-17' });
+    const state = h.command('state');
+    const groupId = state.groups.find(g => g.botId === 'bot-17').id;
+    await call('open', { botId: 'bot-17' });
+    assert.equal(h.command('state').activeId, state.activeId);
+    h.command('groupBotMenu', { groupId, bots: bots.map(b => ({ botId: b.id, name: b.name })) });
+    const first = h.menuTemplates.at(-1);
+    assert.equal(first[3].label, 'Bot 17');
+    assert.equal(first[3].checked, true);
+    first.find(item => item.label === 'More bots').click();
+    assert.ok(h.menuTemplates.at(-1).some(item => item.label === 'Bot 16'));
+    const stop = h.command('displayAgent', { operation: 'takeOver', workspace: key, botId: 'bot-17' });
+    const id = events.at(-1).id;
+    await assert.rejects(call('answer', { id: 'stale', stopped: true }), /expired/i);
+    await call('answer', { id, stopped: true });
+    assert.equal(await stop, true);
+    await assert.rejects(call('answer', { id, stopped: true }), /expired/i);
+    const setup = h.command('displayAgent', { operation: 'setup', workspace: key });
+    await call('answer', { id: events.at(-1).id, botId: 'bot-1' });
+    assert.equal((await setup).name, 'Bot 1');
+  } finally { h.window.emit("closed"); fs.rmSync(directory, { recursive: true, force: true }); }
+});
