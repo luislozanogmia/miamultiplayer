@@ -1,5 +1,9 @@
 'use strict';
 
+// Capture opt-in private worker transport before any model child can inherit it.
+const delegationConfig = Object.freeze({ socketPath: process.env.MIA_DELEGATION_SOCKET, credential: process.env.MIA_MEMBER_CREDENTIAL });
+for (const name of ['MIA_DELEGATION_SOCKET', 'MIA_MEMBER_CREDENTIAL']) delete process.env[name];
+
 // Capture private desktop capabilities before any child runtime is configured.
 const browserWorkDesktopConfig = Object.freeze({ url: process.env.MIA_BROWSER_WORK_URL, token: process.env.MIA_BROWSER_WORK_TOKEN, key: process.env.MIA_BROWSER_WORK_KEY });
 for (const name of ['MIA_BROWSER_WORK_URL', 'MIA_BROWSER_WORK_TOKEN', 'MIA_BROWSER_WORK_KEY']) delete process.env[name];
@@ -23,6 +27,10 @@ require('dotenv').config({
   path: process.env.MIAOS_ENV_FILE || path.join(__dirname, '.env.local'),
 });
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'mia-os.db');
+const phoneCleanupPending = !require('./retired-phone-state').removeRetiredPhoneState(path.dirname(path.resolve(DB_PATH)));
+if (phoneCleanupPending) {
+  console.warn('Retired phone link state could not be removed; Mia will retry on its next start.');
+}
 const RUNTIME_DIR = path.resolve(
   process.env.MIAOS_RUNTIME_DIR || path.dirname(path.resolve(DB_PATH))
 );
@@ -68,12 +76,8 @@ provisionHermesWebSearchConfig({
 provisionHermesRuntimeProfiles();
 // Scheduled runs get their guards and plugins from the Hermes home, which the
 // gateway reads when it starts, so that comes first, whatever starts it.
-const cronStartup = require('./cron-sync');
-let scheduledJobsAtStartup = true;
-try { scheduledJobsAtStartup = cronStartup.hasActiveMiaJobs(); } catch (_) { /* uncertain registry: fail closed */ }
-require('./inference').beforeHermesGatewayStarts(() => cronStartup.prepareScheduledRuns(), {
-  failureBlocks: scheduledJobsAtStartup,
-}).catch(() => console.error('Scheduled-run safety preparation failed; automations remain unavailable.'));
+const scheduledStartup = require('./inference').prepareScheduledRunsAtStartup();
+scheduledStartup.catch(() => console.error('Scheduled-run safety preparation failed; automations remain unavailable.'));
 const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const express = require('express');
@@ -98,6 +102,7 @@ const {
   steerHermesGatewaySession,
   getHermesGatewayModelOptions,
   getHermesGatewayClient,
+  getPlatformWorkloadActivity,
   startHermesGatewayRuntime,
   closeHermesGatewayRuntime,
   HERMES_SUBSCRIPTION_MODEL_OPTIONS,
@@ -437,7 +442,9 @@ function googleConnectionOwnerIdentity() {
   const identity = linked ? ['clerk', linked.issuer, linked.subject] : ['user', googleAccountOwnerEmail];
   return crypto.createHash('sha256').update(JSON.stringify(identity)).digest('hex');
 }
+let dispatchDelegatedDraft;
 const googleAccountConnector = createGoogleAccountConnector({
+  bindDelegatedDraft: dispatch => { dispatchDelegatedDraft = dispatch; },
   binding: {
     currentOwner: googleConnectionOwnerIdentity,
     read: () => { try { return JSON.parse(db.getMeta(conn, GOOGLE_ACCOUNT_BINDING_META_KEY) || '{}'); } catch (_) { return {}; } },
@@ -1027,6 +1034,8 @@ function scheduleInference(prompt, priority, options) {
 }
 
 const app = express();
+const { platformAdmission, admissionMiddleware } = require('./platform-admission');
+app.use(admissionMiddleware(platformAdmission));
 // Caddy terminates TLS and proxies to us over plain HTTP on 127.0.0.1, so
 // req.secure needs a trusted hop reading X-Forwarded-Proto for the session
 // cookie to mark itself Secure in prod. 'loopback' trusts only
@@ -1088,7 +1097,9 @@ app.use((err, _req, res, next) => {
   return next(err);
 });
 // What people and Mia did, for the team's log on a Mia Platform machine.
-const teamActivity = require('./team-activity').createTeamActivity({
+const teamActivityModule = require('./team-activity');
+const teamActivity = teamActivityModule.createTeamActivity({
+  log: teamActivityModule.teamLog({...process.env, MIA_MEMBER_CREDENTIAL: delegationConfig.credential}),
   look: { bot: (id) => db.loadOne(conn, 'bots', id), approval: (id) => askBeforeDoGate?.lineOf(id) },
   connections: () => [{ server: 'google', name: 'Google' }, ...mcpApps.defaultStore.list().map((app) => ({ server: mcpApps.serverName(app.id), name: app.name }))],
 });
@@ -2076,7 +2087,7 @@ function consumeCleanSlateConfirmation(req, owner, token) {
 }
 
 app.get('/api/dev/diagnostics', requireLocalDevelopment, (_req, res) => {
-  res.status(200).json({ diagnostics: getHermesDiagnostics() });
+  res.status(200).json({ diagnostics: getHermesDiagnostics(), phoneCleanupPending });
 });
 
 app.post('/api/dev/diagnostics', requireLocalDevelopment, (req, res) => {
@@ -2164,19 +2175,6 @@ app.post('/api/bot-memory-intro', requireAuth, (req, res) => {
   const accept = req.body && req.body.accept;
   if (typeof accept !== 'boolean') return res.status(400).json({ error: 'invalid_answer' });
   res.json({ state: botMemoryIntro.answer(BOT_MEMORY_INTRO_STATE, accept) });
-});
-// Remote link: the phones paired with this computer (see frontend/remote-link-host.js).
-const remoteLink = require('./remote-link');
-const REMOTE_LINK_STATE = path.join(path.dirname(path.resolve(DB_PATH)), 'remote-link.json');
-// A person's own browser session only: a key used by automation must not read
-// or replace the keys the phones share with this computer.
-app.get('/api/remote-link/state', requireAuth, requireInteractiveAuth, (req, res) => {
-  res.set('Cache-Control', 'no-store').json(remoteLink.readState(REMOTE_LINK_STATE));
-});
-app.put('/api/remote-link/state', requireAuth, requireInteractiveAuth, (req, res) => {
-  const state = remoteLink.writeState(REMOTE_LINK_STATE, req.body);
-  if (!state) return res.status(400).json({ error: 'invalid_remote_link_state' });
-  res.set('Cache-Control', 'no-store').json(state);
 });
 function botFilesTidyReview() {
   const moves = botFilesTidyPlan();
@@ -3053,6 +3051,24 @@ app.get('/healthz', (req, res) => {
     uptime: Math.round(process.uptime()),
   });
 });
+
+// Optional private activity report. Missing reports never authorize VM sleep.
+// Queued dispatches and inference calls are work even before Hermes sees them.
+let platformActivityServer = null;
+if (process.env.MIAOS_PLATFORM_ACTIVITY_SOCKET) {
+  require('./platform-activity').startActivityServer({
+    socketPath: process.env.MIAOS_PLATFORM_ACTIVITY_SOCKET,
+    admission: platformAdmission,
+    snapshot: () => getPlatformWorkloadActivity(() => {
+      const queued = conn.prepare("SELECT COUNT(*) AS count FROM conversation_dispatches WHERE status IN ('pending','claimed')").get().count;
+      return platformAdmission.activeRequests() + runningInferenceCount + inferenceQueueDepth() + nativeDispatchChains.size
+        + nativeDispatchAbortControllers.size + nativeActiveGatewaySessions.size + nativeTurnStartWaiters.size + queued;
+    }),
+  }).then(server => {
+    if (backendShutdownStarted) server.close();
+    else platformActivityServer = server;
+  }).catch(() => console.error('Platform activity report unavailable; supervisor must keep this machine awake.'));
+}
 
 // ---------- bearer API key management (session-only) ----------
 
@@ -6511,9 +6527,14 @@ if (process.env.MIA_LINKED_APPS && !MIAOS_AGENT_SEARCH_ONLY) {
       return memberDispatch.approvedWorkers(bots, (bot, automation) =>
         automationAppGrants.read(conn, bot, automation, links));
     },
-    run: cronSync.runBotAutomationNow,
+    admission: platformAdmission,
+    run: (bot, id, options) => cronSync.runBotAutomationNow(bot, id, {
+      ...options, globalInstructions: promptInstructions(ownerOf(bot)).bot,
+    }),
   });
-  setInterval(dispatch.tick, 5000).unref();
+  scheduledStartup.then(() => setInterval(dispatch.tick, 5000).unref(), () => {
+    // Startup already reported the failure. Never poll without scheduler guards.
+  });
 }
 app.get('/api/mcp-apps', requireAuth, mcpAppRoute(async () => ({ apps: listedMcpApps() })));
 app.post('/api/mcp-apps/:id/oauth-client', requireInteractiveAuth, requireMcpAppOwner, mcpAppRoute(async (req) => {
@@ -11223,12 +11244,15 @@ const nativeConversationWebSocket = attachConversationWebSocketServer({
 
 // Browser control requires the interactive session, never a bot bearer key.
 browserViewer.attachSocket(nativeConversationHttpServer, {
+  trustedOrigins: MIAOS_TRUSTED_ORIGINS,
   authenticate(request) {
     if (requestBoundaryError(request, { websocket: true })) return null;
-    if (MIAOS_NO_AUTH) return DEFAULT_OWNER;
+    if (!MIAOS_LOCAL_PROFILE || !process.env.MIA_FULL_BROWSER_DIR) return null;
+    if (MIAOS_NO_AUTH) return isLoopbackRequest(request) ? DEFAULT_OWNER : null;
     const token = sessionTokenFromUpgrade(request);
     if (!token) return null;
-    return sessionFromCookie({ cookies: { [SESSION_COOKIE]: token } }, { touch: false })?.email || null;
+    const owner = sessionFromCookie({ cookies: { [SESSION_COOKIE]: token } }, { touch: false })?.email;
+    return owner === DEFAULT_OWNER ? owner : null;
   },
 });
 
@@ -11236,6 +11260,7 @@ let backendShutdownStarted = false;
 function shutdownBackend() {
   if (backendShutdownStarted) return;
   backendShutdownStarted = true;
+  platformActivityServer?.close();
   interruptedWork.touch();
   interruptedWork.stop();
   disconnectAllHermesAuth();
@@ -11677,7 +11702,24 @@ const miaAppAnswers = miaAppRoutes.registerMiaAppRoutes(miaAppRouter, {
   },
 });
 
+let delegationWorker;
+function initializeDelegationWorker() {
+  if (!delegationConfig.socketPath || !delegationConfig.credential || !googleAccountOwnerEmail || process.env.MIA_SHARED_TEAM === '1') return;
+  const { createGoogleDelegationAdapter } = require('./delegation-google');
+  const { createDelegationExecutor } = require('./delegation-executor');
+  const { createDelegationJournal } = require('./delegation-journal');
+  const { createSocketTransport, createDelegationWorker } = require('./delegation-worker');
+  const journal = createDelegationJournal(path.join(path.dirname(path.resolve(DB_PATH)), 'delegation-private', 'journal.sqlite'));
+  const adapter = createGoogleDelegationAdapter({ ownerEmail: googleAccountOwnerEmail, connectorFor: owner => googleAccountOwnerBinding.connectorFor(owner) });
+  const provider = require('./delegation-research').installedProvider();
+  const executor = createDelegationExecutor({ ownerEmail: googleAccountOwnerEmail, adapter, provider, journal, dispatchDelegatedDraft });
+  delegationWorker = createDelegationWorker({ transport: createSocketTransport(delegationConfig), executor, admission: platformAdmission });
+  nativeConversationHttpServer.once('close', () => { delegationWorker.stop(); journal.close(); });
+  delegationWorker.start();
+}
 async function onBackendListening() {
+  try { initializeDelegationWorker(); } catch { console.error('App delegation unavailable; check private runtime configuration.'); }
+
   await initializeAskBeforeDoGate().catch((error) => console.error('Ask-before-do gate unavailable', error.message));
   await initializeBrowserWork().catch(() => console.error("Browser collaboration unavailable; check secure runtime readiness."));
   console.log(`Mia backend listening on port ${PORT}`);

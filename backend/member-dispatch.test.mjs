@@ -102,3 +102,34 @@ test('only a valid ready signal can request the preapproved job', async (t) => {
   answer = { ready: true, text: 'a'.repeat(5000) };
   await assert.rejects(dispatch.wait(socket));
 });
+
+test('a maintenance fence stops a pending wake and a failed launch releases admission', async () => {
+  let held = false, leases = 0, runs = 0, signal, time = 0;
+  const admission = {
+    assertAdmission() { if (held) throw Error('maintenance'); },
+    enter() {
+      this.assertAdmission();
+      leases++;
+      return () => { leases--; };
+    },
+  };
+  const d = dispatch.dispatcher({
+    admission, current: () => [worker], now: () => time,
+    listen: () => new Promise(resolve => { signal = resolve; }),
+    run: async () => { runs++; throw Error('scheduler unavailable'); },
+  });
+  d.tick();
+  assert.equal(leases, 0);
+  held = true;
+  signal(true);
+  await flush();
+  assert.equal(runs, 0);
+  time += 60000;
+  held = false;
+  d.tick();
+  signal(true);
+  await flush();
+  assert.equal(runs, 1);
+  assert.equal(leases, 0);
+  d.close();
+});

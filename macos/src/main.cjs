@@ -2194,16 +2194,18 @@ function createWindow() {
     : MIA_ICON_PATH;
   const window = new BrowserWindow({
     show: false,
-    width: 1440,
-    height: 900,
-    minWidth: 960,
-    minHeight: 640,
+    ...(process.env.MIA_FULL_BROWSER_DIR ? { frame: false, x: 0, y: 0 } : {}),
+    width: process.env.MIA_FULL_BROWSER_DIR ? 1200 : 1440,
+    height: process.env.MIA_FULL_BROWSER_DIR ? 760 : 900,
+    minWidth: process.env.MIA_FULL_BROWSER_DIR ? 320 : 960,
+    minHeight: process.env.MIA_FULL_BROWSER_DIR ? 240 : 640,
     backgroundColor: "#f5f6f8",
     icon: fs.existsSync(windowIconPath) ? windowIconPath : undefined,
     // On macOS, hide the title bar and keep the
     // window buttons inline with the top row of the app.
     ...(process.platform === "darwin" ? { titleBarStyle: "hidden", trafficLightPosition: { x: 11, y: 14 } } : {}),
     webPreferences: {
+      additionalArguments: process.env.MIA_FULL_BROWSER_DIR ? ["--mia-browser-display"] : [],
       // Shared chat and owner bot dispatch must keep polling while Mia is covered or minimized.
       backgroundThrottling: false,
       contextIsolation: true,

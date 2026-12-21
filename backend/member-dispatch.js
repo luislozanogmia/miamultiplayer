@@ -102,7 +102,7 @@ function approvedWorkers(bots, grantsFor) {
 
 // One long poll per approved member-app pair. The ordinary schedule remains
 // the recovery path. No app data or instructions enter the run-now call.
-function dispatcher({ current, run, listen = wait, now = Date.now }) {
+function dispatcher({ current, run, admission = require('./platform-admission').platformAdmission, listen = wait, now = Date.now }) {
   const pending = new Map(),
     retry = new Map();
   const key = (w) => JSON.stringify([w.bot.id, w.automation.id, w.socket]);
@@ -114,7 +114,13 @@ function dispatcher({ current, run, listen = wait, now = Date.now }) {
       const fresh = current().find((other) => key(other) === key(worker));
       if (!fresh) return;
       retry.set(socket, now() + 60000);
-      await run(fresh.bot, fresh.automation.id, { wakeServer: fresh.server });
+      // Polling is idle. Only hold a maintenance lease during actual launch.
+      const leave = admission.enter();
+      try {
+        await run(fresh.bot, fresh.automation.id, { wakeServer: fresh.server });
+      } finally {
+        leave();
+      }
     } catch {
       // An unavailable app or unsupported protocol cannot start work.
       retry.set(socket, now() + 60000);
@@ -125,6 +131,7 @@ function dispatcher({ current, run, listen = wait, now = Date.now }) {
   function tick() {
     let active;
     try {
+      admission.assertAdmission();
       active = current();
     } catch {
       active = [];

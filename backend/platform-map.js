@@ -9,7 +9,7 @@
 // this alongside any nav change in app.js so agents never describe a page
 // that no longer exists (or miss one that's new).
 //
-// This is enforced, not just requested: smoke.sh runs
+// This is enforced, not just requested: Mia Lab runs
 // verify-platform-map-coverage.js, which pulls every page label straight
 // out of frontend/app.js's WORKSPACE_PANELS/LAYER_PANELS definitions and
 // fails the suite if any of them has no trace in buildPlatformMap()'s
@@ -24,9 +24,9 @@ const { INSTANCE_NAME, INSTANCE_TEAM_DESCRIPTION } = require('./instance');
 function buildPlatformMap() {
   return [
     `${INSTANCE_NAME} — an operating system for ${INSTANCE_TEAM_DESCRIPTION}. Product map, every page of the platform:`,
-    'Chat',
+    'Messages',
     '  Conversations — talk with Mia, bots, and people; conversations persist across restarts',
-    'Bots',
+    'My Bots',
     '  Manage Bots — describe a recurring or on-demand job in plain language, then edit its instructions and schedule',
     'Connected apps',
     '  Plugins — connect user-owned services; authoritative connection state is supplied separately to Mia',

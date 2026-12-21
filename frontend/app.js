@@ -9047,6 +9047,7 @@
   }
 
   function closeLocalBrowser(){
+    if(window.miaDesktop && window.miaDesktop.browserDisplay) return;
     if(!localBrowserState.open) return;
     stopLocalBrowserPromptRotation();
     localBrowserState.open = false;
@@ -16379,6 +16380,14 @@
   // host: given when the editor sits in the Automations page (the middle)
   // instead of the right panel; it says where Back, Cancel, Save and Delete
   // lead. Without it the editor belongs to the right panel.
+  function enforceWakeSelection(event){
+    var selected = event.target;
+    if(!selected.checked) return;
+    event.currentTarget.querySelectorAll('input[type=checkbox]').forEach(function(choice){
+      if(choice !== selected && (selected.value.startsWith('@wake:') || choice.value.startsWith('@wake:'))) choice.checked = false;
+    });
+  }
+
   function renderAutomationDetailPane(pane, bot, automation, isNew, host){
     automation = automation || {name:'New automation', enabled:false, frequency:'none'};
     var promptMissing = automation.enabled === true && !automationHasTask(automation);
@@ -16445,13 +16454,8 @@
           (selected.has(app.id) ? ' checked' : '') + '> ' + esc(app.name) + '</label>';
       }).join('') : 'No connected apps are ready.';
       if(ready.some(function(app){return app.id.startsWith('@wake:');})){
-        grantChoices.insertAdjacentHTML('afterbegin','<p class="cip-automation-prompt-warning">Choose one app to start this automation when tasks are due. Use one enabled worker per app. Keep the normal schedule as a fallback.</p>');
-        grantChoices.addEventListener('change', function(event){
-          if(!event.target.checked) return;
-          grantChoices.querySelectorAll('input[type=checkbox]').forEach(function(choice){
-            if(choice!==event.target && (event.target.value.startsWith('@wake:') || choice.value.startsWith('@wake:'))) choice.checked=false;
-          });
-        });
+        grantChoices.insertAdjacentHTML('afterbegin','<p class="cip-automation-prompt-warning">Choose one app to start this automation when work is due. Allow only one automation per app to start early. The regular schedule still runs.</p>');
+        grantChoices.onchange = enforceWakeSelection;
       }
       if(!isNew && automation.enabled === true && grantStatus !== 'valid'){
         grantChoices.insertAdjacentHTML('afterbegin', '<p class="cip-automation-prompt-warning" role="status">'
@@ -20366,6 +20370,8 @@
       applyLeftPane(true);
     }
     function enter(event){
+      // Hovering must not resize the live browser or move the button under the pointer.
+      if(localBrowserState.open) return;
       if(event.pointerType && event.pointerType !== 'mouse') return;
       cancel();
       var collab = document.body.classList.contains('browser-collab-mode');
@@ -23785,6 +23791,15 @@
       tourStart();
     }
   };
+
+  // This dedicated display belongs to the remote browser. Keep the desktop
+  // browser open even if the surrounding chat renderer changes routes.
+  if(window.miaDesktop && window.miaDesktop.browserDisplay){
+    document.documentElement.classList.add('browser-display');
+    localBrowserState.open = true;
+    document.body.classList.add('browser-collab-mode');
+    renderLocalBrowser();
+  }
 
   // Dev/test-only hook — never referenced by any real app code path, so it
   // can't drift out of sync with production behavior. Lets a headless

@@ -1357,7 +1357,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     // shown also moves off the window, keeping its size so its page keeps its
     // layout and can still be captured. Clicks then only reach the tab in front.
     const hide = (tab, size) => {
-      tab.view.setVisible(tab.id === viewer.tabId && tab.id === activeId);
+      tab.view.setVisible(false);
       tab.view.setBounds({ x: -(size.width + OFFSCREEN_GAP), y: 0, width: size.width, height: size.height });
     };
     const fullscreenTab = tabs.get(fullscreenId);
@@ -1948,206 +1948,15 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
     if (wait === "networkidle") await new Promise(resolve => setTimeout(resolve, 500));
   }
 
-  // Mia in a web page (no desktop shell) shows and drives the tab in front:
-  // Chrome's screencast sends frames when the page changes, and the person's
-  // clicks and keys come back as real input. Only the backend reaches this,
-  // with its own token (main.cjs); bots never do. A viewer that stops asking
-  // ends the screencast.
-  const VIEWER_IDLE_MS = 5000;
-  const pixels = require('./browser-pixels.cjs').createEncoder(nativeImage);
   const readChanges = require('./browser-reads/index.cjs')();
-  let scrollHint = 0;
-  let viewing = 0;
-  function invalidateFrame() {
-    pixels.reset();
-    scrollHint = 0;
-    viewer.frame = null;
-    for (const wake of viewer.waiters) wake();
-    viewer.waiters.clear();
-  }
-  const viewer = { tabId: null, wc: null, frame: null, seq: 0, waiters: new Set(), lastSeen: 0, idleTimer: null, onMessage: null, size: null, applied: "", clients: new Map() };
-  // Several web pages can watch at once. The page lays out at the size of the
-  // one the person last clicked or typed in (else the one that asked last),
-  // so two open viewers never flip it between their sizes.
-  function viewerSizeFor(client, width, height) {
-    const id = String(client || "").slice(0, 64) || "default";
-    const now = Date.now();
-    const entry = viewer.clients.get(id) || { input: 0 };
-    entry.seen = now;
-    if (width >= 320 && height >= 240 && width <= 4000 && height <= 4000) entry.size = { width, height };
-    viewer.clients.set(id, entry);
-    for (const [key, value] of viewer.clients) if (now - value.seen > 10000) viewer.clients.delete(key);
-    // The one used most recently wins; with no use yet, the current size
-    // stays until its viewer goes quiet.
-    let owner = viewer.clients.get(viewer.sizeOwner) || null;
-    for (const [key, value] of viewer.clients) {
-      if (!value.size) continue;
-      if (!owner || !owner.size || (value.input || 0) > (owner.input || 0)) { owner = value; viewer.sizeOwner = key; }
-    }
-    if (owner && owner.size) viewer.size = owner.size;
-  }
-  function viewerStop() {
-    const wc = viewer.wc;
-    viewing++;
-    invalidateFrame();
-    if (wc && !wc.isDestroyed()) {
-      wc.setBackgroundThrottling?.(viewer.throttling);
-      wc.removeListener('did-start-navigation', viewer.onNavigation);
-      if (viewer.onMessage) wc.debugger.removeListener("message", viewer.onMessage);
-    }
-    if (wc && !wc.isDestroyed() && wc.debugger.isAttached()) {
-      wc.debugger.sendCommand("Page.stopScreencast").catch(() => {});
-      wc.debugger.sendCommand("Emulation.clearDeviceMetricsOverride").catch(() => {});
-      try { wc.debugger.detach(); } catch (_) { /* already gone */ }
-    }
-    Object.assign(viewer, { tabId: null, wc: null, frame: null, onMessage: null, applied: "" });
-    if (wc) layout();
-  }
-  async function viewerFollowFront() {
-    const tab = active();
-    if (!tab) { viewerStop(); return; }
-    if (viewer.tabId === tab.id && viewer.wc === tab.view.webContents && !viewer.wc.isDestroyed()) return;
-    viewerStop();
-    const wc = tab.view.webContents;
-    if (wc.isDestroyed() || wc.debugger.isAttached() || tab.capturePending) return;
-    wc.debugger.attach("1.3");
-    const generation = viewing;
-    viewer.onNavigation = (_event, _url, inPlace, main) => {
-      if (main) invalidateFrame();
-    };
-    wc.on('did-start-navigation', viewer.onNavigation);
-    viewer.onMessage = (_event, method, params) => {
-      if (method !== "Page.screencastFrame" || !params) return;
-      wc.debugger.sendCommand("Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {});
-      if (generation !== viewing || activeId !== tab.id || wc !== viewer.wc || wc.isLoadingMainFrame()) return;
-      const meta = params.metadata || {};
-      const shown = viewer.applied && viewer.size ? viewer.size : { width: meta.deviceWidth, height: meta.deviceHeight };
-      viewer.frame = { scrollY: meta.scrollOffsetY, documentId: tab.sequence, data: params.data, width: Math.round(shown.width || 0), height: Math.round(shown.height || 0), tabId: tab.id };
-      viewer.seq += 1;
-      for (const wake of viewer.waiters) wake();
-      viewer.waiters.clear();
-    };
-    wc.debugger.on("message", viewer.onMessage);
-    Object.assign(viewer, { tabId: tab.id, wc, casting: false, throttling: wc.getBackgroundThrottling?.() ?? true });
-    // Keep the offscreen surface compositing only while somebody watches.
-    wc.setBackgroundThrottling?.(false);
-    layout();
-  }
-  // Pictures of the tab in front, streamed while a web viewer is open.
-  async function viewerStartCast() {
-    if (!viewer.wc || viewer.casting || viewer.wc.isDestroyed()) return;
-    viewer.casting = true;
-    await viewer.wc.debugger.sendCommand("Page.startScreencast", { format: "png", maxWidth: 1920, maxHeight: 1200, everyNthFrame: 1 }).catch(() => { viewer.casting = false; });
-  }
-  async function viewerCapture() {
-    const wc = viewer.wc, generation = viewing, seq = viewer.seq, documentId = active()?.sequence;
-    if (!wc || wc.isDestroyed() || !wc.debugger.isAttached() || wc.isLoadingMainFrame()) return;
-    try {
-      const metrics = await wc.debugger.sendCommand("Page.getLayoutMetrics");
-      const size = (metrics && (metrics.cssLayoutViewport || metrics.layoutViewport)) || {};
-      const shot = await wc.debugger.sendCommand("Page.captureScreenshot", { format: "png", captureBeyondViewport: false, fromSurface: true });
-      if (documentId !== active()?.sequence || viewer.wc !== wc || generation !== viewing || seq !== viewer.seq || viewer.tabId !== activeId || wc.isLoadingMainFrame()) return;
-      if (!shot || typeof shot.data !== "string") return;
-      if (viewer.frame && viewer.frame.data === shot.data) return;
-      // Clicks map onto the whole picture, scrollbar included, so the frame's
-      // size is the laid-out window size, not the content area inside it.
-      const shown = viewer.applied && viewer.size ? viewer.size : { width: size.clientWidth, height: size.clientHeight };
-      viewer.frame = { documentId, data: shot.data, width: Math.round(shown.width || 0), height: Math.round(shown.height || 0), tabId: viewer.tabId };
-      viewer.seq += 1;
-    } catch (_) { /* the tab changed or closed mid-capture */ }
-  }
-  async function viewerApplySize() {
-    const wanted = viewer.size ? `${viewer.size.width}x${viewer.size.height}` : "";
-    if (!viewer.wc || !wanted || viewer.applied === wanted) return;
-    invalidateFrame();
-    viewer.applied = wanted;
-    await viewer.wc.debugger.sendCommand("Emulation.setDeviceMetricsOverride", { width: viewer.size.width, height: viewer.size.height, deviceScaleFactor: 0, mobile: false }).catch(() => { viewer.applied = ""; });
-  }
-  function viewerTouch() {
-    viewer.lastSeen = Date.now();
-    clearTimeout(viewer.idleTimer);
-    viewer.idleTimer = setTimeout(() => { if (Date.now() - viewer.lastSeen >= VIEWER_IDLE_MS) viewerStop(); }, VIEWER_IDLE_MS + 100);
-    viewer.idleTimer.unref?.();
-  }
-  const VIEWER_KEYS = new Set(["Enter", "Backspace", "Tab", "Escape", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Space"]);
+  // Only chat-to-browser actions use the authenticated shell bridge. Rendering
+  // and input belong to the desktop window, including the tab strip and menus.
   async function viewerCall(method, params = {}) {
-    if (method === "release") {
-      viewer.clients.delete(String(params.client || "").slice(0,64));
-      if (!viewer.clients.size) viewerStop();
-      return {ok:true};
-    }
     if (method === "state") {
       const now = state();
-      return { inputs: viewer.inputs || 0, lastInput: viewer.lastInput || null, activeId: now.activeId, tabs: now.tabs.map(tab => ({ id: tab.id, title: tab.title, url: tab.url, favicon: tab.favicon, loading: tab.loading, groupId: tab.groupId, private: !!tab.private })), groups: now.groups };
-    }
-    if (method === "frame") {
-      viewerTouch();
-      // The page lays itself out at the web panel's size, like a window.
-      viewerSizeFor(params.client, Math.round(Number(params.width) || 0), Math.round(Number(params.height) || 0));
-      await viewerFollowFront();
-      await viewerApplySize();
-      await viewerStartCast();
-      const after = Number(params.after) || 0;
-      if (viewer.frame && viewer.frame.documentId !== active()?.sequence) invalidateFrame();
-      if (!viewer.frame || viewer.seq <= after) {
-        await new Promise(resolve => {
-          const wake = () => { clearTimeout(timer); viewer.waiters.delete(wake); resolve(); };
-          const timer = setTimeout(wake, 250);
-          timer.unref?.();
-          viewer.waiters.add(wake);
-        });
-      }
-      // A tab not on the desktop's screen paints no screencast frames, so
-      // capture it directly; only a changed picture counts as a new frame.
-      if (!viewer.frame && viewer.tabId === activeId) await viewerCapture();
-      if (!viewer.frame || viewer.tabId !== activeId || viewer.seq === after)
-        return { seq: viewer.seq, data:null, tabId:activeId };
-      const full = {seq: viewer.seq, ...viewer.frame};
-      if (!params.delta) return full;
-      const hint = scrollHint;
-      scrollHint = 0;
-      return pixels.encode(full,after,hint);
+      return { activeId: now.activeId, tabs: now.tabs.map(({ id, title, url }) => ({ id, title, url })), groups: now.groups };
     }
     const tab = active();
-    if (method === "input") {
-      if (!tab || params.tabId !== activeId || params.documentId !== tab.sequence || tab.view.webContents.isLoadingMainFrame()) return { ok: false };
-      const senderId = String(params.client || "").slice(0, 64) || "default";
-      const sender = viewer.clients.get(senderId) || { seen: Date.now() };
-      sender.input = Date.now();
-      viewer.clients.set(senderId, sender);
-      // How much input arrived, for checking the web view end to end.
-      viewer.inputs = (viewer.inputs || 0) + 1;
-      viewer.lastInput = { type: String(params.type || ""), x: Math.round(Number(params.x) || 0), y: Math.round(Number(params.y) || 0) };
-      if (!tab) return { ok: false };
-      const wc = tab.view.webContents;
-      if (wc.isDestroyed()) return { ok: false };
-      // The page sends page pixels (the frame's deviceWidth/Height space).
-      const x = Math.round(Number(params.x) || 0), y = Math.round(Number(params.y) || 0);
-      const type = String(params.type || "");
-      if (type === "click" || type === "down" || type === "up") {
-        if (type !== "up") { tab.personPressedAt = Date.now(); wc.focus(); }
-        for (const kind of type === "click" ? ["mouseDown", "mouseUp"] : [type === "down" ? "mouseDown" : "mouseUp"]) {
-          wc.sendInputEvent({ type: kind, x, y, button: "left", clickCount: 1 });
-        }
-      } else if (type === "move") {
-        wc.sendInputEvent({ type: "mouseMove", x, y });
-      } else if (type === "wheel") {
-        scrollHint += Number(params.dy) || 0;
-        wc.sendInputEvent({ type: "mouseWheel", x, y, deltaX: -(Number(params.dx) || 0), deltaY: -(Number(params.dy) || 0) });
-      } else if (type === "text") {
-        const text = String(params.text || "").slice(0, 2000);
-        if (text) await wc.insertText(text);
-      } else if (type === "key") {
-        const key = String(params.key || "");
-        const modifiers = Array.isArray(params.modifiers) ? params.modifiers.filter(m => ["shift", "control", "alt", "meta"].includes(m)) : [];
-        if (!VIEWER_KEYS.has(key) && !(modifiers.length && /^[a-z0-9]$/i.test(key))) return { ok: false };
-        const keyCode = key === "Space" ? "Space" : key;
-        wc.sendInputEvent({ type: "keyDown", keyCode, modifiers });
-        if (key === "Enter") wc.sendInputEvent({ type: "char", keyCode: "\r", modifiers });
-        wc.sendInputEvent({ type: "keyUp", keyCode, modifiers });
-      } else return { ok: false };
-      return { ok: true };
-    }
     if (method === "navigate") {
       if (!tab) newTab(String(params.value || ""));
       else navigate(tab, String(params.value || ""));
@@ -2225,17 +2034,15 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
     const pending = previous.catch(() => {}).then(async () => {
       const wc = tab.view.webContents;
       if (tabs.get(tab.id) !== tab || wc.isDestroyed()) throw protocolError("TAB_CLOSED", "Assigned tab closed before capture.");
-      // The web viewer streams the tab in front over this same debugger;
-      // a bot's capture shares its session instead of failing.
-      const shared = viewer.tabId === tab.id && wc.debugger && wc.debugger.isAttached();
-      if (!wc.debugger || (wc.debugger.isAttached() && !shared)) throw protocolError("CAPTURE_BUSY", "Assigned page capture transport is already in use.");
-      let timer, attached = false;
+      if (!wc.debugger || wc.debugger.isAttached()) throw protocolError("CAPTURE_BUSY", "Assigned page capture transport is already in use.");
+      let timer, attached = false, overridden = false;
       try {
-        if (!shared) { wc.debugger.attach("1.3"); attached = true; }
+        wc.debugger.attach("1.3"); attached = true;
         // On Linux a hidden view has a 0x0 viewport, so it never draws a frame
         // and the capture times out. For this capture only, give the page the
         // size it has when shown; the override is cleared before detaching.
-        if (!shared && process.platform === "linux") {
+        if (process.platform === "linux" && !tab.view.getVisible()) {
+          overridden = true;
           const size = tab.captureBounds && tab.captureBounds.width > 0 && tab.captureBounds.height > 0
             ? tab.captureBounds : { width: 1280, height: 800 };
           await wc.debugger.sendCommand("Emulation.setDeviceMetricsOverride", {
@@ -2253,7 +2060,7 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
         throw protocolError("CAPTURE_UNAVAILABLE", "Assigned page could not render capture pixels.");
       } finally {
         clearTimeout(timer);
-        if (attached && process.platform === "linux" && !wc.isDestroyed() && wc.debugger.isAttached()) {
+        if (overridden && !wc.isDestroyed() && wc.debugger.isAttached()) {
           await wc.debugger.sendCommand("Emulation.clearDeviceMetricsOverride").catch(() => {});
         }
         // Never detach a debugger that was attached by another owner.
@@ -2585,7 +2392,7 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
     const typed = await executeProtocolScript(wc, `(() => {
       const el = globalThis.__miaActionTargets?.get(${JSON.stringify(targetKey)});
       if (!el?.isConnected) return null;
-      const current = () => el.isContentEditable ? el.innerText.replace(/\n$/, '') : el.value;
+      const current = () => el.isContentEditable ? el.innerText.replace(/\\n$/, '') : el.value;
       if (current() === ${JSON.stringify(value)}) return { typed: true, value: current() };
       if (el.isContentEditable) el.textContent = ${JSON.stringify(value)};
       else Object.getOwnPropertyDescriptor(el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(value)});
@@ -3598,6 +3405,19 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
       try { normalizeNavigableTarget(event.url); } catch (_) { event.preventDefault(); askToOpenAppLink(tab, event.url); }
     };
     wc.on("did-create-window", child => {
+      // A sign-in window belongs to the visible browser, not the unused
+      // area of its virtual screen. Keep it reachable as sidebars change.
+      if (process.env.MIA_FULL_BROWSER_DIR) {
+        const fitPopup = () => {
+          if (window.isDestroyed() || child.isDestroyed()) return;
+          const [w, h] = window.getContentSize();
+          const width = Math.min(520, w), height = Math.min(720, h);
+          child.setBounds({ x: Math.floor((w - width) / 2), y: Math.floor((h - height) / 2), width, height });
+        };
+        fitPopup();
+        window.on("resize", fitPopup);
+        child.once("closed", () => window.removeListener("resize", fitPopup));
+      }
       const popup = child.webContents;
       const guardPopup = event => {
         try { normalizeTarget(event.url); } catch (_) { event.preventDefault(); }

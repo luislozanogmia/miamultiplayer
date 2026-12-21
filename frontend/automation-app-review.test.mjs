@@ -39,3 +39,23 @@ test('an upgrade review opens Mia, while Later leaves app approval pending', asy
   buttons.later.click();
   assert.deepEqual(opened, [2], 'Later does not grant access or open Mia');
 });
+
+test('the automation editor isolates a wake choice while allowing multiple scheduled apps', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { runInNewContext } = await import('node:vm');
+  const source = await readFile(new URL('./app.js', import.meta.url), 'utf8');
+  const handler = runInNewContext(source.slice(source.indexOf('  function enforceWakeSelection('),
+    source.indexOf('  function renderAutomationDetailPane(')) + '\nenforceWakeSelection');
+  assert.match(source, /grantChoices\.onchange = enforceWakeSelection/);
+  const choices = ['@team:notes', 'personal', '@wake:notes', '@wake:calendar'].map(value => ({ value, checked: false }));
+  function select(index) {
+    choices[index].checked = true;
+    handler({ target: choices[index], currentTarget: { querySelectorAll: () => choices } });
+    return choices.filter(c => c.checked).map(c => c.value);
+  }
+  select(0);
+  assert.deepEqual(select(1), ['@team:notes', 'personal']);
+  assert.deepEqual(select(2), ['@wake:notes']);
+  assert.deepEqual(select(3), ['@wake:calendar']);
+  assert.deepEqual(select(0), ['@team:notes']);
+});

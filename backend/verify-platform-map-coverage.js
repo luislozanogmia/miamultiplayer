@@ -1,6 +1,6 @@
 'use strict';
 
-// Drift guard for backend/platform-map.js — run by smoke.sh (section "PM").
+// Drift guard for backend/platform-map.js — run by Mia Lab (section "PM").
 //
 // The product map is hand-written prose, not generated, so nothing forces it
 // to stay current as pages get added/renamed in the real app. This script

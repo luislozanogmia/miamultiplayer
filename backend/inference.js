@@ -20,6 +20,7 @@ const { externalChatEnabled } = require('./chat-security');
 const { redactHermesDiagnosticText } = require('./redact-secrets');
 const { HermesGatewayClient } = require('./hermes-gateway-client');
 const { HermesRuntimeController } = require('./hermes-runtime-controller');
+const { workloadSnapshot } = require('./platform-activity');
 const { createHermesIdleSleep, DEFAULT_IDLE_MS: DEFAULT_HERMES_IDLE_MS } = require('./hermes-idle-sleep');
 const { removeProfileCopiesOfRootCredentials } = require('./hermes-home-reset');
 const { normalizedGatewayUrl } = require('./hermes-web-search-config');
@@ -615,6 +616,10 @@ function createHermesGatewayClient() {
   return client;
 }
 
+function getPlatformWorkloadActivity(extraBusy) {
+  return workloadSnapshot({ runtime: hermesGatewayRuntime, home: String(process.env.HERMES_HOME || '').trim(), extraBusy });
+}
+
 function getHermesGatewayClient() {
   return hermesGatewayRuntime.get();
 }
@@ -1191,14 +1196,15 @@ async function startHermesGatewayRuntime() {
 
 // Work that must finish before the gateway first starts (it loads plugins and
 // config only then). Every start and client request waits behind it.
-function beforeHermesGatewayStarts(operation, options) {
-  return hermesGatewayRuntime.enqueuePrerequisite(operation, options);
+function prepareScheduledRunsAtStartup() {
+  return hermesGatewayRuntime.prepareScheduledRunsAtStartup();
 }
 
 module.exports = {
   WORKING_METHOD,
   newSkillsNotice,
   getHermesGatewayClient,
+  getPlatformWorkloadActivity,
   buildContext,
   buildBotContext,
   botFilesRule,
@@ -1217,7 +1223,7 @@ module.exports = {
   steerHermesGatewaySession,
   getHermesGatewayModelOptions,
   startHermesGatewayRuntime,
-  beforeHermesGatewayStarts,
+  prepareScheduledRunsAtStartup,
   withStoppedHermesGateway,
   removeStaleProfileCredentials,
   closeHermesGatewayRuntime,

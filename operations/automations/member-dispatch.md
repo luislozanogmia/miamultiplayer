@@ -29,3 +29,18 @@ Two wake grants for the same socket suspend early starts until the ambiguity
 is resolved. The regular schedules can still run. If the app link goes away,
 the platform removes the socket. For rollout, verify with two signed-in test
 members and a harmless task before connecting any external actions.
+
+## Verification
+
+Run `npm run lab -- run checks-automation-backend checks-multiplayer-backend automation-contracts`
+for grant, editor and scheduler coverage. With the Platform SDK member
+queue installed in the adjacent checkout, set `MIA_LAB_SDK_ROOT` to the
+parent of `mia_platform_sdk` and run
+`npm run lab -- run sdk-member-tasks sdk-member-dispatch`. The latter
+uses two synthetic members and real Unix sockets. A test callback records
+the launch without starting a model or performing an external action.
+
+A wake is admitted only after scheduler startup succeeds and while platform
+maintenance allows new work. Pending polls do not count as active launches.
+A job whose saved instructions or tools differ from the current approval
+must reconcile before the app can start it.

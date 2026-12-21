@@ -915,7 +915,7 @@ function resolveOwnedAutomationJob(bot, automation, registry, existingJob, allow
 // Run an automation that is already on, once, now. Hermes's own run command
 // also switches a paused job on, so a paused automation is refused rather
 // than silently re-enabled. -> { status: 'started'|'off'|'missing', jobId }
-async function runBotAutomationNow(bot, automationId, { wakeServer } = {}) {
+async function runBotAutomationNow(bot, automationId, { wakeServer, globalInstructions } = {}) {
   const automation = botAutomations(bot).find((item) => item.id === automationId);
   if (!automation) return { status: 'missing' };
   if (automation.enabled !== true) return { status: 'off' };
@@ -928,7 +928,8 @@ async function runBotAutomationNow(bot, automationId, { wakeServer } = {}) {
     // A schedule may still be reconciling after a grant change. Never wake
     // the old job, even when its owner and schedule identifier still match.
     const expected = [...scheduledBotToolsets(), wakeServer];
-    if (!wakeServer.startsWith('t_') || job.miaCronProfile !== APP_CRON_PROFILE ||
+    if (scheduledPreparationFailed || job.prompt !== jobPromptFor(bot, automation, { globalInstructions }) ||
+        !wakeServer.startsWith('t_') || job.miaCronProfile !== APP_CRON_PROFILE ||
         JSON.stringify(job.enabled_toolsets) !== JSON.stringify(expected) ||
         JSON.stringify(scheduledJobToolsets(bot, automation)) !== JSON.stringify(expected)) {
       return { status: 'off' };

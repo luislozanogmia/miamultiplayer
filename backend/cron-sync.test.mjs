@@ -1535,6 +1535,10 @@ for (const server of ['u_asana', 't_notes']) test('moving an approved automation
         fs.writeFileSync(registry, JSON.stringify({ jobs: [job] }));
         assert.equal((await run()).status, 'off', 'stale job must not wake');
         job.enabled_toolsets = JSON.parse(restriction[3]);
+        job.prompt = 'previously approved instructions';
+        fs.writeFileSync(registry, JSON.stringify({ jobs: [job] }));
+        assert.equal((await run()).status, 'off', 'stale instructions must not wake');
+        job.prompt = cronSync.jobPromptFor(bot, automation);
         fs.writeFileSync(registry, JSON.stringify({ jobs: [job] }));
         assert.equal((await run()).status, 'started');
       } finally {
