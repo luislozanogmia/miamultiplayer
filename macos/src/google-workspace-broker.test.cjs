@@ -127,14 +127,15 @@ async function fixture(t, fetchImpl, options = {}) {
     return response.json();
   };
   await request("/credentials", { ...credentials, client_secret: "fixture-secret" });
-  return { root, request, run: (args, cwd) => request("/run", { args, ...(cwd ? { cwd } : {}) }) };
+  return { root, broker, request, run: (args, cwd) => request("/run", { args, ...(cwd ? { cwd } : {}) }) };
 }
 
-test("all 26 allowed Google operations have fixed REST methods and encoded resource paths", () => {
+test("all 27 allowed Google operations have fixed REST methods and encoded resource paths", () => {
   const methods = [
     ["gmail users getProfile", "GET", "gmail.googleapis.com/gmail/v1/users/me/profile", { userId: "me" }],
     ["gmail users messages list", "GET", "gmail.googleapis.com/gmail/v1/users/me/messages", { userId: "me" }],
     ["gmail users messages get", "GET", "gmail.googleapis.com/gmail/v1/users/me/messages/message_fixture", { userId: "me", id: "message_fixture" }],
+    ["gmail users threads get", "GET", "gmail.googleapis.com/gmail/v1/users/me/threads/thread_fixture", { userId: "me", id: "thread_fixture" }],
     ["gmail users messages send", "POST", "gmail.googleapis.com/gmail/v1/users/me/messages/send", { userId: "me" }],
     ["gmail users messages modify", "POST", "gmail.googleapis.com/gmail/v1/users/me/messages/message_fixture/modify", { userId: "me", id: "message_fixture" }],
     ["gmail users drafts create", "POST", "gmail.googleapis.com/gmail/v1/users/me/drafts", { userId: "me" }],
@@ -159,7 +160,7 @@ test("all 26 allowed Google operations have fixed REST methods and encoded resou
     ["slides presentations create", "POST", "slides.googleapis.com/v1/presentations", {}],
     ["slides presentations batchUpdate", "POST", "slides.googleapis.com/v1/presentations/slides_fixture:batchUpdate", { presentationId: "slides_fixture" }],
   ];
-  assert.equal(methods.length, 26);
+  assert.equal(methods.length, 27);
   for (const [operation, method, endpoint, params] of methods) {
     const request = buildGoogleRequest({ args: [...operation.split(" "), "--params", JSON.stringify(params),
       ...(method === "GET" ? [] : ["--json", '{"fixture":"body"}'])] });
@@ -393,4 +394,55 @@ test("a rejected credential save does not permanently block later valid stored-a
   promises.rename = original;
   t.after(() => { promises.rename = original; });
   const status = await f.run(["auth", "status"]); assert.equal(status.code, 0);
+});
+
+test("personal Workspace connector reads a delegated thread and creates only a draft through the broker", async t => {
+  const { createGoogleAccountConnector } = require("../../backend/google-account-connector");
+  const { createGoogleDelegationAdapter } = require("../../backend/delegation-google");
+  const email = "qa@example.invalid", threadId = "thread_fixture", revision = "fixture-revision";
+  const calls = [];
+  const { broker } = await fixture(t, async (url, options) => {
+    if (String(url) === "https://oauth2.googleapis.com/token") return tokenResponse();
+    const target = new URL(url);
+    assert.equal(target.origin, "https://gmail.googleapis.com");
+    if (target.pathname.endsWith("/profile")) return jsonResponse({ emailAddress: email });
+    calls.push([options.method, target.pathname, target.searchParams.get("format")]);
+    if (target.pathname.endsWith("/threads/" + threadId)) {
+      if (target.searchParams.get("format") === "metadata")
+        assert.equal(target.searchParams.get("metadataHeaders"), "Message-ID");
+      return jsonResponse({ id: threadId, messages: [{ id: "original", threadId, payload: {
+        headers: [{ name: "Message-ID", value: "<original@example.invalid>" }],
+        mimeType: "text/plain", body: { data: Buffer.from("synthetic").toString("base64url") },
+      } }] });
+    }
+    assert.equal(target.pathname, "/gmail/v1/users/me/drafts");
+    assert.equal(JSON.parse(options.body).message.threadId, threadId);
+    return jsonResponse({ id: "draft", message: { id: "reply" } });
+  });
+  let draft;
+  const connector = createGoogleAccountConnector({
+    env: { HERMES_GWS_BIN: "/usr/local/bin/gwscli", MIA_GOOGLE_BROKER_URL: broker.url,
+      MIA_GOOGLE_BROKER_RUN_TOKEN: broker.runToken, MIA_GOOGLE_BROKER_ADMIN_TOKEN: broker.adminToken },
+    fsImpl: { existsSync: file => file === "/usr/local/bin/gwscli" },
+    binding: { currentOwner: () => email, read: () => ({ owner: email, googleEmail: email, revision }) },
+    bindDelegatedDraft: fn => { draft = fn; },
+    runProcess: () => assert.fail("unexpected raw CLI invocation"),
+  });
+  const adapter = createGoogleDelegationAdapter({ ownerEmail: email, connectorFor: () => connector });
+  const auth = { mailboxEmail: email, connectionRevision: revision,
+    resourceRefs: ["mailbox:" + email, "thread:" + threadId, "recipient:" + email] };
+  const guard = async () => ({ timeoutMs: 5000 });
+  const read = await adapter.prepare({ operation: "google.mail.read_thread", input: { threadId } }, auth);
+  assert.equal((await read.run(guard)).messages[0].body, "synthetic");
+  const write = await adapter.prepare({ operation: "google.mail.create_draft",
+    input: { threadId, to: [email], subject: "Test", body: "Fixture" } }, auth);
+  const receipt = await write.run(guard, raw => draft({ threadId, raw }, {
+    beforeProvider: guard, expectedConnectionRevision: revision, expectedMailboxEmail: email,
+  }));
+  assert.equal(receipt.draftId, "draft");
+  assert.deepEqual(calls, [
+    ["GET", "/gmail/v1/users/me/threads/thread_fixture", "full"],
+    ["GET", "/gmail/v1/users/me/threads/thread_fixture", "metadata"],
+    ["POST", "/gmail/v1/users/me/drafts", null],
+  ]);
 });

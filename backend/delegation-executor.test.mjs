@@ -962,3 +962,18 @@ test("a mail outage cannot give the replacement harness mailbox access", async (
   assert.equal(catalog.mailboxEmail, null);
   assert.deepEqual(catalog.capabilities.map(c => c.id), ["research.arxiv"]);
 });
+
+test("private desktop worker advertises the assigned member while named accounts must match", async t => {
+  const { resolveWorkerOwner } = require("./delegation-executor");
+  const local = "local-user@localhost", member = "owner@example.invalid";
+  const ownerEmail = resolveWorkerOwner(member, local, local);
+  assert.equal(ownerEmail, member);
+  assert.equal(resolveWorkerOwner(undefined, member, null), member);
+  assert.throws(() => resolveWorkerOwner(undefined, local, local), /forbidden/);
+  assert.throws(() => resolveWorkerOwner("another@example.invalid", member, local), /forbidden/);
+  assert.throws(() => resolveWorkerOwner(member, local, null), /forbidden/);
+  const f = fixture(t);
+  f.job.authorization.ownerEmail = local;
+  assert.equal((await f.executor.execute(f.job, f.check)).errorCode, "grant_stale");
+  assert.deepEqual(f.calls, []);
+});

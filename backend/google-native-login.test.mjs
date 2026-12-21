@@ -220,3 +220,24 @@ test('pinned gws decrypts native-login credentials in an isolated fixture profil
   assert.equal(result.status, 0, 'gws could not decrypt fixture profile');
   assert.deepEqual(JSON.parse(result.stdout), credentials);
 });
+
+test('cloud login keeps the authorization URL inside the personal browser and rejects foreign callbacks', async () => {
+  const {runInNewContext} = await import('node:vm');
+  const source = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const start = source.indexOf('async function startPersonalGoogleLogin(');
+  const calls = [];
+  const context = {URL, MIAOS_LOCAL_PROFILE:true, process:{env:{MIA_CONTAINER_APP:'/app'}},
+    browserViewer:{available:()=>true,call:async method=>{calls.push(method);return {ok:true};}}};
+  const launch = runInNewContext(source.slice(start,source.indexOf('async function googleAccountStartHandler',start))+'\nstartPersonalGoogleLogin',context);
+  const auth = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  auth.search = new URLSearchParams({state:'fixture',code_challenge:'fixture',code_challenge_method:'S256',redirect_uri:'http://127.0.0.1:12345/callback'});
+  const connector = {start:async()=>({authorizationUrl:auth.href,authorizationProof:'fixture',state:'awaiting_approval'})};
+  const result = await launch(connector);
+  assert.deepEqual({...result},{state:'awaiting_approval',openedInMia:true});
+  assert.deepEqual(calls,['new','navigate']);
+  auth.searchParams.set('redirect_uri','https://example.org/callback');
+  await assert.rejects(launch(connector),/Invalid Google/);
+  assert.equal(calls.length,2);
+  context.process.env = {};
+  assert.equal((await launch(connector)).authorizationUrl,auth.href);
+});

@@ -17,7 +17,7 @@ const GOOGLE_ACCESS_POLICY = Object.freeze({
 });
 
 // A grant must hold these to count as connected. They are the narrowest
-// useful read/write scopes supported by the official gws browser login. Some
+// useful read/write scopes for Mia’s Google integration. Some
 // Google write scopes also technically authorize a delete method, so the
 // command allowlist below is the enforceable boundary: delete/trash/clear
 // methods never reach gws.
@@ -89,6 +89,14 @@ function executableOnPath(name, env = process.env, fsImpl = fs) {
 
 function resolveRuntime(env = process.env, fsImpl = fs) {
   const gwsBin = String(env.HERMES_GWS_BIN || executableOnPath('gws', env, fsImpl) || '');
+  // gwscli has a different command grammar and credential store. Only the
+  // broker can service Mia's operation format when the official CLI is installed.
+  if (/^gwscli(?:\.exe)?$/i.test(path.basename(gwsBin))
+      && (!/^http:\/\/127\.0\.0\.1:\d+$/.test(env.MIA_GOOGLE_BROKER_URL || '')
+        || ![env.MIA_GOOGLE_BROKER_RUN_TOKEN, env.MIA_GOOGLE_BROKER_ADMIN_TOKEN]
+          .every(token => /^[A-Za-z0-9_-]{43}$/.test(token || '')))) {
+    return { available: false, gwsBin };
+  }
   return { available: Boolean(gwsBin && fileExists(gwsBin, fsImpl)), gwsBin };
 }
 
