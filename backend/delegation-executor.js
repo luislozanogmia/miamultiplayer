@@ -64,11 +64,16 @@ function legacyBinding(job) {
 function createDelegationExecutor({
   ownerEmail,
   adapter,
+  provider,
   journal,
   dispatchDelegatedDraft,
   now = () => Date.now(),
   runtimeGeneration = randomBytes(24).toString("hex"),
 }) {
+  // Only registered non-mail operations may be replaced by a harness.
+  const extensions = (provider?.catalog() ?? []).filter(item =>
+    ["research.arxiv", "compute.title_model"].includes(item.id));
+  const handles = id => extensions.some(item => item.id === id && item.availability === "available");
   function validate(job) {
     const { request: r, context: c, authorization: a } = job || {};
     if (
@@ -115,9 +120,7 @@ function createDelegationExecutor({
     )
       error("grant_stale");
     if (
-      !["google.mail.read_thread", "google.mail.create_draft"].includes(
-        r.operation,
-      ) ||
+      (!handles(r.operation) && !["google.mail.read_thread", "google.mail.create_draft"].includes(r.operation)) ||
       !Array.isArray(a.capabilities) ||
       !a.capabilities.includes(r.operation)
     )
@@ -144,7 +147,21 @@ function createDelegationExecutor({
       error("budget_exceeded");
   }
   return {
-    catalog: async () => ({ ...(await adapter.catalog()), runtimeGeneration }),
+    async catalog() {
+      let mail;
+      try { mail = await adapter.catalog(); }
+      catch (err) {
+        if (!extensions.length) throw err;
+        // Withdraw mail access on connector faults while keeping research available.
+        mail = { mailboxEmail: null };
+      }
+      if (!extensions.length) return { ...mail, runtimeGeneration };
+      if (!mail.mailboxEmail) return {
+        ownerEmail, mailboxEmail: null, runtimeGeneration,
+        connectionRevision: "research-v1", capabilities: extensions,
+      };
+      return { ...mail, runtimeGeneration, capabilities: [...mail.capabilities, ...extensions] };
+    },
     async execute(claim, revalidate) {
       let writeIntent = false;
       try {
@@ -168,6 +185,19 @@ function createDelegationExecutor({
           validate(job);
         }
         await check();
+        if (handles(request.operation)) {
+          if (!isDeepStrictEqual(request.resourceRefs, ["project:research"]) ||
+              !isDeepStrictEqual(authorization.resourceRefs, request.resourceRefs)) error("forbidden");
+          const b = request.budget;
+          const deadline = Math.min(started + b.maxDurationSeconds * 1000, Date.parse(authorization.expiresAt));
+          const remaining = deadline - now();
+          if (b.maxDurationSeconds > 30 || b.maxToolCalls !== 1 || remaining <= 0) error("budget_exceeded");
+          const signal = AbortSignal.timeout(remaining);
+          const result = await provider.execute(request.operation, structuredClone(request.input), signal);
+          await check();
+          if (signal.aborted || now() >= deadline) error("budget_exceeded");
+          return success(result);
+        }
         let old;
         try {
           old = journal.read(job.id);
