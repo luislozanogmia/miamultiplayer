@@ -1145,7 +1145,8 @@ async function startLocalBackend(exactPort = null) {
     // Packaged apps do not persist backend stdout/stderr, which may include
     // user content or provider diagnostics. Local development keeps the
     // owner-only, redacted live log used by the Development menu.
-    stdio: app.isPackaged ? ["pipe", "ignore", "ignore"] : ["pipe", "pipe", "pipe"],
+    stdio: [...(app.isPackaged ? ["pipe", "ignore", "ignore"] : ["pipe", "pipe", "pipe"]),
+      ...(process.env.MIA_FULL_BROWSER_DIR ? ["ipc"] : [])],
   });
   sendProcessSecrets(child, {
     MIA_GOOGLE_AUTH_OPEN_SECRET: googleAuthOpenSecret,
@@ -2233,6 +2234,9 @@ function createWindow() {
         log: desktopLog,
       }),
       resolveActor: sessionId => resolveBrowserActor(window, sessionId),
+      onDisplayEvent: process.env.MIA_FULL_BROWSER_DIR ? event => {
+        if (backendProcess?.connected) backendProcess.send({ type: "display.event", event }, () => {});
+      } : null,
       appRequest: (pathname, request) => desktopAppRequest(window, pathname, request),
       onClerkAuthCallback: receiveAuthCallback,
       // A notification Mia caught from a site the person allowed. For now it
@@ -2462,6 +2466,31 @@ function viewerTokenMatches(value) {
   return given.length === expected.length && crypto.timingSafeEqual(given, expected);
 }
 
+let displayRequestId = 0;
+function displayLookup(op, session) {
+  const child = backendProcess;
+  if (!child?.connected) return Promise.reject(new Error("Display backend unavailable"));
+  const id = ++displayRequestId;
+  return new Promise((resolve, reject) => {
+    const finish = result => {
+      clearTimeout(timer);
+      child.off("message", answer);
+      child.off("disconnect", failed);
+      if (result && backendProcess === child) resolve(result);
+      else reject(new Error("Display lookup refused"));
+    };
+    const failed = () => finish(null);
+    const answer = msg => {
+      if (msg?.type === "display.answer" && msg.id === id) finish(msg.result);
+    };
+    const timer = setTimeout(failed, 3000);
+    child.on("message", answer);
+    child.once("disconnect", failed);
+    try { child.send({ type: "display.lookup", id, op, session }, error => { if (error) failed(); }); }
+    catch (_) { failed(); }
+  });
+}
+
 // Asks the backend which bot a Ghost request's Hermes session belongs to,
 // through the signed-in app session. Each command verifies the live run, so a
 // completed run cannot retain access through an old desktop cache entry.
@@ -2476,22 +2505,30 @@ async function resolveBrowserActor(window, sessionId) {
   try {
     if (!backendUrl) throw unavailable("no backend");
     if (!window || window.isDestroyed()) throw unavailable("no app window");
-    let response;
-    try {
-      const url = new URL("/api/browser/actor", backendUrl);
-      url.searchParams.set("session", sessionId);
-      response = await window.webContents.session.fetch(url.href, {
-        credentials: "include",
-        redirect: "error",
-        headers: { Origin: new URL(backendUrl).origin },
-        signal: AbortSignal.timeout(3000),
-      });
-    } catch (error) {
-      throw unavailable(error && error.name === "TimeoutError" ? "backend took over 3s" : `request failed (${(error && error.name) || "error"})`);
-    }
-    if (!response.ok) throw unavailable(`backend answered ${response.status}`);
     let body;
-    try { body = await response.json(); } catch (_) { throw unavailable("backend answer was not JSON"); }
+    if (typeof process !== "undefined" && process.env.MIA_FULL_BROWSER_DIR) {
+      try {
+        body = await displayLookup("actor", sessionId);
+        if (body?.actor?.kind === "bot") desktopLog("Display verified live bot run");
+      }
+      catch (_) { throw unavailable("private display lookup failed"); }
+    } else {
+      let response;
+      try {
+        const url = new URL("/api/browser/actor", backendUrl);
+        url.searchParams.set("session", sessionId);
+        response = await window.webContents.session.fetch(url.href, {
+          credentials: "include",
+          redirect: "error",
+          headers: { Origin: new URL(backendUrl).origin },
+          signal: AbortSignal.timeout(3000),
+        });
+      } catch (error) {
+        throw unavailable(error && error.name === "TimeoutError" ? "backend took over 3s" : `request failed (${(error && error.name) || "error"})`);
+      }
+      if (!response.ok) throw unavailable(`backend answered ${response.status}`);
+      try { body = await response.json(); } catch (_) { throw unavailable("backend answer was not JSON"); }
+    }
     const found = body && body.actor;
     if (!found) throw unavailable(`backend knows no live run for this session${body && body.reason ? ` (${String(body.reason).slice(0, 40)})` : ""}`);
     // The workspace the run belongs to; the browser acts only in that one.
@@ -2531,6 +2568,14 @@ async function startGhostBridge() {
     log: message => desktopLog(message),
   });
   try {
+    if (process.env.MIA_FULL_BROWSER_DIR && backendProcess?.connected) {
+      try {
+        const context = await displayLookup("restore");
+        await nativeBrowser.viewer("context", context);
+        desktopLog(`Display restored with ${context.bots.length} browser agents`);
+      }
+      catch (_) { desktopLog("Display awaiting signed-in workspace"); }
+    }
     const address = await ghostBridge.start();
     desktopLog(`Ghost browser bridge listening socket=${address.socketPath || "none"} tcp=${address.tcpPort || "none"}`);
   } catch (error) {

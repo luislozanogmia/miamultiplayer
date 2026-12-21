@@ -183,6 +183,7 @@
   // resumed bot is mid-command), it keeps trying; until then the browser
   // itself refuses shared browsing and other workspaces' bots.
   function syncBrowserWorkspace(attempt){
+    if(window.miaDesktop && window.miaDesktop.browserDisplay) return;
     var browser = window.miaDesktop && window.miaDesktop.browser;
     if(!browser || typeof browser.command !== 'function') return;
     var key = activeWorkspaceKey;
@@ -202,6 +203,10 @@
     // Each workspace has its own browser tabs; the browser swaps them first,
     // and stays put while a bot is still working in a page.
     var browser = window.miaDesktop && window.miaDesktop.browser;
+    if(!browser && window.miaNativeBrowser){
+      syncCloudBrowser(key).then(go, function(){ showToast('The browser could not switch workspace. Try again.'); });
+      return true;
+    }
     if(!browser || typeof browser.command !== 'function') return go();
     // Switch only once the browser has: a company must never open on top of
     // another workspace's tabs.
@@ -3326,6 +3331,9 @@
       // fields in chatWs.allAgents. Keep the complete API records separately
       // so durable configuration such as automation is never lost.
       syncChatBotRecords(agents);
+      if(!window.miaDesktop && !document.hidden && window.miaNativeBrowser && results.every(function(item){ return item.status === 200; })){
+        syncCloudBrowser(activeWorkspaceKey).catch(function(){});
+      }
       return agents;
     }).catch(function(){ return []; });
   }
@@ -9007,7 +9015,7 @@
     overlay.hidden = !localBrowserState.open;
     overlay.setAttribute('aria-hidden', localBrowserState.open ? 'false' : 'true');
     overlay.classList.toggle('open', localBrowserState.open);
-    if(window.miaNativeBrowser){ window.miaNativeBrowser.render(localBrowserState.open); syncBrowserSuggestNext(); return; }
+    if(window.miaNativeBrowser){ renderBrowserSurface(localBrowserState.open); syncBrowserSuggestNext(); return; }
     if(empty) empty.hidden = true;
     if(blocked) blocked.hidden = false;
     var blockedTitle = el('#localBrowserBlockedTitle');
@@ -9111,7 +9119,13 @@
   // assigned to the bot when it has none yet.
   function openBrowserForBot(botId){
     var browser = window.miaDesktop && window.miaDesktop.browser;
-    if(!browser || !browser.command){ followBrowserTab(null); return; }
+    if(!browser || !browser.command){
+      if(window.miaNativeBrowser && cloudOpening){
+        var opening = cloudOpening;
+        opening.then(function(){ if(cloudOpening === opening) return cloudChatCommand({operation:'open', botId:botId}); }).catch(function(){ showToast('Could not open this bot’s tabs.'); });
+      } else followBrowserTab(null);
+      return;
+    }
     var bot = browserBotRecord(botId);
     browser.command({ action: 'state' }).then(function(state){
       var tab = botBrowserTab(state, botId);
@@ -10740,6 +10754,112 @@
   // changes, so picking another chat by hand sticks until then.
   var browserFollowKey = '';
   var browserFollowState = null;
+  function syncCloudBrowser(key){
+    return api('/api/browser-view/workspace', {method:'POST', headers:{'X-MiaOS-Workspace':key}, body:{}}).then(function(res){
+      if(res.status !== 200) throw Error('Browser workspace unavailable');
+      return res.data;
+    });
+  }
+  var cloudOpening = null, cloudEvents = null, cloudRunning = '', displayRunningIds = [];
+  function cloudChatCommand(body){
+    return api('/api/browser-view/chat', {method:'POST', body:body}).then(function(res){
+      if(res.status !== 200) throw Error('Browser chat unavailable');
+      return res.data;
+    });
+  }
+  function updateCloudRunning(){
+    if(!cloudEvents || document.hidden) return;
+    var ids = (chatWs.botRecords || []).map(function(b){ return b.id; }).concat(['mia'])
+      .filter(function(id){ return browserBotRunningTasks(id).length; });
+    var value = JSON.stringify(ids);
+    if(cloudRunning === value) return;
+    cloudRunning = value;
+    cloudChatCommand({operation:'running', ids:ids}).catch(function(){ cloudRunning = ''; });
+  }
+  function closeCloudChat(){
+    if(cloudEvents) cloudEvents.close();
+    cloudEvents = null;
+    cloudRunning = '';
+  }
+  function connectCloudChat(){
+    if(document.hidden || !localBrowserState.open || !cloudOpening || window.miaDesktop || cloudEvents) return;
+    var key = activeWorkspaceKey;
+    var controller = new AbortController();
+    var events = cloudEvents = { close:function(){ controller.abort(); } };
+    cloudRunning = '';
+    updateCloudRunning();
+    function receive(change){
+      if(cloudEvents !== events || document.hidden || change.key !== activeWorkspaceKey) return;
+      if(change.operation === 'selection'){
+        if(leaveBrowserAfterLastTab(change)) return;
+        if(chatWs.activeKind === 'agent-setup'){
+          if(!change.botId) return;
+          browserFollowKey = '';
+        }
+        if(!change.activeId || (!change.botId && !change.groupId)) return;
+        followBrowserTab({activeId:change.activeId, tabs:[{id:change.activeId, groupId:change.groupId}],
+          groups:[{id:change.groupId,botId:change.botId}]});
+        return;
+      }
+      function answer(details){
+        if(key === activeWorkspaceKey) cloudChatCommand(Object.assign({operation:'answer', id:change.id}, details)).catch(function(){ showToast('Browser action expired.'); });
+      }
+      if(change.operation === 'setup'){
+        browserFollowKey = '';
+        window.miaBrowserAgents.startBotSetup(function(bot){
+          if(key === activeWorkspaceKey) syncCloudBrowser(key).then(function(){ answer({botId:bot.botId}); });
+        });
+      } else if(change.operation === 'takeOver' || change.operation === 'stop'){
+        stopBrowserBot(change.botId, change.operation === 'takeOver' ? 'take-over' : undefined, change.page)
+          .then(function(stopped){ answer({stopped:stopped}); },function(){ answer({stopped:false}); });
+      }
+    }
+    function listen(){
+      if(cloudEvents !== events || document.hidden || key !== activeWorkspaceKey) return;
+      api('/api/browser-view/chat', {method:'POST', body:{operation:'listen'}, signal:controller.signal}).then(function(result){
+        if(cloudEvents !== events) return;
+        if(result.status !== 200 || !Array.isArray(result.data.events)) throw Error('Browser events unavailable');
+        result.data.events.forEach(receive);
+        listen();
+      }).catch(function(){ if(cloudEvents === events) setTimeout(listen, 1500); });
+    }
+    listen();
+  }
+  document.addEventListener('visibilitychange', function(){
+    if(document.hidden) closeCloudChat();
+    else if(!window.miaDesktop && localBrowserState.open && cloudOpening){
+      syncCloudBrowser(activeWorkspaceKey).then(connectCloudChat).catch(function(){});
+    }
+  });
+  window.addEventListener('pagehide', closeCloudChat);
+  function renderBrowserSurface(open){
+    if(window.miaDesktop || !open){
+      cloudOpening = null;
+      closeCloudChat();
+      window.miaNativeBrowser.render(open);
+      return;
+    }
+    if(cloudOpening) return;
+    var key = activeWorkspaceKey;
+    var pending = cloudOpening = syncCloudBrowser(key);
+    pending.then(function(initial){
+      if(cloudOpening === pending && key === activeWorkspaceKey && localBrowserState.open){
+        if(initial.display === false){
+          closeLocalBrowser();
+          showToast('The browser is unavailable on this installation.');
+          return;
+        }
+        seenLastTabCloses = Number(initial.lastTabCloses) || 0;
+        connectCloudChat();
+        window.miaNativeBrowser.render(true);
+      }
+    }, function(){
+      if(cloudOpening !== pending) return;
+      cloudOpening = null;
+      showToast('Waiting for your browser workspace.');
+      setTimeout(function(){ if(localBrowserState.open && !document.hidden) renderBrowserSurface(true); }, 2000);
+    });
+  }
   function browserBotRecord(botId){
     return (chatWs.botRecords || []).filter(function(record){ return String(record.id) === String(botId); })[0] || null;
   }
@@ -10773,6 +10893,7 @@
       }
       return;
     }
+    if(window.miaDesktop && window.miaDesktop.browserDisplay) return;
     if(!browserState || !localBrowserState.open || !document.body.classList.contains('browser-collab-mode')) return;
     var tab = (browserState.tabs || []).filter(function(t){ return t.id === browserState.activeId; })[0];
     if(!tab) return;
@@ -17346,7 +17467,7 @@
     renderChatTabs();
     var header = el('#channelHeader');
     if(!header) return;
-    if(inHubRoom()){
+    if(inHubRoom() && chatWs.activeKind !== 'agent-setup'){
       header.style.display=chatWs.activeRoomId?'flex':'none';
       var hubRoom=chatWs.activeRoomId && chatRoomState(chatWs.activeRoomId) || {};
       var botCount=(hubRoom.hubBots||[]).filter(function(bot){return !!bot.published;}).length, userCount=(hubRoom.hubMembers||[]).length;
@@ -17600,7 +17721,7 @@
   }
 
   function renderDeptAgentSelector(){
-    if(inHubRoom()){
+    if(inHubRoom() && chatWs.activeKind !== 'agent-setup'){
       setComposerBoundState(!!chatWs.activeRoomId && chatWs.configured!==false);
       // Attach, Google Drive, dictation and the model menu work the same as in
       // Solo. A Drive file is shared as a link chip; each teammate opens it with
@@ -20168,6 +20289,7 @@
   // thread (chatMsgHtml/renderChatThread), which is handled by native events,
   // not this app-wide data refresh.
   function renderLiveViews(){
+    if(typeof updateCloudRunning === 'function') updateCloudRunning();
     refreshAgentsView();
     if(el('#chatPinned')) renderChatSidebar();
     if(el('#chatDeptAgents')) renderDeptAgentSelector();
@@ -21662,7 +21784,7 @@
   // most recently, so you can watch it without hunting through the strip.
   function activeBotTabsAvailable(conversation){
     var browser = window.miaDesktop && window.miaDesktop.browser;
-    return !!(browser && browser.command && conversation && conversation.type === 'bot' && conversation.metadata && conversation.metadata.botId);
+    return !!(((browser && browser.command) || (!window.miaDesktop && window.miaNativeBrowser)) && conversation && conversation.type === 'bot' && conversation.metadata && conversation.metadata.botId);
   }
   function botBrowserTab(state, botId){
     if(!state || !botId) return null;
@@ -21678,6 +21800,20 @@
     var conversation = (chatWs.nativeConversations || []).filter(function(c){ return c.id === chatWs.activeRoomId; })[0];
     var botId = conversation && conversation.metadata && conversation.metadata.botId;
     var browser = window.miaDesktop && window.miaDesktop.browser;
+    if(botId && !browser && window.miaNativeBrowser){
+      var key = activeWorkspaceKey;
+      syncCloudBrowser(key).then(function(){ return api('/api/browser-view/state'); }).then(function(result){
+        if(key !== activeWorkspaceKey || activeChatBotId() !== botId) return;
+        if(result.status !== 200) throw Error('Unavailable');
+        if(!(result.data.groups || []).some(function(group){ return group.botId === botId; })){
+          showToast('This bot has no browser tabs yet.');
+          return;
+        }
+        if(!localBrowserState.open) openWebBrowserTool({forActiveBot:true});
+        else openBrowserForBot(botId);
+      }).catch(function(){ showToast('Could not reach the browser.'); });
+      return;
+    }
     if(!botId || !browser) return;
     browser.command({ action: 'state' }).then(function(state){
       var tab = botBrowserTab(state, botId);
@@ -23789,6 +23925,30 @@
   // This dedicated display belongs to the remote browser. Keep the desktop
   // browser open even if the surrounding chat renderer changes routes.
   if(window.miaDesktop && window.miaDesktop.browserDisplay){
+    var agents = window.miaBrowserAgents;
+    function askChat(operation, botId, page){
+      return window.miaDesktop.browser.command({action:'displayAgent', operation:operation, botId:botId, page:page, workspace:activeWorkspaceKey});
+    }
+    agents.isRunning = function(botId){ return displayRunningIds.indexOf(botId) !== -1; };
+    agents.stopQuietly = function(id){ return askChat('stop', id).then(function(value){ return value === true; }); };
+    agents.takeOver = function(id,page){ return askChat('takeOver', id, page).then(function(value){ return value === true; }); };
+    agents.startBotSetup = function(done){
+      agentSetup.onCreated = done;
+      askChat('setup').then(function(bot){
+        if(agentSetup.onCreated !== done) return;
+        agentSetup.onCreated = null;
+        if(bot && bot.botId) done(bot);
+      });
+    };
+    function acceptDisplayRoster(state){
+      if(state && Array.isArray(state.displayBots)){
+        chatWs.botRecords = state.displayBots;
+        displayRunningIds = state.displayRunning || [];
+        activeWorkspaceKey = state.workspace;
+      }
+    }
+    window.miaDesktop.browser.onState(acceptDisplayRoster);
+    window.miaDesktop.browser.command({action:'state'}).then(acceptDisplayRoster).catch(function(){});
     document.documentElement.classList.add('browser-display');
     localBrowserState.open = true;
     document.body.classList.add('browser-collab-mode');

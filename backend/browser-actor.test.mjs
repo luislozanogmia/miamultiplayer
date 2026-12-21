@@ -365,3 +365,37 @@ test('a card Mia posts in another chat can be approved only by the person who as
   readable = false;
   assert.equal(findCard({}, 'e1', 'owner'), null, 'someone who left the chat cannot approve from it');
 });
+
+test('personal display resolves only its linked owner and projects a minimal workspace roster', () => {
+  const source = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const { context, sessions } = route();
+  const owner = 'owner@example.test';
+  let listener, linked = true, reply;
+  Object.assign(context, {
+    MIAOS_LOCAL_PROFILE: true, MIAOS_CLERK_AUTH: true, MIAOS_NO_AUTH: false,
+    DEFAULT_OWNER: owner, LOCAL_PROFILE_PRINCIPAL: owner, browserViewerToken: 'test',
+    credentialEmail: () => owner, clerkAccountProfile: () => linked ? { subject: 'test' } : null,
+    process: { connected: true, env: { MIA_FULL_BROWSER_DIR: 'test' },
+      on: (_, fn) => { listener = fn; }, send: message => { reply = JSON.parse(JSON.stringify(message)); } },
+    db: { getMeta: () => 'multiplayer_test', loadAll: () => [
+      { id: 'bot-a', name: 'A', instructions: 'private' }, { id: 'bot-b', status: 'paused' }, { id: 'solo' },
+    ] },
+    botReachable: (bot, req) => req.userEmail === owner && req.headers['x-miaos-workspace'] === 'multiplayer_test' && bot.id !== 'solo',
+  });
+  vm.runInNewContext(source.slice(source.indexOf('function displayOwner()'), source.indexOf('const displayChats =')), context);
+  const lookup = (op, session) => {
+    listener({ type: 'display.lookup', id: 1, op, session, owner: 'other@example.test' });
+    return reply.result;
+  };
+  assert.deepEqual(lookup('restore'), { key: 'multiplayer_test', bots: [{ id: 'bot-a', name: 'A' }] });
+  const run = { companyId: 'team', conversationId: 'live', botId: 'bot-a', agentName: 'A', browserActiveUntil: Date.now() + 60000 };
+  sessions.set('real-run', run);
+  assert.equal(lookup('actor', 'real-run').actor.botId, 'bot-a');
+  run.browserActiveUntil = 0;
+  assert.equal(lookup('actor', 'real-run').reason, 'run_ended');
+  assert.equal(lookup('actor', 'missing').actor, null);
+  assert.equal(lookup('unrecognized'), null);
+  linked = false;
+  assert.equal(lookup('restore'), null);
+  assert.equal(lookup('actor', 'real-run'), null);
+});

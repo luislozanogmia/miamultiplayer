@@ -644,3 +644,47 @@ test('your Settings display name is sent once to each team, and teammates show b
   assert.match(source, /hubChat\.members\.forEach\(function\(member\)\{ mergeUserProfile\(member\.email, \{displayName: member\.display_name\}\); \}\);/);
   assert.match(source, /people\.forEach\(function\(row\)\{ if\(!hubMember\(row\.author_id\)\) mergeUserProfile\(row\.author_email, \{displayName: row\.author_name\}\); \}\);/);
 });
+
+test('web workspace switches without a display, but waits for a configured display to accept', async () => {
+  const source = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
+  const server = readFileSync(new URL('../backend/server.js', import.meta.url), 'utf8');
+  const routeStart = server.indexOf("app.post('/api/browser-view/workspace'");
+  const routeEnd = server.indexOf('\n});', routeStart);
+  let handler, owner = null, busy = false;
+  const env = {};
+  vm.runInNewContext(server.slice(routeStart, routeEnd + 4), {
+    app: { post: (_, _auth, fn) => { handler = fn; } }, requireInteractiveAuth() {},
+    process: { env }, MIAOS_NO_AUTH: false, displayOwner: () => owner,
+    displayContext: key => ({ key }), browserViewer: { call: async (_, context) => {
+      if (busy) throw Error('busy');
+      return context;
+    } },
+    db: { getMeta: () => 'solo' }, conn: {}, displayWorkspaceMeta: 'workspace',
+  });
+  const switches = [], failures = [];
+  const context = {
+    window: { miaNativeBrowser: {} }, WORKSPACE_OPTIONS: { solo: {} }, activeWorkspaceKey: 'multiplayer_test',
+    activateWorkspace: key => switches.push(key), showToast: message => failures.push(message),
+    api: async (_, opts) => {
+      const res = { status: code => { res.code = code; return res; },
+        sendStatus: status => ({ status }), json: data => ({ status: res.code || 200, data }) };
+      await Promise.resolve();
+      return handler({ userEmail: 'user', headers: { 'x-miaos-workspace': opts.headers['X-MiaOS-Workspace'] } }, res);
+    },
+  };
+  context.syncCloudBrowser = sourceFunction(source, 'syncCloudBrowser', context);
+  const change = sourceFunction(source, 'switchWorkspace', context);
+  const attempt = async () => { change('solo'); await new Promise(resolve => setImmediate(resolve)); };
+  await attempt();
+  assert.deepEqual(switches, ['solo']);
+  env.MIA_FULL_BROWSER_DIR = 'configured';
+  await attempt();
+  owner = 'user';
+  busy = true;
+  await attempt();
+  assert.equal(failures.length, 2);
+  assert.deepEqual(switches, ['solo']);
+  busy = false;
+  await attempt();
+  assert.deepEqual(switches, ['solo', 'solo']);
+});
