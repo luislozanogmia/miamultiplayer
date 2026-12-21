@@ -85,6 +85,7 @@ function fixture(t, options = {}) {
         limits,
       ),
     now: options.now,
+    provider: options.provider,
     runtimeGeneration: "a".repeat(48),
   });
   const context = {
@@ -903,4 +904,61 @@ test("draft validation rejects malformed mailboxes and unsafe text before provid
     }), { code: "invalid_request" });
     assert.deepEqual(f.calls, []);
   }
+});
+
+test("research checks owner scope and budget and revalidates after a replacement provider runs", async t => {
+  let calls = 0;
+  const id = "research.arxiv";
+  const provider = {
+    catalog: () => [{ id, availability: "available" }],
+    async execute(operation, input, signal) {
+      calls++;
+      assert.equal(operation, id);
+      assert.deepEqual(input, { query: "attention" });
+      assert.equal(signal.aborted, false);
+      return { papers: [], terms: [], python: "fixture" };
+    },
+  };
+  const f = fixture(t, { provider });
+  const { request, authorization } = f.job;
+  Object.assign(request, { operation: id, input: { query: "attention" },
+    budget: { maxDurationSeconds: 15, maxCostMicros: 0, maxToolCalls: 1 } });
+  authorization.capabilities = [id];
+  assert.equal((await f.executor.execute(f.job, f.check)).errorCode, "forbidden");
+  request.resourceRefs = authorization.resourceRefs = ["project:research"];
+  request.budget.maxToolCalls = 2;
+  assert.equal((await f.executor.execute(f.job, f.check)).errorCode, "budget_exceeded");
+  assert.equal(calls, 0);
+  request.budget.maxToolCalls = 1;
+  let checked = 0;
+  const result = await f.executor.execute(f.job, () => ++checked === 1 ? f.check() : { allowed: false });
+  assert.equal(result.errorCode, "grant_stale");
+  assert.equal(result.result, undefined);
+  assert.equal(calls, 1);
+  assert.equal((await f.executor.execute(f.job, f.check)).state, "succeeded");
+  assert.deepEqual(f.calls, []);
+});
+
+test("research never forwards caller code or malformed queries", async () => {
+  const { createResearchProvider } = require("./delegation-research");
+  let calls = 0;
+  const p = createResearchProvider({ fetchImpl: () => { calls++; } });
+  for (const [id, input] of [
+    ["research.arxiv", { query: "https://invalid.example" }],
+    ["compute.title_model", { titles: ["a", "b", "c"], code: "custom" }],
+    ["compute.title_model", { titles: ["a", "b"] }],
+    ["shell.exec", { query: "anything" }],
+  ]) await assert.rejects(p.execute(id, input, AbortSignal.timeout(1000)), { code: "invalid_request" });
+  assert.equal(calls, 0);
+});
+
+test("a mail outage cannot give the replacement harness mailbox access", async () => {
+  const executor = createDelegationExecutor({
+    ownerEmail: "member@example.invalid",
+    adapter: { catalog: async () => { throw Error("offline"); } },
+    provider: { catalog: () => ["research.arxiv", "google.mail.create_draft", "shell.exec"].map(id => ({ id })) },
+  });
+  const catalog = await executor.catalog();
+  assert.equal(catalog.mailboxEmail, null);
+  assert.deepEqual(catalog.capabilities.map(c => c.id), ["research.arxiv"]);
 });

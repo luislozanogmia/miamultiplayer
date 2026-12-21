@@ -11676,7 +11676,8 @@ function initializeDelegationWorker() {
   const { createSocketTransport, createDelegationWorker } = require('./delegation-worker');
   const journal = createDelegationJournal(path.join(path.dirname(path.resolve(DB_PATH)), 'delegation-private', 'journal.sqlite'));
   const adapter = createGoogleDelegationAdapter({ ownerEmail: googleAccountOwnerEmail, connectorFor: owner => googleAccountOwnerBinding.connectorFor(owner) });
-  const executor = createDelegationExecutor({ ownerEmail: googleAccountOwnerEmail, adapter, journal, dispatchDelegatedDraft });
+  const provider = require('./delegation-research').installedProvider();
+  const executor = createDelegationExecutor({ ownerEmail: googleAccountOwnerEmail, adapter, provider, journal, dispatchDelegatedDraft });
   delegationWorker = createDelegationWorker({ transport: createSocketTransport(delegationConfig), executor, admission: platformAdmission });
   nativeConversationHttpServer.once('close', () => { delegationWorker.stop(); journal.close(); });
   delegationWorker.start();
