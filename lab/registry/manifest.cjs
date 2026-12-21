@@ -163,7 +163,7 @@ function discover({
     'Automation proposals and review contracts; no live automation is executed.',
   );
   // The contract, client and broker can land independently in the adjacent SDK.
-  for (const part of ['contract', 'client', 'broker']) {
+  for (const part of ['contract', 'client', 'broker', 'research']) {
     const file = `mia_platform_sdk/delegation/test/${part}.test.mjs`;
     if (!fs.existsSync(path.join(sdkRoot, file))) continue;
     unit(
@@ -176,6 +176,10 @@ function discover({
       'Check the installed SDK delegation component using synthetic accounts.',
     );
   }
+  const queueTests = ['cli', 'machine'].map(part => `mia_platform_sdk/${part}/test/member-tasks.test.mjs`)
+    .filter(file => fs.existsSync(path.join(sdkRoot, file)));
+  if (queueTests.length) unit('sdk-member-tasks', 'Platform SDK · Scheduled app queue', 'sdk',
+    'integration', sdkRoot, queueTests, 'Check member-owned task claims and completion receipts.');
   // SDK activity and the host helper may land separately. Never execute
   // arbitrary files just because they appear in a sibling checkout.
   const maintenance = [

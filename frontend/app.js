@@ -16501,6 +16501,14 @@
   // host: given when the editor sits in the Automations page (the middle)
   // instead of the right panel; it says where Back, Cancel, Save and Delete
   // lead. Without it the editor belongs to the right panel.
+  function enforceWakeSelection(event){
+    var selected = event.target;
+    if(!selected.checked) return;
+    event.currentTarget.querySelectorAll('input[type=checkbox]').forEach(function(choice){
+      if(choice !== selected && (selected.value.startsWith('@wake:') || choice.value.startsWith('@wake:'))) choice.checked = false;
+    });
+  }
+
   function renderAutomationDetailPane(pane, bot, automation, isNew, host){
     automation = automation || {name:'New automation', enabled:false, frequency:'none'};
     var promptMissing = automation.enabled === true && !automationHasTask(automation);
@@ -16566,6 +16574,10 @@
         return '<label class="cip-automation-app-choice"><input type="checkbox" value="' + esc(app.id) + '"' +
           (selected.has(app.id) ? ' checked' : '') + '> ' + esc(app.name) + '</label>';
       }).join('') : 'No connected apps are ready.';
+      if(ready.some(function(app){return app.id.startsWith('@wake:');})){
+        grantChoices.insertAdjacentHTML('afterbegin','<p class="cip-automation-prompt-warning">Choose one app to start this automation when work is due. Allow only one automation per app to start early. The regular schedule still runs.</p>');
+        grantChoices.onchange = enforceWakeSelection;
+      }
       if(!isNew && automation.enabled === true && grantStatus !== 'valid'){
         grantChoices.insertAdjacentHTML('afterbegin', '<p class="cip-automation-prompt-warning" role="status">'
           + 'This scheduled run is paused until you review its app access and save. You can choose no apps.</p>');

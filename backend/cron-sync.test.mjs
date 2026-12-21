@@ -1496,7 +1496,7 @@ test('only an approved automation gets its exact connected app server', async ()
   assert.deepEqual(cronSync.scheduledJobToolsets({ owner: 'teammate@example.com' }), [...cronSync.scheduledBotToolsets(), 'no_mcp']);
 });
 
-test('moving an approved automation to its app profile pauses the old shared job first', async () => {
+for (const server of ['u_asana', 't_notes']) test('moving an approved automation to its app profile pauses the old shared job first: ' + server, async () => {
   resetCommands();
   const bot = stepBot(['Read tasks', 'Summarize']);
   bot.owner = 'owner@example.com';
@@ -1509,8 +1509,8 @@ test('moving an approved automation to its app profile pauses the old shared job
     cronSync.setScheduledMcpAppsPolicy({
       approvalStatus: () => 'valid',
       approvalStatusForJob: () => 'valid',
-      approvedServers: (candidate, item) => candidate.id === bot.id && item.id === automation.id ? ['u_asana'] : [],
-      servers: () => ({ u_asana: { url: 'https://mcp.example.test/asana' } }),
+      approvedServers: (candidate, item) => candidate.id === bot.id && item.id === automation.id ? [server] : [],
+      servers: () => ({ [server]: true }),
       serverPrefix: 'u_',
     });
     await cronSync.syncBotAutomation(bot);
@@ -1524,8 +1524,28 @@ test('moving an approved automation to its app profile pauses the old shared job
     assert.ok(cron[create].includes(profile));
     const restriction = readPythonCommands().find((args) => args[2] === 'replacement-id');
     assert.ok(restriction);
-    assert.ok(JSON.parse(restriction[3]).includes('u_asana'));
+    assert.ok(JSON.parse(restriction[3]).includes(server));
     const guard = readAllPythonCommands().filter((args) => args[1] === cronSync.CRON_GUARD_SCRIPT);
+    if (server === 't_notes') {
+      const registry = path.join(hermesHome, 'profiles', profile, 'cron', 'jobs.json');
+      fs.mkdirSync(path.dirname(registry), { recursive: true });
+      const job = { id: 'replacement-id', name: cronSync.jobNameFor(bot, automation), enabled: true };
+      const run = () => cronSync.runBotAutomationNow(bot, automation.id, { wakeServer: server });
+      try {
+        fs.writeFileSync(registry, JSON.stringify({ jobs: [job] }));
+        assert.equal((await run()).status, 'off', 'stale job must not wake');
+        job.enabled_toolsets = JSON.parse(restriction[3]);
+        job.prompt = 'previously approved instructions';
+        fs.writeFileSync(registry, JSON.stringify({ jobs: [job] }));
+        assert.equal((await run()).status, 'off', 'stale instructions must not wake');
+        job.prompt = cronSync.jobPromptFor(bot, automation);
+        fs.writeFileSync(registry, JSON.stringify({ jobs: [job] }));
+        assert.equal((await run()).status, 'started');
+      } finally {
+        fs.rmSync(registry, { force: true });
+      }
+      return;
+    }
     assert.equal(guard.length, 1, 'the app profile gets its guards once');
     assert.equal(guard[0].at(-1), 'bot', 'the bot apps profile is also a bot chat profile, so its approvals stay off');
   } finally {

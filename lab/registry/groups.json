@@ -161,6 +161,7 @@
       "backend/hub-workflow-client.test.mjs",
       "backend/legacy-bot-chats.test.mjs",
       "backend/marketplace-automations.test.mjs",
+      "backend/member-dispatch.test.mjs",
       "backend/mia-bot-setup-actions.test.mjs",
       "backend/native-bot-automation-freshness.test.mjs"
     ]

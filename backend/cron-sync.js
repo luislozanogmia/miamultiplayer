@@ -562,7 +562,7 @@ function scheduledJobToolsets(bot, automation) {
 }
 function cronProfileFor(bot, automation) {
   const prefix = scheduledMcpAppsPolicy && scheduledMcpAppsPolicy.serverPrefix;
-  return prefix && scheduledJobToolsets(bot, automation).some((name) => name.startsWith(prefix))
+  return prefix && scheduledJobToolsets(bot, automation).some((name) => name.startsWith(prefix) || name.startsWith('t_'))
     ? APP_CRON_PROFILE : 'default';
 }
 
@@ -915,7 +915,7 @@ function resolveOwnedAutomationJob(bot, automation, registry, existingJob, allow
 // Run an automation that is already on, once, now. Hermes's own run command
 // also switches a paused job on, so a paused automation is refused rather
 // than silently re-enabled. -> { status: 'started'|'off'|'missing', jobId }
-async function runBotAutomationNow(bot, automationId) {
+async function runBotAutomationNow(bot, automationId, { wakeServer, globalInstructions } = {}) {
   const automation = botAutomations(bot).find((item) => item.id === automationId);
   if (!automation) return { status: 'missing' };
   if (automation.enabled !== true) return { status: 'off' };
@@ -924,6 +924,17 @@ async function runBotAutomationNow(bot, automationId) {
   const job = resolveOwnedAutomationJob(lookup, automation, readHermesJobs(), null, false);
   if (!job) return { status: 'missing' };
   if (jobIsPaused(job)) return { status: 'off' };
+  if (wakeServer) {
+    // A schedule may still be reconciling after a grant change. Never wake
+    // the old job, even when its owner and schedule identifier still match.
+    const expected = [...scheduledBotToolsets(), wakeServer];
+    if (scheduledPreparationFailed || job.prompt !== jobPromptFor(bot, automation, { globalInstructions }) ||
+        !wakeServer.startsWith('t_') || job.miaCronProfile !== APP_CRON_PROFILE ||
+        JSON.stringify(job.enabled_toolsets) !== JSON.stringify(expected) ||
+        JSON.stringify(scheduledJobToolsets(bot, automation)) !== JSON.stringify(expected)) {
+      return { status: 'off' };
+    }
+  }
   await startHermesRun(job.id, job.miaCronProfile);
   return { status: 'started', jobId: job.id };
 }

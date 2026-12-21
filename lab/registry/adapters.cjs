@@ -35,6 +35,16 @@ function register(specs, root, sdkRoot) {
     blocked: process.platform === 'linux' ? '' : 'Requires Linux private-display ownership and Unix sockets.',
   });
   const sdk = path.resolve(sdkRoot, 'mia_platform_sdk');
+  const queueReady = ['cli/src/member-tasks.mjs', 'machine/src/member-apps.mjs'].every(name => {
+    const file = path.join(sdk, name);
+    return fs.existsSync(file) && fs.realpathSync(file).startsWith(fs.realpathSync(sdk) + path.sep);
+  });
+  add('sdk-member-dispatch', 'Linked app wake and member isolation', 'automation',
+    ['lab/suites/platform/member-dispatch.test.cjs'], {
+      prefix: [], args: [sdk],
+      blocked: process.platform !== 'linux' || !queueReady
+        ? 'Requires Linux and the Platform SDK member queue and proxy.' : '',
+    });
   const supervisor = path.join(sdk, 'machine/src/idle-supervisor.mjs');
   const ready = process.platform === 'linux' && fs.existsSync(supervisor)
     && fs.realpathSync(supervisor).startsWith(fs.realpathSync(sdk) + path.sep);

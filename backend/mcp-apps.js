@@ -9,7 +9,7 @@
 // They reach Mia's own agent, and a bot's turn only when the person who
 // added them (the installation owner) is the one asking (hermes-bot-profile.js
 // bot "apps" profiles; cron-sync.js for scheduled runs). Team apps linked on a
-// Mia Platform machine (linkedApps) reach the same, but not scheduled runs.
+// Mia Platform machine (linkedApps) also require a separate scheduled grant.
 
 const fs = require('fs');
 const path = require('path');
