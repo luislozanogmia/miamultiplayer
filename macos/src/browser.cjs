@@ -218,6 +218,23 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     ? path.resolve(options.statePath)
     : "";
   let workspaceKey = "solo";
+  let displayBots = null;
+  let displayRunning = [];
+  let lastDisplaySelection = "";
+  const displayActions = new Map();
+  function requestDisplayAction(command) {
+    if (!displayBots || !options.onDisplayEvent || displayActions.size >= 8) return false;
+    const { operation, botId, page } = command;
+    if (!["setup", "takeOver", "stop"].includes(operation)) return false;
+    if (operation !== "setup" && botId !== "mia" && !displayBots.some(bot => bot.id === botId)) return false;
+    const id = randomUUID();
+    return new Promise(resolve => {
+      const timer = setTimeout(() => finish(false), operation === "setup" ? 900000 : 15000);
+      const finish = value => { clearTimeout(timer); displayActions.delete(id); resolve(value); };
+      displayActions.set(id, { finish, operation });
+      options.onDisplayEvent({ key: workspaceKey, id, operation, botId, page: String(page || "").slice(0, 300) });
+    });
+  }
   let statePath = baseStatePath;
   function workspaceStatePath(key) {
     if (!baseStatePath || key === "solo") return baseStatePath;
@@ -1187,7 +1204,7 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
   // mode when it goes up. A blank tab still replaces the closed one.
   let lastTabCloses = 0;
   let sessionGroupId = null;
-  const state = () => ({ chromeSignInAvailable: chromeHandoff.available(), chromeSignIn: chromeHandoff.status(), workspace: baseStatePath ? workspaceKey : null, groups: groupList().map(group => ({ ...group, tabIds: groupTabs(group.id).map(tab => tab.id) })), selectedGroupId: tabs.get(activeId)?.groupId || null, actors: actorRuntime.list(), ownership: actorRuntime.list(), workProposal, activeId, dock: docked.id === null ? null : { id: docked.id, mode: docked.mode, aspect: dockAspect() }, split: splitState(), lastTabCloses, download: downloadNotices.get(workspaceKey) || "", downloads: downloadList(), tabs: [...tabs.values()].map(tab => ({
+  const state = () => ({ ...(displayBots ? { displayBots, displayRunning } : {}), chromeSignInAvailable: chromeHandoff.available(), chromeSignIn: chromeHandoff.status(), workspace: baseStatePath ? workspaceKey : null, groups: groupList().map(group => ({ ...group, tabIds: groupTabs(group.id).map(tab => tab.id) })), selectedGroupId: tabs.get(activeId)?.groupId || null, actors: actorRuntime.list(), ownership: actorRuntime.list(), workProposal, activeId, dock: docked.id === null ? null : { id: docked.id, mode: docked.mode, aspect: dockAspect() }, split: splitState(), lastTabCloses, download: downloadNotices.get(workspaceKey) || "", downloads: downloadList(), tabs: [...tabs.values()].map(tab => ({
     id: tab.id, url: tab.url, title: tab.title, error: tab.error, favicon: tab.favicon || null,
     groupId: tab.groupId || null,
     private: tab.private === true,
@@ -1274,7 +1291,18 @@ function createBrowser(window, trustedOrigin, log, options = {}) {
     queued = true;
     setImmediate(() => {
       queued = false;
-      if (!disposed && !window.isDestroyed()) window.webContents.send("miaos-browser-state", state());
+      if (disposed || window.isDestroyed()) return;
+      window.webContents.send("miaos-browser-state", state());
+      if (options.onDisplayEvent && displayBots) {
+        const groupId = tabs.get(activeId)?.groupId || null;
+        const botId = groups.get(groupId)?.botId || null;
+        const selection = { key: workspaceKey, operation: "selection", activeId, groupId, botId, lastTabCloses };
+        const encoded = JSON.stringify(selection);
+        if (encoded !== lastDisplaySelection) {
+          lastDisplaySelection = encoded;
+          options.onDisplayEvent(selection);
+        }
+      }
     });
   }
   function shellScale() {
@@ -1952,6 +1980,35 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
   // Only chat-to-browser actions use the authenticated shell bridge. Rendering
   // and input belong to the desktop window, including the tab strip and menus.
   async function viewerCall(method, params = {}) {
+    if (method === "chat") {
+      if (!displayBots || params.key !== workspaceKey) throw new Error("Browser workspace changed");
+      if (params.operation === "running") {
+        displayRunning = params.ids;
+        publish();
+      } else if (params.operation === "open") {
+        const bot = displayBots.find(item => item.id === params.botId);
+        if (!bot) throw new Error("Bot unavailable");
+        const existing = [...tabs.values()].filter(t => groups.get(t.groupId)?.botId === bot.id)
+          .sort((a, b) => b.usedAt - a.usedAt)[0];
+        const tab = existing || [...tabs.values()].find(t => !t.groupId && !t.url && !t.botWork && !t.actorOperationCount) || newTab();
+        if (!existing) placeInBotGroup(tab, { botId: bot.id, name: bot.name });
+        activateTab(tab.id); layout(); persistTabs(); publish();
+      } else if (params.operation === "answer") {
+        const request = displayActions.get(params.id);
+        if (!request) throw new Error("Expired browser action");
+        const bot = displayBots.find(item => item.id === params.botId);
+        request.finish(request.operation === "setup" ? (bot && { botId: bot.id, name: bot.name }) : params.stopped === true);
+      } else throw new Error("Invalid browser action");
+      return { ok: true };
+    }
+    if (method === "context") {
+      if (!Array.isArray(params.bots)) throw new Error("Missing roster");
+      setWorkspace(params.key);
+      if (workspaceKey !== params.key) throw new Error("Workspace unavailable");
+      displayBots = params.bots;
+      publish();
+      return { key: workspaceKey, lastTabCloses };
+    }
     if (method === "state") {
       const now = state();
       return { activeId: now.activeId, tabs: now.tabs.map(({ id, title, url }) => ({ id, title, url })), groups: now.groups };
@@ -3851,18 +3908,32 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
     // The renderer says whether the current owner still has a reply running.
     const working = busy && typeof busy === "object" && busy.botId === group.botId
       ? { name: String(busy.name || "").slice(0, 80) } : null;
-    Menu.buildFromTemplate([
+    // The virtual monitor may be much taller than its visible crop.
+    // Keep the current bot first and page long lists within that crop.
+    const rows = displayBots ? Math.max(3, Math.floor((window.getContentSize()[1] - 150) / 32)) : list.length;
+    if (displayBots) list.sort((a, b) => Number(b.botId === group.botId) - Number(a.botId === group.botId));
+    function page(start) {
+      const entries = list.slice(start, start + rows).map(bot => ({
+        label: bot.name.slice(0, 80), type: "checkbox", checked: group.botId === bot.botId, icon: menuIcon(bot.icon),
+        click: () => { switchGroupBot(groupId, bot, working); },
+      }));
+      if (start > 0) entries.unshift({ label: "Previous bots", click: () => popup(start - rows) });
+      if (start + rows < list.length) entries.push({ label: "More bots", click: () => popup(start + rows) });
+      return entries;
+    }
+    function popup(start) {
+      if (disposed || !groups.has(groupId)) return;
+      Menu.buildFromTemplate([
       { label: "Mia", type: "checkbox", checked: !group.botId, icon: menuIcon(miaIcon),
         click: () => { switchGroupBot(groupId, null, working); } },
       // Starts a new group in a new tab and the "create a bot" chat; the bot
       // takes that group once it is created.
       { label: "+ New bot", click: () => groupBotEvent({ action: "new-bot" }) },
       ...(list.length ? [{ type: "separator" }] : []),
-      ...list.map(bot => ({
-        label: bot.name.slice(0, 80), type: "checkbox", checked: group.botId === bot.botId, icon: menuIcon(bot.icon),
-        click: () => { switchGroupBot(groupId, bot, working); },
-      })),
-    ]).popup({ window });
+      ...page(start),
+      ]).popup({ window, ...(displayBots ? { x: 10, y: 32 } : {}) });
+    }
+    popup(0);
   }
   // The » menu lists groups the crowded strip had no room for; picking one
   // brings its last tab to the front, which opens the group again.
@@ -4269,6 +4340,7 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
         for (const tab of tabs.values()) syncBotGlow(tab);
         return { ok: true };
       }
+      if (command.action === "displayAgent") return requestDisplayAction(command);
       if (command.action === "workspace") return setWorkspace(command.key);
       if (command.action === "history") return { history: topHistory(boundedInteger(command.limit, 20, 1, 200)) };
       if (command.action === "siteIcon") return siteIcon(command.url).then(icon => ({ icon }));
@@ -4558,6 +4630,7 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
   window.once("closed", () => {
     persistTabs();
     disposed = true;
+    for (const request of displayActions.values()) request.finish(false);
     clearInterval(sleepTimer);
     actorRuntime.dispose();
     chromeHandoff.dispose();
@@ -4639,6 +4712,9 @@ html:has([data-mia-pip]),html:has([data-mia-pip]) body{overflow:hidden!important
     workProposal = null;
     // A shared session belongs to the workspace it started in.
     sessionGroupId = null;
+    for (const request of displayActions.values()) request.finish(false);
+    displayBots = null;
+    displayRunning = [];
     workspaceKey = key;
     workspaceChangedAt = Date.now();
     // Split view comes back as this workspace last had it while Mia ran.

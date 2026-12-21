@@ -8697,43 +8697,151 @@ function browserActorForScheduledRun(sessionId, email) {
 // The desktop browser asks which bot a live Hermes session belongs to, so a
 // page a bot opens lands in that bot's tab group. Mia is an explicit verified
 // identity; unknown sessions and inaccessible conversations never become Mia.
-app.get('/api/browser/actor', requireAuth, (req, res) => {
-  const sessionId = String(req.query.session || '').trim();
+function lookupBrowserActor(sessionId, owner) {
   const shared = sessionId && sessionId.length <= 200 ? sharedBotRunSessions.get(sessionId) : null;
   if (shared) {
     // Only the person running it here: the bot uses their browser, as in Solo.
-    if (shared.owner !== String(req.userEmail || '').trim().toLowerCase()) return res.status(200).json({ actor: null, reason: 'not_your_run' });
-    return res.status(200).json({ actor: browserBotActor(shared) });
+    if (shared.owner !== String(owner || '').trim().toLowerCase()) return { actor: null, reason: 'not_your_run' };
+    return { actor: browserBotActor(shared) };
   }
   const target = sessionId && sessionId.length <= 200 ? nativeGatewaySessionConversations.get(sessionId) : null;
   if (!target && sessionId && sessionId.length <= 200) {
-    const actor = browserActorForScheduledRun(sessionId, String(req.userEmail || '').trim().toLowerCase());
-    return res.status(200).json(actor ? { actor } : { actor: null, reason: 'unknown_session' });
+    const actor = browserActorForScheduledRun(sessionId, String(owner || '').trim().toLowerCase());
+    return actor ? { actor } : { actor: null, reason: 'unknown_session' };
   }
   // A reason names which check failed (never who), for the desktop's log.
-  if (!target) return res.status(200).json({ actor: null, reason: 'unknown_session' });
-  if (!target.browserActiveUntil || target.browserActiveUntil <= Date.now()) return res.status(200).json({ actor: null, reason: 'run_ended' });
+  if (!target) return { actor: null, reason: 'unknown_session' };
+  if (!target.browserActiveUntil || target.browserActiveUntil <= Date.now()) return { actor: null, reason: 'run_ended' };
   // Outside her own chat, Mia uses this person's browser only for a turn they wrote.
   if (!target.botId && !target.ownsConversation
-    && target.miaUserTurnOwner !== String(req.userEmail || '').trim().toLowerCase()) return res.status(200).json({ actor: null, reason: 'not_your_turn' });
+    && target.miaUserTurnOwner !== String(owner || '').trim().toLowerCase()) return { actor: null, reason: 'not_your_turn' };
   let conversation;
   try {
     conversation = nativeConversationService.getConversation({
       companyId: target.companyId,
       conversationId: target.conversationId,
-      principal: { principalId: String(req.userEmail || '').trim().toLowerCase(), principalType: 'user' },
+      principal: { principalId: String(owner || '').trim().toLowerCase(), principalType: 'user' },
     });
   } catch (_) {
-    return res.status(200).json({ actor: null, reason: 'conversation_unavailable' });
+    return { actor: null, reason: 'conversation_unavailable' };
   }
-  const workspace = browserWorkspaceForConversation(conversation, target.companyId, req.userEmail);
-  return res.status(200).json({ actor: target.botId
+  const workspace = browserWorkspaceForConversation(conversation, target.companyId, owner);
+  return { actor: target.botId
     ? browserBotActor({ botId: browserBotId(target.agent, target.botId), name: target.agentName, workspace, folders: target.folders })
-    : { kind: 'mia', workspace } });
+    : { kind: 'mia', workspace } };
+}
+app.get('/api/browser/actor', requireAuth, (req, res) => {
+  return res.status(200).json(lookupBrowserActor(String(req.query.session || '').trim(), req.userEmail));
 });
 // Per-session chain so a verdict that waits on the goal snapshot still posts
 // before the continuation turn that follows it.
 const nativeHermesSessionEventChains = new Map();
+
+// The dedicated display has no interactive login. Only its parent process
+// can ask about a run on this pipe. Never take an owner from the request.
+function displayOwner() {
+  return MIAOS_LOCAL_PROFILE && MIAOS_CLERK_AUTH && !MIAOS_NO_AUTH
+    && process.env.MIA_FULL_BROWSER_DIR && browserViewerToken && process.connected
+    && DEFAULT_OWNER === LOCAL_PROFILE_PRINCIPAL && clerkAccountProfile()?.subject
+    && credentialEmail(DEFAULT_OWNER) === DEFAULT_OWNER && isActiveWorkspaceUser(DEFAULT_OWNER)
+    ? DEFAULT_OWNER : null;
+}
+function displayRoster(key, owner) {
+  const req = { userEmail: owner, headers: { 'x-miaos-workspace': key } };
+  return db.loadAll(conn, 'bots').filter(bot => botReachable(bot, req)
+    && !bot.archivedAt && String(bot.status).toLowerCase() !== 'paused')
+    .map(({ id, name, avatarColor }) => ({ id, name, avatarColor }));
+}
+const displayWorkspaceMeta = 'browser.display.workspace';
+function displayContext(key, owner) {
+  if (!/^(solo|multiplayer_test|hub_[a-f0-9]{32})$/.test(key)) throw Error('Invalid workspace');
+  return { key, bots: displayRoster(key, owner) };
+}
+if (process.send && process.env.MIA_FULL_BROWSER_DIR) {
+  process.on('message', message => {
+    if (message?.type !== 'display.lookup' || !Number.isSafeInteger(message.id)) return;
+    let result = null;
+    try {
+      const owner = displayOwner();
+      if (owner && message.op === 'actor' && typeof message.session === 'string') {
+        result = lookupBrowserActor(message.session.trim(), owner);
+      } else if (owner && message.op === 'restore') {
+        result = displayContext(db.getMeta(conn, displayWorkspaceMeta) || 'solo', owner);
+      }
+    } catch (_) { /* closed on missing or unreadable local profile */ }
+    if (process.connected) process.send({ type: 'display.answer', id: message.id, result }, () => {});
+  });
+}
+// Only an authenticated, visible chat can answer native user gestures.
+// The event stream contains group ownership changes, never browsing content.
+const displayChats = new Set();
+function validDisplayChat(chat) {
+  const owner = displayOwner();
+  return owner && sessionFromCookie(chat.req, { touch: false })?.email === owner
+    && db.getMeta(conn, displayWorkspaceMeta) === chat.key;
+}
+// A short pending request survives the platform's HTTP buffering. Keep a
+// bounded queue across the gap between its response and the next request.
+const displayQueue = [];
+function sendDisplayEvents() {
+  while (displayQueue.length && displayQueue[0].until <= Date.now()) displayQueue.shift();
+  for (const chat of [...displayChats].reverse()) {
+    if (!displayQueue.length) break;
+    if (!validDisplayChat(chat)) { chat.finish([]); continue; }
+    const events = displayQueue.splice(0).filter(item => item.event.key === chat.key).map(item => item.event);
+    chat.finish(events);
+  }
+}
+if (process.send && process.env.MIA_FULL_BROWSER_DIR) process.on('message', message => {
+  if (message?.type !== 'display.event' || !message.event) return;
+  const event = message.event;
+  if (displayQueue.length >= 32) displayQueue.shift();
+  displayQueue.push({ event, until: Date.now() + 5000 });
+  sendDisplayEvents();
+});
+app.post('/api/browser-view/chat', requireInteractiveAuth, async (req, res) => {
+  const key = String(req.headers['x-miaos-workspace'] || '');
+  if (!validDisplayChat({ req, key })) return res.sendStatus(403);
+  const { operation, id, botId, stopped, ids } = req.body || {};
+  if (operation === 'listen') {
+    if (displayChats.size >= 12) return res.sendStatus(429);
+    const chat = { key, req, finish(events) {
+      if (!displayChats.delete(chat)) return;
+      clearTimeout(timer);
+      if (!res.destroyed) res.json({ events });
+    } };
+    const timer = setTimeout(() => chat.finish([]), 15000);
+    displayChats.add(chat);
+    res.on('close', () => { clearTimeout(timer); displayChats.delete(chat); });
+    sendDisplayEvents();
+    return;
+  }
+  if (!['answer', 'running', 'open'].includes(operation)) return res.sendStatus(400);
+  try {
+    return res.json(await browserViewer.call('chat', { key, operation, id: String(id || '').slice(0, 64),
+      botId: String(botId || '').slice(0, 120), stopped: stopped === true,
+      ids: Array.isArray(ids) ? ids.filter(item => typeof item === 'string' && item.length <= 120).slice(0, 100) : [] }));
+  } catch (_) { return res.sendStatus(409); }
+});
+app.post('/api/browser-view/workspace', requireInteractiveAuth, async (req, res) => {
+  // Web-only installations have no display to switch. A configured display
+  // must still confirm the owner and finish switching before chat follows.
+  if (!process.env.MIA_FULL_BROWSER_DIR) return res.json({ display: false });
+  const owner = displayOwner();
+  if (!owner || req.userEmail !== owner) return res.sendStatus(403);
+  const key = String(req.headers['x-miaos-workspace'] || '');
+  try {
+    const context = displayContext(key, owner);
+    const result = await browserViewer.call('context', context);
+    if (result?.key !== key) throw Error('Browser workspace unavailable');
+    if (db.getMeta(conn, displayWorkspaceMeta) !== key) {
+      displayQueue.length = 0;
+      for (const chat of displayChats) chat.finish([]);
+      db.setMeta(conn, displayWorkspaceMeta, key);
+    }
+    return res.json({ ok: true, lastTabCloses: result.lastTabCloses });
+  } catch (_) { return res.status(409).json({ error: 'The browser could not switch workspace. Wait for active work to finish.' }); }
+});
 let nativeHermesSessionEventsBound = false;
 
 function bindNativeHermesSessionEvents() {
